@@ -4,7 +4,7 @@ HEVC (H.265) decoding for intra pictures under strict resource limits, in Rust. 
 
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 
-**PATENT CAUTION (owner):** HEVC is covered by patent pools. Low risk for a private app; the owner must review before Drive goes public.
+**PATENT CAUTION (owner):** HEVC is covered by patent pools. Low risk for a private app; the owner must review before any public release.
 
 ## Quick start
 
