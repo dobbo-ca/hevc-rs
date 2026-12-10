@@ -44,6 +44,9 @@ pub struct Spec {
     /// reference picture set names the previous picture; `trail` is implied. `None` keeps the
     /// pictures intra.
     pub inter: Option<Inter>,
+    /// With `inter`, the pictures at these indexes (after the first) are TRAIL_R I pictures
+    /// instead, so the stream mixes I, P and B pictures.
+    pub intra_at: &'static [usize],
 }
 
 /// The inter picture modes of [`Spec::inter`]. The CUs are 32x32 (one per CTB) and the samples
@@ -986,7 +989,7 @@ pub fn stream(s: &Spec) -> Vec<u8> {
         // P pictures at odd i, B pictures (Amvp only) at even i.
         let hdr = s
             .inter
-            .filter(|_| i > 0)
+            .filter(|_| i > 0 && !s.intra_at.contains(&i))
             .map(|m| InterHdr::random(m == Inter::Amvp && i.is_multiple_of(2), &mut rng));
         let mut p = slice_header(output, trail, s.big_sps, hdr.as_ref()).rbsp();
         match (s.inter, hdr) {

@@ -1732,4 +1732,300 @@ mod tests {
             }
         );
     }
+
+    /// A slice segment record of the slice that starts at CTB `addr`.
+    fn slice_params(addr: u32) -> SliceParams {
+        SliceParams {
+            slice_addr_rs: addr,
+            qp_y: 26,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            deblocking_disabled: false,
+            beta_offset_div2: 0,
+            tc_offset_div2: 0,
+            loop_filter_across_slices: true,
+            sao_luma: true,
+            sao_chroma: true,
+        }
+    }
+
+    /// Runs `f` on a decoder (P slice, 64x64 picture of four 32x32 CTBs, all started) over the
+    /// stream that `enc` writes: `tiles` tiles per side, max_transform_hierarchy_depth_inter
+    /// `depth_inter`, and `slices[rs]` is 0 for the slice that starts at CTB 0 and 1 for the one
+    /// that starts at the first CTB with a 1. The contexts must end in the encoder's state and
+    /// the decoder at its last bin, as in `run`.
+    fn run_dec<T>(
+        tiles: u32,
+        depth_inter: u32,
+        slices: [u32; 4],
+        enc: impl FnOnce(&mut Enc, &mut Contexts),
+        f: impl FnOnce(&mut Dec<'_, '_>) -> Result<T>,
+    ) -> T {
+        use crate::limits::Limits;
+        use crate::ps::tests::{ledger, pps_bits, sps_bits};
+        use crate::ps::{activate, parse_pps, parse_sps};
+        use std::sync::Arc;
+
+        let (data, nbits, want) = encode(1, enc);
+        let l = ledger();
+        let mut sps = parse_sps(&sps_bits(64, 64)).unwrap();
+        sps.max_transform_hierarchy_depth_inter = depth_inter;
+        let pps = parse_pps(&pps_bits(tiles)).unwrap();
+        let act = activate(Arc::new(sps), Arc::new(pps), &Limits::default(), &l).unwrap();
+        let mut frame = Frame::new(&act, &l).unwrap();
+        frame.book_inter(&l).unwrap();
+        let second = slices.iter().position(|&s| s == 1).unwrap_or(0) as u32;
+        for addr in [0, second] {
+            frame.push_slice(slice_params(addr), &l).unwrap();
+        }
+        for (rs, &s) in slices.iter().enumerate() {
+            frame.start_ctb(rs, s).unwrap();
+        }
+        let mut sh = crate::slice::tests::p_header();
+        sh.num_ref_idx = [1, 0];
+        sh.max_num_merge_cand = 5;
+        let mut st = SliceState::default();
+        let mut d = Dec {
+            frame: &mut frame,
+            act: &act,
+            st: &mut st,
+            cabac: Cabac::new(BitReader::new(&data)).unwrap(),
+            ctx: Contexts::init(Q, 1),
+            sh: &sh,
+            init_type: 1,
+            sp: slice_params(0),
+            slice_idx: 0,
+            chroma: true,
+            deblock: false,
+            rs: 0,
+            ts: 0,
+            qg_coded: false,
+            cu_qp_delta: 0,
+            qp_pred: 26,
+            cu: Cu::default(),
+        };
+        let v = f(&mut d).unwrap();
+        assert_eq!(d.ctx, want);
+        assert!(d.cabac.terminate().unwrap());
+        assert_eq!(d.cabac.reader().bit_pos(), nbits);
+        v
+    }
+
+    /// residual_coding bins of a DC-only block of level 1, positive: bin 0 of both last
+    /// position prefixes at ctxInc `last` (9.3.4.2.3) and the greater1 flag at ctxInc `g1`.
+    fn put_dc(e: &mut Enc, x: &mut Contexts, last: usize, g1: usize) {
+        e.decision(&mut x.last_x_prefix[last], false);
+        e.decision(&mut x.last_y_prefix[last], false);
+        e.decision(&mut x.greater1[g1], false);
+        e.bypass(false);
+    }
+
+    /// The bins of a 32x32 luma DC block.
+    fn put_dc_luma32(e: &mut Enc, x: &mut Contexts) {
+        put_dc(e, x, 10, 1);
+    }
+
+    #[test]
+    fn cu_skip_flag_ctx_inc_from_neighbours() {
+        // 9.3.4.2.2: ctxInc is condL + condA, each 1 when the block is available (6.4.1) and
+        // its cu_skip_flag is 1. (tiles per side, slice of each CTB, skipped blocks (x, y, size),
+        // the CU, ctxInc)
+        type Case = (
+            u32,
+            [u32; 4],
+            &'static [(usize, usize, usize)],
+            (usize, usize),
+            usize,
+        );
+        const ONE: [u32; 4] = [0; 4];
+        const ALL: &[(usize, usize, usize)] = &[(0, 0, 32), (32, 0, 32), (0, 32, 32), (32, 32, 32)];
+        let cases: &[Case] = &[
+            // Left and above, or one of them, or none.
+            (1, ONE, &[(0, 32, 32), (32, 0, 32)], (32, 32), 2),
+            (1, ONE, &[(0, 32, 32)], (32, 32), 1),
+            (1, ONE, &[(32, 0, 32)], (32, 32), 1),
+            (1, ONE, &[], (32, 32), 0),
+            // Inside a CTB: 16x16 blocks.
+            (1, ONE, &[(0, 16, 16), (16, 0, 16)], (16, 16), 2),
+            (1, ONE, &[(0, 16, 16)], (16, 16), 1),
+            // Picture edges: a neighbour outside the picture is not available.
+            (1, ONE, ALL, (0, 0), 0),
+            (1, ONE, ALL, (32, 0), 1),
+            (1, ONE, ALL, (0, 32), 1),
+            // Slice edges: a neighbour in another slice is not available.
+            (1, [0, 0, 1, 1], ALL, (32, 32), 1),
+            (1, [0, 0, 0, 1], ALL, (32, 32), 0),
+            (1, [0, 1, 1, 1], ALL, (32, 32), 2),
+            (1, [0, 1, 1, 1], ALL, (32, 0), 0),
+            // Tile edges: each CTB is a tile.
+            (2, ONE, ALL, (32, 32), 0),
+            (2, ONE, ALL, (32, 0), 0),
+        ];
+        for &(tiles, slices, skipped, (x, y), inc) in cases {
+            let got = run_dec(
+                tiles,
+                1,
+                slices,
+                |e, c| e.decision(&mut c.cu_skip_flag[inc], true),
+                |d| {
+                    for &(sx, sy, n) in skipped {
+                        d.frame.fill_pred(sx, sy, n, n, PRED_INTER | PRED_SKIP)?;
+                    }
+                    d.cu_skip_flag(x, y)
+                },
+            );
+            assert!(
+                got,
+                "tiles {tiles} slices {slices:?} CU {x},{y} ctxInc {inc}"
+            );
+        }
+    }
+
+    /// coding_unit of a 32x32 CU at (0, 0) in a P slice: whether it is inter, and its pred flags.
+    fn cu_run(enc: impl FnOnce(&mut Enc, &mut Contexts)) -> (bool, Option<u8>) {
+        run_dec(1, 1, [0; 4], enc, |d| {
+            d.coding_unit(0, 0, 5, 0)?;
+            Ok((d.cu.inter, d.frame.pred_at(0, 0)))
+        })
+    }
+
+    #[test]
+    fn coding_unit_pred_mode_flag_and_rqt_root_cbf() {
+        // pred_mode_flag 1 is MODE_INTRA: no part_mode above the minimum CB size, then the intra
+        // syntax (mpm_idx 0, chroma mode 4, no split, no cbf).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, true);
+            e.decision(&mut x.prev_intra_luma_pred_flag, true);
+            e.bypass(false);
+            e.decision(&mut x.intra_chroma_pred_mode, false);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_luma[1], false);
+        });
+        assert_eq!(got, (false, Some(0)));
+
+        // A skipped CU has no pred_mode_flag, no rqt_root_cbf and no residual.
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], true);
+            put_merge_idx(e, x, 5, 0);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER | PRED_SKIP)));
+
+        // 2Nx2N with merge_flag: rqt_root_cbf is not coded (1), so the transform tree follows:
+        // no split, no chroma cbf, cbf_luma inferred 1 (its residual is parsed).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], true);
+            e.decision(&mut x.merge_flag, true);
+            put_merge_idx(e, x, 5, 0);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+
+        // 2Nx2N without merge_flag: rqt_root_cbf is coded (0 here: no transform tree).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], true);
+            e.decision(&mut x.merge_flag, false);
+            put_mvd(e, x, [0, 0]);
+            e.decision(&mut x.mvp_flag, false);
+            e.decision(&mut x.rqt_root_cbf, false);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+
+        // 2NxN with merge in both prediction units: rqt_root_cbf is coded (1 here, then the
+        // transform tree).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], false);
+            e.decision(&mut x.part_mode[1], true);
+            e.decision(&mut x.part_mode[3], true);
+            for _ in 0..2 {
+                e.decision(&mut x.merge_flag, true);
+                put_merge_idx(e, x, 5, 0);
+            }
+            e.decision(&mut x.rqt_root_cbf, true);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+    }
+
+    /// transform_tree of an inter 32x32 CU at (0, 0) of part mode `part`.
+    fn tree_run(depth_inter: u32, part: u8, enc: impl FnOnce(&mut Enc, &mut Contexts)) {
+        run_dec(1, depth_inter, [0; 4], enc, |d| {
+            d.cu = Cu {
+                inter: true,
+                part,
+                max_depth: depth_inter,
+                qp_y: 26,
+                ..Cu::default()
+            };
+            let t = Tt {
+                x0: 0,
+                y0: 0,
+                xb: 0,
+                yb: 0,
+                log2: 5,
+                depth: 0,
+                blk: 0,
+            };
+            d.transform_tree(t, (false, false))
+        });
+    }
+
+    #[test]
+    fn inter_split_flag_and_cbf_luma_inference() {
+        // max_transform_hierarchy_depth_inter 0 and PartMode not 2Nx2N: interSplitFlag is 1, so
+        // no split_transform_flag, the tree splits once into four 16x16 blocks (no chroma cbf
+        // below, and no further split at trafoDepth 1), each with a coded cbf_luma.
+        tree_run(0, PART_2NXN, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            for _ in 0..4 {
+                e.decision(&mut x.cbf_luma[0], false);
+            }
+        });
+        // The same with a partition of the other families.
+        tree_run(0, PART_NLX2N, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            for _ in 0..4 {
+                e.decision(&mut x.cbf_luma[0], false);
+            }
+        });
+        // PART_2Nx2N: no inferred split; cbf_luma at trafoDepth 0 without chroma cbf is
+        // inferred 1, so the luma residual follows the chroma flags.
+        tree_run(0, PART_2NX2N, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        // With max_transform_hierarchy_depth_inter 1 split_transform_flag is coded and decides.
+        tree_run(1, PART_2NXN, |e, x| {
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        // A chroma cbf at trafoDepth 0: cbf_luma is coded (ctxInc 1), here 0, then the Cb
+        // residual (16x16 chroma block: last-position ctxInc 15, greater1 ctxInc 17).
+        tree_run(1, PART_2NX2N, |e, x| {
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], true);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_luma[1], false);
+            put_dc(e, x, 15, 17);
+        });
+    }
 }
