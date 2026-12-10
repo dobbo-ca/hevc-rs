@@ -1,0 +1,428 @@
+//! The streaming `Decoder` (push access units, pull pictures, flush) against the whole-stream
+//! entry points, on the streams of the test encoder in `common`: the same pictures and errors,
+//! whatever the number of access units per push and of threads (docs/inter.md, "Streaming
+//! decoder (A0)").
+
+mod common;
+
+use hevc::{Decoder, Error, Limits, Options, Picture};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static NO: AtomicBool = AtomicBool::new(false);
+
+fn limits(max_threads: usize) -> Limits {
+    Limits {
+        max_threads,
+        ..Limits::default()
+    }
+}
+
+fn spec(width: u32, height: u32, pictures: usize) -> common::Spec {
+    common::Spec {
+        width,
+        height,
+        pictures,
+        ..Default::default()
+    }
+}
+
+/// `per` access units per push, a pull after each push, a flush at the end (after an error too).
+/// The first error stops the pushes. The tag of a push is the index of its first access unit
+/// divided by `per`.
+fn streamed(
+    aus: &[&[u8]],
+    per: usize,
+    opts: &Options,
+    limits: &Limits,
+) -> (Result<(), Error>, Vec<(u64, Picture)>) {
+    let mut d = Decoder::new(opts, limits).unwrap();
+    let mut got = Vec::new();
+    let mut res = Ok(());
+    for (i, chunk) in aus.chunks(per).enumerate() {
+        if let Err(e) = d.push(&chunk.concat(), i as u64, &NO) {
+            res = Err(e);
+            break;
+        }
+        while let Some(p) = d.pull() {
+            got.push(p);
+        }
+    }
+    let f = d.flush();
+    if res.is_ok() {
+        res = f;
+    }
+    while let Some(p) = d.pull() {
+        got.push(p);
+    }
+    (res, got)
+}
+
+/// Streams `s` pushed 1, 2, 3 and all access units per call against `decode_into`: on success
+/// the same pictures, on an error the same error and the same pictures (the streams here fail in
+/// their last picture or at a P slice, never before a parameter set, see
+/// `an_error_after_a_complete_picture_keeps_it`).
+fn check(name: &str, s: &[u8], opts: &Options, threads: usize) {
+    let aus = common::access_units(s);
+    assert_eq!(aus.concat(), s, "{name}: the access units cover the stream");
+    let mut want = Vec::new();
+    let r = hevc::decode_into(s, opts, &limits(threads), &NO, &mut want);
+    for per in [1, 2, 3, aus.len().max(1)] {
+        let (res, got) = streamed(&aus, per, opts, &limits(threads));
+        let got: Vec<Picture> = got.into_iter().map(|(_, p)| p).collect();
+        let what = format!("{name}, {per} per push, {threads} threads");
+        match &r {
+            // `NoPicture` of the whole-stream call is `Ok` with no picture here.
+            Ok(()) | Err(Error::NoPicture) => {
+                assert_eq!(res, Ok(()), "{what}");
+            }
+            Err(e) => assert_eq!(res.as_ref(), Err(e), "{what}"),
+        }
+        assert!(
+            got == want,
+            "{what}: {} pictures, {} wanted",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
+/// The streams of `tests/threads.rs` and `tests/limits.rs` that the test encoder builds: sizes,
+/// several pictures, parameter sets before every picture, a large SPS, pictures that are not
+/// output, a last picture that fails, a P slice after the pictures, no input at all.
+fn streams() -> Vec<(String, Vec<u8>)> {
+    let mut v = Vec::new();
+    for (w, h, n) in [(32, 32, 1), (64, 64, 1), (128, 96, 3), (256, 256, 6)] {
+        v.push((format!("{w}x{h}x{n}"), common::stream(&spec(w, h, n))));
+    }
+    for hidden in [2, 6] {
+        v.push((
+            format!("hidden {hidden}"),
+            common::stream(&common::Spec {
+                hidden,
+                ..spec(256, 256, 6)
+            }),
+        ));
+    }
+    v.push((
+        "repeat".into(),
+        common::stream(&common::Spec {
+            repeat: true,
+            ..spec(256, 256, 8)
+        }),
+    ));
+    v.push((
+        "big sps".into(),
+        common::stream(&common::Spec {
+            repeat: true,
+            big_sps: true,
+            ..spec(128, 128, 4)
+        }),
+    ));
+    for (n, hidden) in [(3, 0), (6, 3), (6, 1)] {
+        v.push((
+            format!("bad last {n}/{hidden}"),
+            common::stream(&common::Spec {
+                hidden,
+                bad_last: true,
+                ..spec(256, 256, n)
+            }),
+        ));
+    }
+    let mut p = common::stream(&spec(128, 128, 3));
+    p.extend_from_slice(&[0, 0, 0, 1, 1 << 1, 1, 0xD0, 0x40, 0x01]);
+    v.push(("p slice".into(), p));
+    v.push(("empty".into(), Vec::new()));
+    v
+}
+
+#[test]
+fn every_stream_gives_the_pictures_of_decode_into() {
+    let all = Options::default();
+    let checked = Options {
+        check_hash: true,
+        ..all
+    };
+    let bare = Options {
+        deblocking: false,
+        sao: false,
+        metadata: false,
+        ..all
+    };
+    for (name, s) in streams() {
+        for opts in [all, checked, bare] {
+            for threads in [1, 8] {
+                check(&name, &s, &opts, threads);
+            }
+        }
+    }
+}
+
+/// 7.4.2.4.4: a parameter set or a prefix SEI between two slice segments of one picture does not
+/// start an access unit; one before the first slice segment of the next picture does, and so do
+/// the ones at the end of the stream.
+#[test]
+fn the_splitter_holds_back_units_until_the_next_slice_segment() {
+    fn nal(kind: u8, payload: &[u8]) -> Vec<u8> {
+        [&[0, 0, 0, 1, kind << 1, 1][..], payload].concat()
+    }
+    let units = [
+        nal(19, &[0x80, 0x11]), // first slice segment of picture 0
+        nal(39, &[0x05]),       // prefix SEI between two slice segments
+        nal(19, &[0x00, 0x22]), // second slice segment
+        nal(34, &[0x33]),       // PPS, then AUD: picture 1 starts here
+        nal(35, &[0x50]),
+        nal(19, &[0x80, 0x44]), // first slice segment of picture 1
+        nal(34, &[0x55]),       // at the end of the stream: an access unit of its own
+    ];
+    let s = units.concat();
+    let aus = common::access_units(&s);
+    let want = [
+        units[..3].concat(),
+        units[3..6].concat(),
+        units[6..].concat(),
+    ];
+    assert_eq!(aus.len(), 3);
+    for (got, want) in aus.iter().zip(&want) {
+        assert_eq!(got, &want.as_slice());
+    }
+    assert!(common::access_units(&[]).is_empty());
+}
+
+#[test]
+fn a_picture_comes_out_at_the_push_that_ends_it() {
+    let opts = Options::default();
+    // The test streams have no reordering: one picture per push, none for a hidden one.
+    for hidden in [0, 2] {
+        let s = common::stream(&common::Spec {
+            hidden,
+            ..spec(128, 128, 4)
+        });
+        let aus = common::access_units(&s);
+        let mut d = Decoder::new(&opts, &limits(1)).unwrap();
+        for (i, au) in aus.iter().enumerate() {
+            d.push(au, 10 + i as u64, &NO).unwrap();
+            if i < 4 - hidden {
+                let (tag, pic) = d.pull().unwrap();
+                assert_eq!((tag, pic.poc), (10 + i as u64, 0), "push {i}");
+            }
+            assert!(d.pull().is_none(), "push {i}");
+        }
+        d.flush().unwrap();
+        assert!(d.pull().is_none());
+    }
+}
+
+#[test]
+fn flush_on_a_new_decoder_is_ok_and_twice_is_once() {
+    let mut d = Decoder::new(&Options::default(), &limits(1)).unwrap();
+    d.flush().unwrap();
+    assert!(d.pull().is_none());
+    let s = common::stream(&spec(64, 64, 2));
+    for au in common::access_units(&s) {
+        d.push(au, 0, &NO).unwrap();
+    }
+    d.flush().unwrap();
+    d.flush().unwrap();
+    let n = std::iter::from_fn(|| d.pull()).count();
+    assert_eq!(n, 2);
+}
+
+#[test]
+fn flush_then_the_stream_again_is_an_end_of_bitstream_and_the_stream() {
+    let opts = Options::default();
+    let s = common::stream(&spec(128, 128, 3));
+    let mut twice = s.clone();
+    twice.extend_from_slice(&[0, 0, 0, 1, 37 << 1, 1]);
+    twice.extend_from_slice(&s);
+    let want = hevc::decode(&twice, &opts, &limits(1), &NO).unwrap();
+    assert_eq!(want.len(), 6);
+    let mut d = Decoder::new(&opts, &limits(1)).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        for au in common::access_units(&s) {
+            d.push(au, 0, &NO).unwrap();
+        }
+        d.flush().unwrap();
+        got.extend(std::iter::from_fn(|| d.pull()).map(|(_, p)| p));
+    }
+    assert!(got == want);
+}
+
+/// The decoder goes on after a failing push: the access unit is dropped, the others decode.
+#[test]
+fn a_failing_push_drops_its_access_unit_and_the_decoder_goes_on() {
+    let opts = Options::default();
+    let good = common::stream(&spec(256, 256, 3));
+    let bad = common::stream(&common::Spec {
+        bad_last: true,
+        ..spec(256, 256, 3)
+    });
+    let want = hevc::decode(&good, &opts, &limits(1), &NO).unwrap();
+    let (g, b) = (common::access_units(&good), common::access_units(&bad));
+    let p = vec![0, 0, 0, 1, 1 << 1, 1, 0xD0, 0x40, 0x01];
+    for middle in [b[2].to_vec(), p] {
+        let first_two = [g[0], middle.as_slice()].concat();
+        let e = hevc::decode(&first_two, &opts, &limits(1), &NO).unwrap_err();
+        let mut d = Decoder::new(&opts, &limits(1)).unwrap();
+        d.push(g[0], 0, &NO).unwrap();
+        assert_eq!(d.push(&middle, 1, &NO), Err(e));
+        d.push(g[2], 2, &NO).unwrap();
+        d.flush().unwrap();
+        let got: Vec<(u64, Picture)> = std::iter::from_fn(|| d.pull()).collect();
+        assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 2]);
+        assert!(got[0].1 == want[0] && got[1].1 == want[2]);
+    }
+}
+
+/// `decode_into` ends a picture at the next slice segment, so it drops the last picture when a
+/// parameter set fails first; the stream decoder ended it with its push and outputs it.
+#[test]
+fn an_error_after_a_complete_picture_keeps_it() {
+    let opts = Options::default();
+    let s = common::stream(&common::Spec {
+        repeat: true,
+        ..spec(128, 128, 2)
+    });
+    let aus = common::access_units(&s);
+    // A NAL unit with the forbidden bit set, where the second access unit starts.
+    let second = [&[0, 0, 0, 1, 0x80, 1, 0][..], aus[1]].concat();
+    let joined = [aus[0], second.as_slice()].concat();
+    let mut whole = Vec::new();
+    assert!(hevc::decode_into(&joined, &opts, &limits(1), &NO, &mut whole).is_err());
+    assert!(whole.is_empty());
+    let mut d = Decoder::new(&opts, &limits(1)).unwrap();
+    d.push(aus[0], 0, &NO).unwrap();
+    assert!(d.push(&second, 1, &NO).is_err());
+    d.flush().unwrap();
+    let got: Vec<_> = std::iter::from_fn(|| d.pull()).collect();
+    assert_eq!(got.len(), 1);
+    assert!(got[0].1 == hevc::decode(aus[0], &opts, &limits(1), &NO).unwrap()[0]);
+}
+
+#[test]
+fn cancel_fails_the_push_and_the_next_one_goes_on() {
+    let opts = Options::default();
+    let s = common::stream(&spec(128, 128, 3));
+    let aus = common::access_units(&s);
+    let mut d = Decoder::new(&opts, &limits(1)).unwrap();
+    d.push(aus[0], 0, &NO).unwrap();
+    assert_eq!(d.pull().map(|p| p.0), Some(0));
+    let cancel = AtomicBool::new(true);
+    assert_eq!(d.push(aus[1], 1, &cancel), Err(Error::Cancelled));
+    assert!(d.pull().is_none());
+    cancel.store(false, Ordering::Relaxed);
+    d.push(aus[1], 1, &cancel).unwrap();
+    assert_eq!(d.pull().map(|p| p.0), Some(1));
+}
+
+/// One sample per access unit: the NAL units of `au` (4-byte start codes, as the test encoder
+/// writes them) except the parameter sets, with 4-byte lengths.
+fn sample(au: &[u8]) -> Vec<u8> {
+    let mut starts: Vec<usize> = (0..au.len().saturating_sub(3))
+        .filter(|&i| au[i..i + 4] == [0, 0, 0, 1])
+        .collect();
+    starts.push(au.len());
+    let mut out = Vec::new();
+    for w in starts.windows(2) {
+        let nal = &au[w[0] + 4..w[1]];
+        if !(32..=34).contains(&(nal[0] >> 1)) {
+            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+            out.extend_from_slice(nal);
+        }
+    }
+    out
+}
+
+#[test]
+fn hvcc_samples_one_per_push_give_the_pictures_of_decode_hvcc() {
+    let s = common::stream(&spec(128, 128, 4));
+    let (hvcc, _) = common::hvc1(&s);
+    let config = &hvcc[8..];
+    let samples: Vec<Vec<u8>> = common::access_units(&s).into_iter().map(sample).collect();
+    for opts in [
+        Options::default(),
+        Options {
+            check_hash: true,
+            ..Options::default()
+        },
+    ] {
+        for threads in [1, 8] {
+            let want =
+                hevc::decode_hvcc(config, &samples.concat(), &opts, &limits(threads), &NO).unwrap();
+            let mut d = Decoder::with_hvcc(config, &opts, &limits(threads)).unwrap();
+            let mut got = Vec::new();
+            for (i, smp) in samples.iter().enumerate() {
+                d.push(smp, i as u64, &NO).unwrap();
+                got.extend(std::iter::from_fn(|| d.pull()));
+            }
+            d.flush().unwrap();
+            got.extend(std::iter::from_fn(|| d.pull()));
+            assert_eq!(got.iter().map(|g| g.0).collect::<Vec<_>>(), [0, 1, 2, 3]);
+            assert!(got.into_iter().map(|g| g.1).eq(want));
+        }
+    }
+}
+
+/// The parameter sets of the record are read by the constructor: a bad one fails it, and a first
+/// push that is cancelled leaves nothing behind (the next push decodes).
+#[test]
+fn hvcc_parameter_sets_are_read_by_the_constructor() {
+    let opts = Options::default();
+    let s = common::stream(&spec(64, 64, 1));
+    let (hvcc, _) = common::hvc1(&s);
+    let config = &hvcc[8..];
+    let smp = sample(common::access_units(&s)[0]);
+    let cancel = AtomicBool::new(true);
+    let mut d = Decoder::with_hvcc(config, &opts, &limits(1)).unwrap();
+    assert_eq!(d.push(&smp, 0, &cancel), Err(Error::Cancelled));
+    cancel.store(false, Ordering::Relaxed);
+    d.push(&smp, 7, &cancel).unwrap();
+    assert_eq!(d.pull().map(|p| p.0), Some(7));
+    // One array holding an SPS NAL unit with no payload.
+    let mut bad = config[..23].to_vec();
+    bad[22] = 1;
+    bad.extend_from_slice(&[0x80 | 33, 0, 1, 0, 2, 33 << 1, 1]);
+    assert!(matches!(
+        Decoder::with_hvcc(&bad, &opts, &limits(1)).err(),
+        Some(Error::InvalidData(_))
+    ));
+    assert!(matches!(
+        Decoder::with_hvcc(&config[..10], &opts, &limits(1)).err(),
+        Some(Error::InvalidData(_))
+    ));
+}
+
+#[test]
+fn limits_apply_to_the_decoder() {
+    let opts = Options::default();
+    let s = common::stream(&spec(512, 512, 4));
+    let aus = common::access_units(&s);
+    // max_pictures counts the pictures of one push: one at a time is fine, two are not.
+    let one = Limits {
+        max_pictures: 1,
+        ..limits(1)
+    };
+    let mut d = Decoder::new(&opts, &one).unwrap();
+    for au in &aus {
+        d.push(au, 0, &NO).unwrap();
+    }
+    assert_eq!(std::iter::from_fn(|| d.pull()).count(), 4);
+    let mut d = Decoder::new(&opts, &one).unwrap();
+    d.push(aus[0], 0, &NO).unwrap();
+    assert_eq!(
+        d.push(&aus[1..3].concat(), 0, &NO),
+        Err(Error::PictureLimit)
+    );
+    // A budget under one picture is an error at the push, not in the constructor.
+    let tight = Limits {
+        max_alloc: 70_000,
+        ..limits(1)
+    };
+    let mut d = Decoder::new(&opts, &tight).unwrap();
+    assert_eq!(d.push(aus[0], 0, &NO), Err(Error::AllocLimit));
+    let none = Limits {
+        max_alloc: 0,
+        ..limits(1)
+    };
+    assert_eq!(Decoder::new(&opts, &none).err(), Some(Error::AllocLimit));
+}

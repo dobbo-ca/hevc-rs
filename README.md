@@ -25,6 +25,20 @@ println!("{} pictures", pictures.len());
 
 `decode_into` keeps the pictures output before an error. `decode_hvcc` takes the `hvcC` payload and length-prefixed samples. `probe` reads the first SPS without decoding.
 
+For a stream that arrives in pieces (an MP4 demuxer, one sample at a time), `hevc::Decoder` keeps the parameter sets and the DPB between calls:
+
+```rust
+let mut d = hevc::Decoder::new(&Options::default(), &limits)?; // Annex B; with_hvcc(config, ..) for MP4
+for (i, sample) in samples.iter().enumerate() {
+    d.push(sample, i as u64, &cancel)?; // one or more whole access units; the tag comes back
+    while let Some((tag, picture)) = d.pull() { /* output order */ }
+}
+d.flush()?; // end of the stream
+while let Some((tag, picture)) = d.pull() { /* the rest */ }
+```
+
+Memory is the DPB plus the pictures not pulled yet, charged to `max_alloc` over the decoder's life; `max_pictures` counts the pictures of one `push`. Each picture is decoded inside its push, on the calling thread, with the filters in up to `max_threads` bands. A failing push drops its access unit and the decoder goes on (docs/inter.md, "Streaming decoder (A0)").
+
 ## Resource limits
 
 There is no unlimited entry point. Every call takes a `Limits`.

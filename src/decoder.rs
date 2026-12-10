@@ -318,6 +318,8 @@ struct Waiting {
     poc: i32,
     /// PicLatencyCount.
     latency: u32,
+    /// The tag of the push that decoded the picture.
+    tag: u64,
 }
 
 /// The "bumping" conditions of C.5.2.2 / C.5.2.3. `check_full` adds the DPB fullness condition
@@ -470,7 +472,7 @@ fn filter_workers(threads: usize, act: &Active) -> usize {
         .clamp(1, 64)
 }
 
-/// Bytes booked with the box of each picture for its entry in `Decoder::spent` (a B-tree node
+/// Bytes booked with the box of each picture for its entry in `Run::spent` (a B-tree node
 /// holds 5 to 11 entries of 16 bytes plus its links, so an entry costs under 64 bytes; the rest
 /// is slack). Booked in a serial run too, and released with the picture.
 const SPENT_ENTRY: usize = 128;
@@ -480,7 +482,7 @@ const SPENT_ENTRY: usize = 128;
 type Done = Result<Option<(Picture, usize)>>;
 
 /// A job that ended: its ticket, its outcome, and the spent picture. The picture goes back to the
-/// front end so that its bytes are released in ticket order (`Decoder::retire`).
+/// front end so that its bytes are released in ticket order (`Run::retire`).
 type Finished<'a> = (usize, Done, Box<Cur<'a>>);
 
 /// Decodes the slice segments received so far into the frame of `cur`. The segments stay in
@@ -604,18 +606,14 @@ struct Pool<'a, 'p> {
     inflight: usize,
 }
 
-/// Decoder state of one call.
-struct Decoder<'a, 'p> {
-    ledger: &'a Ledger,
-    opts: &'a Options,
-    limits: &'a Limits,
-    cancel: &'a AtomicBool,
-    out: &'a mut Vec<Picture>,
+/// Bytes booked with each entry of the ready queue (`State::ready`) besides its picture: the
+/// tag and the byte count (`to_picture` already books the slot of the `Picture`).
+const READY_ENTRY: usize = 2 * 16;
+
+/// What the decoder keeps between two access units (owned: nothing in it borrows the input).
+struct State {
     store: Store,
-    cur: Option<Cur<'a>>,
     dpb: Vec<Waiting>,
-    /// Pictures started so far (also the `max_pictures` count).
-    pictures: usize,
     /// The next picture is the first of the stream.
     first_pic: bool,
     /// An end of sequence (or bitstream) NAL unit was seen since the last picture.
@@ -626,13 +624,53 @@ struct Decoder<'a, 'p> {
     prev_tid0: (i64, i64),
     /// Prefix SEI messages seen since the last picture started: they belong to the next one.
     pending: SeiSet,
-    pool: Pool<'a, 'p>,
     /// The ticket of the next picture (decode order).
     next_ticket: usize,
-    /// Tickets of the bumped pictures, in output order, until they move to `out`.
-    order: VecDeque<usize>,
+    /// Tickets (and tags) of the bumped pictures, in output order, until they move to the
+    /// output.
+    order: VecDeque<(usize, u64)>,
     /// Finished output pictures by ticket, with the bytes booked for them.
     done: BTreeMap<usize, (Picture, usize)>,
+    /// Output pictures that `Decoder::pull` has not taken yet: tag, picture, bytes booked.
+    ready: VecDeque<(u64, Picture, usize)>,
+    /// The tag of the push in progress.
+    tag: u64,
+}
+
+impl State {
+    fn new() -> Self {
+        Self {
+            store: Store::new(),
+            dpb: Vec::new(),
+            first_pic: true,
+            after_eos: false,
+            skip_rasl: false,
+            prev_tid0: (0, 0),
+            pending: SeiSet::default(),
+            next_ticket: 0,
+            order: VecDeque::new(),
+            done: BTreeMap::new(),
+            ready: VecDeque::new(),
+            tag: 0,
+        }
+    }
+}
+
+/// Decoder state of one call (one push, or one whole-stream call): the borrowed ledger, options
+/// and cancel flag, the [`State`] kept between calls, the picture being built and the workers.
+struct Run<'a, 'p> {
+    ledger: &'a Ledger,
+    opts: &'a Options,
+    limits: &'a Limits,
+    cancel: &'a AtomicBool,
+    st: &'a mut State,
+    /// Where the output pictures go: the whole-stream entry points give a `Vec`; None puts them
+    /// in `State::ready`.
+    out: Option<&'a mut Vec<Picture>>,
+    cur: Option<Cur<'a>>,
+    /// Pictures started so far in this call (also the `max_pictures` count).
+    pictures: usize,
+    pool: Pool<'a, 'p>,
     /// Spent pictures (their jobs are done) that wait for the earlier ones, by ticket.
     spent: BTreeMap<usize, Box<Cur<'a>>>,
     /// The ticket of the next picture to drop: every earlier one is dropped.
@@ -646,30 +684,28 @@ struct Decoder<'a, 'p> {
     cancelled: bool,
 }
 
-impl<'a, 'p> Decoder<'a, 'p> {
+impl<'a, 'p> Run<'a, 'p> {
+    /// A call on `st`. Every earlier picture is retired (a call ends with no job in flight), so
+    /// `retired` starts at the next ticket.
     fn new(
         ledger: &'a Ledger,
         opts: &'a Options,
         limits: &'a Limits,
         cancel: &'a AtomicBool,
-        out: &'a mut Vec<Picture>,
+        st: &'a mut State,
+        out: Option<&'a mut Vec<Picture>>,
         spawn: Option<Spawn<'a, 'p>>,
     ) -> Self {
+        let retired = st.next_ticket;
         Self {
             ledger,
             opts,
             limits,
             cancel,
+            st,
             out,
-            store: Store::new(),
             cur: None,
-            dpb: Vec::new(),
             pictures: 0,
-            first_pic: true,
-            after_eos: false,
-            skip_rasl: false,
-            prev_tid0: (0, 0),
-            pending: SeiSet::default(),
             pool: Pool {
                 threads: limits.max_threads.max(1),
                 spawn,
@@ -681,11 +717,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 workers: 0,
                 inflight: 0,
             },
-            next_ticket: 0,
-            order: VecDeque::new(),
-            done: BTreeMap::new(),
             spent: BTreeMap::new(),
-            retired: 0,
+            retired,
             late: VecDeque::new(),
             replay: false,
             cancelled: false,
@@ -705,7 +738,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
             match nal.kind {
                 32..=34 => {
-                    let old = self.store.param_set(&nal, self.ledger)?;
+                    let old = self.st.store.param_set(&nal, self.ledger)?;
                     // The picture being built may share the replaced set (an `Arc`): its bytes
                     // stay booked with it and come back after the set is freed.
                     if let Some(cur) = self.cur.as_mut() {
@@ -718,13 +751,13 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 // IRAP's C.5.2.2 handling decides between discard and flush.
                 36 => {
                     self.finish_picture(false)?;
-                    self.after_eos = true;
+                    self.st.after_eos = true;
                 }
                 // End of bitstream: the picture is complete and the DPB is flushed.
                 37 => {
                     self.finish_picture(false)?;
                     self.flush()?;
-                    self.after_eos = true;
+                    self.st.after_eos = true;
                 }
                 39 => self.sei_nal(&nal, false)?,
                 40 => self.sei_nal(&nal, true)?,
@@ -733,9 +766,12 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
         }
         self.finish_picture(false)?;
-        self.flush()?;
+        // Only a whole-stream call ends the stream here; a push leaves the DPB to C.5.2.
+        if self.out.is_some() {
+            self.flush()?;
+        }
         self.finish_jobs()?;
-        if self.pictures == 0 {
+        if self.out.is_some() && self.pictures == 0 {
             return Err(Error::NoPicture);
         }
         Ok(())
@@ -757,7 +793,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 }
                 (&mut cur.sei, Some(&mut cur.booked))
             }
-            _ => (&mut self.pending, None),
+            _ => (&mut self.st.pending, None),
         };
         let before = set.charged;
         let mut res = Ok(());
@@ -778,16 +814,16 @@ impl<'a, 'p> Decoder<'a, 'p> {
 
     /// Drops the pending prefix SEI messages (their picture is not decoded).
     fn clear_pending(&mut self) {
-        let n = self.pending.charged;
+        let n = self.st.pending.charged;
         self.release(n);
-        self.pending = SeiSet::default();
+        self.st.pending = SeiSet::default();
     }
 
     /// One slice segment NAL unit.
     fn vcl(&mut self, nal: &Nal<'_>) -> Result<()> {
         // 8.1: RASL pictures of an IRAP with NoRaslOutputFlag = 1 are not decoded (the previous
         // picture is complete, so a suffix SEI of the skipped picture cannot reach it).
-        if matches!(nal.kind, 8 | 9) && self.skip_rasl {
+        if matches!(nal.kind, 8 | 9) && self.st.skip_rasl {
             self.clear_pending();
             return self.finish_picture(false);
         }
@@ -798,7 +834,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         // after the intra prefix, or a one-picture call, spawns nothing. The errors come in the
         // same order as before: the job of the previous picture, then the header.
         let first = r.first().is_some_and(|b| b & 0x80 != 0);
-        let sh = self.store.slice_header(&r, nal.kind);
+        let sh = self.st.store.slice_header(&r, nal.kind);
         if first {
             let more = sh.is_ok() && self.pictures < self.limits.max_pictures;
             self.finish_picture(more).or_else(|e| self.fail(e))?;
@@ -809,7 +845,9 @@ impl<'a, 'p> Decoder<'a, 'p> {
         } else if let Some(cur) = self.cur.as_mut() {
             // A prefix SEI between two slice segments belongs to this picture (7.4.2.4.4).
             let before = cur.sei.charged;
-            let freed = cur.sei.append(&mut self.pending, self.limits.max_metadata);
+            let freed = cur
+                .sei
+                .append(&mut self.st.pending, self.limits.max_metadata);
             cur.booked.n += cur.sei.charged - before;
             self.release(freed);
         }
@@ -829,11 +867,11 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// this point are done by now, so while their jobs are in flight (`retired < next_ticket`)
     /// the bytes wait for them: the memory the jobs see never drops below the serial one.
     fn release(&mut self, n: usize) {
-        if self.retired >= self.next_ticket {
+        if self.retired >= self.st.next_ticket {
             self.ledger.release(n);
             return;
         }
-        let barrier = self.next_ticket;
+        let barrier = self.st.next_ticket;
         if let Some(l) = self.late.back_mut()
             && l.0 == barrier
         {
@@ -884,13 +922,14 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let irap = (16..=23).contains(&kind);
         // NoRaslOutputFlag (8.1.3): IDR, BLA, and a CRA that is first in the stream or follows
         // an end of sequence NAL unit (HandleCraAsBlaFlag is 0).
-        let no_rasl = irap && (kind <= 20 || self.first_pic || self.after_eos);
+        let no_rasl = irap && (kind <= 20 || self.st.first_pic || self.st.after_eos);
         let act = self
+            .st
             .store
             .activate(sh.pps_id, self.limits, &mut self.pictures, ledger)?;
         let sps = Arc::clone(&act.sps);
         if irap {
-            self.skip_rasl = no_rasl;
+            self.st.skip_rasl = no_rasl;
         }
         // 8.3.1.
         let max_lsb = 1i64 << sps.log2_max_poc_lsb;
@@ -898,7 +937,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let msb = if irap && no_rasl {
             0
         } else {
-            let (prev_lsb, prev_msb) = self.prev_tid0;
+            let (prev_lsb, prev_msb) = self.st.prev_tid0;
             if lsb < prev_lsb && prev_lsb - lsb >= max_lsb / 2 {
                 prev_msb + max_lsb
             } else if lsb > prev_lsb && lsb - prev_lsb > max_lsb / 2 {
@@ -917,14 +956,14 @@ impl<'a, 'p> Decoder<'a, 'p> {
         // prevTid0Pic: TemporalId 0, not RASL, RADL or a sub-layer non-reference picture.
         let sub_layer_non_ref = kind <= 14 && kind.is_multiple_of(2);
         if nal.temporal_id == 0 && !(6..=9).contains(&kind) && !sub_layer_non_ref {
-            self.prev_tid0 = (lsb, msb);
+            self.st.prev_tid0 = (lsb, msb);
         }
         // C.5.2.2.
         let Some(ordering) = sps.ordering.last().copied() else {
             self.release(act.charged);
             return Err(Error::InvalidData("sub-layer ordering info"));
         };
-        let freed = if irap && no_rasl && !self.first_pic {
+        let freed = if irap && no_rasl && !self.st.first_pic {
             // A CRA here follows an end of sequence: NoOutputOfPriorPicsFlag is 1 for it.
             if kind == 21 || sh.no_output_of_prior_pics {
                 self.discard_all();
@@ -934,7 +973,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             }
         } else {
             let mut r = Ok(());
-            while r.is_ok() && must_bump(&self.dpb, &ordering, true) {
+            while r.is_ok() && must_bump(&self.st.dpb, &ordering, true) {
                 r = self.bump();
             }
             r
@@ -950,9 +989,9 @@ impl<'a, 'p> Decoder<'a, 'p> {
                 return Err(e);
             }
         };
-        self.first_pic = false;
-        self.after_eos = false;
-        let sei = std::mem::take(&mut self.pending);
+        self.st.first_pic = false;
+        self.st.after_eos = false;
+        let sei = std::mem::take(&mut self.st.pending);
         let booked = Booked {
             ledger,
             n: frame.charged + act.charged + sei.charged,
@@ -1039,7 +1078,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
             .ok_or(Error::InvalidData("sub-layer ordering info"))?;
         let (poc, output) = (cur.poc, cur.output);
         if output {
-            self.dpb.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+            self.st.dpb.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         }
         // The picture travels boxed (to a worker, back on the results channel, in `spent`): the
         // channel blocks and map nodes hold a pointer, not the picture. The box is booked here,
@@ -1047,8 +1086,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
         let n = size_of::<Cur<'_>>() + SPENT_ENTRY;
         self.ledger.reserve(n)?;
         cur.booked.n += n;
-        let ticket = self.next_ticket;
-        self.next_ticket += 1;
+        let ticket = self.st.next_ticket;
+        self.st.next_ticket += 1;
         self.submit(
             Job {
                 ticket,
@@ -1058,18 +1097,19 @@ impl<'a, 'p> Decoder<'a, 'p> {
         )?;
         if output {
             // C.5.2.3: latency counts of the pictures that follow the current one in output order.
-            for w in &mut self.dpb {
+            for w in &mut self.st.dpb {
                 if w.poc > poc {
                     w.latency = w.latency.saturating_add(1);
                 }
             }
-            self.dpb.push(Waiting {
+            self.st.dpb.push(Waiting {
                 ticket,
                 poc,
                 latency: 0,
+                tag: self.st.tag,
             });
         }
-        while must_bump(&self.dpb, &ordering, false) {
+        while must_bump(&self.st.dpb, &ordering, false) {
             self.bump()?;
         }
         self.check()
@@ -1174,7 +1214,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// Stores the result of a job that did not fail.
     fn keep(&mut self, ticket: usize, res: Option<(Picture, usize)>) {
         if let Some(r) = res {
-            self.done.insert(ticket, r);
+            self.st.done.insert(ticket, r);
         }
     }
 
@@ -1225,20 +1265,33 @@ impl<'a, 'p> Decoder<'a, 'p> {
             if self.replay {
                 return Ok(());
             }
-            let Some(&t) = self.order.front() else {
+            let Some(&(t, tag)) = self.st.order.front() else {
                 return Ok(());
             };
-            if !self.done.contains_key(&t) {
+            if !self.st.done.contains_key(&t) {
                 if wait && self.pool.inflight > 0 {
                     self.collect(true);
                     continue;
                 }
                 return Ok(());
             }
-            self.out.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-            self.order.pop_front();
-            if let Some((pic, _)) = self.done.remove(&t) {
-                self.out.push(pic);
+            // Room first, so that a failure leaves the picture where it is.
+            match self.out.as_mut() {
+                Some(out) => out.try_reserve(1).map_err(|_| Error::OutOfMemory)?,
+                None => {
+                    self.ledger.reserve(READY_ENTRY)?;
+                    if self.st.ready.try_reserve(1).is_err() {
+                        self.ledger.release(READY_ENTRY);
+                        return Err(Error::OutOfMemory);
+                    }
+                }
+            }
+            self.st.order.pop_front();
+            match (self.st.done.remove(&t), self.out.as_mut()) {
+                (Some((pic, _)), Some(out)) => out.push(pic),
+                (Some((pic, n)), None) => self.st.ready.push_back((tag, pic, n + READY_ENTRY)),
+                (None, Some(_)) => {}
+                (None, None) => self.ledger.release(READY_ENTRY),
             }
         }
     }
@@ -1256,6 +1309,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// C.5.2.4: outputs the waiting picture with the smallest PicOrderCntVal.
     fn bump(&mut self) -> Result<()> {
         let Some(i) = self
+            .st
             .dpb
             .iter()
             .enumerate()
@@ -1264,15 +1318,18 @@ impl<'a, 'p> Decoder<'a, 'p> {
         else {
             return Ok(());
         };
-        self.order.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-        let w = self.dpb.remove(i);
-        self.order.push_back(w.ticket);
+        self.st
+            .order
+            .try_reserve(1)
+            .map_err(|_| Error::OutOfMemory)?;
+        let w = self.st.dpb.remove(i);
+        self.st.order.push_back((w.ticket, w.tag));
         self.commit(false)
     }
 
     /// Outputs every waiting picture in POC order.
     fn flush(&mut self) -> Result<()> {
-        while !self.dpb.is_empty() {
+        while !self.st.dpb.is_empty() {
             self.bump()?;
         }
         Ok(())
@@ -1285,8 +1342,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
         while self.pool.inflight > 0 {
             self.collect(true);
         }
-        for w in std::mem::take(&mut self.dpb) {
-            if let Some((_, charged)) = self.done.remove(&w.ticket) {
+        for w in std::mem::take(&mut self.st.dpb) {
+            if let Some((_, charged)) = self.st.done.remove(&w.ticket) {
                 self.ledger.release(charged);
             }
         }
@@ -1295,7 +1352,8 @@ impl<'a, 'p> Decoder<'a, 'p> {
     /// After the error `e` of the stream: the pictures decoded so far are output. The jobs come
     /// first (they precede the partial picture in decode order); then the slice segments of the
     /// partial picture are decoded, and an error there replaces `e`, as eager decoding would
-    /// have raised it before `e`. Returns that error.
+    /// have raised it before `e`. Returns that error. A push (no `out`) does not flush: it drops
+    /// the partial picture and the prefix SEI messages waiting for it, and the DPB stays.
     fn recover(&mut self, e: &Error) -> Option<Error> {
         while self.pool.inflight > 0 {
             self.collect(true);
@@ -1309,9 +1367,13 @@ impl<'a, 'p> Decoder<'a, 'p> {
         {
             over = decode_slices(&mut cur, self.opts, self.cancel).err();
         }
-        // Out of memory while flushing leaves the rest of the DPB behind.
-        let _ = self.flush();
-        let _ = self.commit(true);
+        if self.out.is_some() {
+            // Out of memory while flushing leaves the rest of the DPB behind.
+            let _ = self.flush();
+            let _ = self.commit(true);
+        } else {
+            self.clear_pending();
+        }
         over
     }
 }
@@ -1320,7 +1382,7 @@ impl<'a, 'p> Decoder<'a, 'p> {
 /// and whether the call must run again with one thread: a worker job failed or the memory ran
 /// out while workers existed, so the serial run decides the result.
 fn drive<'n>(
-    d: &mut Decoder<'_, '_>,
+    d: &mut Run<'_, '_>,
     nals: impl Iterator<Item = Result<Nal<'n>>>,
 ) -> (Result<()>, bool) {
     let mut r = d.stream(nals);
@@ -1338,18 +1400,20 @@ fn drive<'n>(
     (r, replay)
 }
 
-/// One run of the NAL loop with a new ledger. Threads are used when `max_threads` is above 1.
+/// One run of the NAL loop over `st`. Threads are used when `max_threads` is above 1 and `out`
+/// is given (a whole-stream call: only it can replay).
 fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
     ledger: &'a Ledger,
-    make: &impl Fn() -> I,
+    nals: I,
     opts: &'a Options,
     limits: &'a Limits,
     cancel: &'a AtomicBool,
-    out: &'a mut Vec<Picture>,
+    st: &'a mut State,
+    out: Option<&'a mut Vec<Picture>>,
 ) -> (Result<()>, bool) {
-    if limits.max_threads <= 1 {
-        let mut d = Decoder::new(ledger, opts, limits, cancel, out, None);
-        return drive(&mut d, make());
+    if limits.max_threads <= 1 || out.is_none() {
+        let mut d = Run::new(ledger, opts, limits, cancel, st, out, None);
+        return drive(&mut d, nals);
     }
     // `move`: the references keep their full lifetime `'a`, which the boxed worker closures need.
     std::thread::scope(move |s| {
@@ -1364,9 +1428,9 @@ fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
             Err(_) => false,
         };
         let r = {
-            let mut d = Decoder::new(ledger, opts, limits, cancel, out, Some(&spawn));
+            let mut d = Run::new(ledger, opts, limits, cancel, st, out, Some(&spawn));
             // `d` drops at the end of this block: its sender closes and the workers return.
-            drive(&mut d, make())
+            drive(&mut d, nals)
         };
         // Join every worker by its handle: the scope alone waits for the closures, not for the
         // OS threads to exit, and a following call must not see them (`max_threads` counts
@@ -1378,6 +1442,167 @@ fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
     })
 }
 
+/// Decodes pictures from a stream given in pieces: push access units, pull pictures in output
+/// order, flush at the end of the stream (docs/inter.md, "Streaming decoder (A0)").
+///
+/// The decoder keeps the parameter sets, the POC state and the pictures waiting for output
+/// between calls, and borrows nothing between them. Memory is charged to `Limits::max_alloc`
+/// over the decoder's whole life: the parameter sets, the pictures of the DPB and the pictures
+/// that were output but not pulled yet. A caller that never pulls gets [`Error::AllocLimit`].
+///
+/// Only intra pictures decode for now; a P or B slice is [`Error::InterSlice`].
+///
+/// A picture is decoded at the end of its push, on the calling thread, with deblocking and SAO
+/// in up to `max_threads` bands; no thread outlives a call. The pictures of a stream pushed in
+/// pieces are those of [`decode`] over the whole stream. After an error the output can hold one
+/// more picture than [`decode_into`] gives: the picture that ended before the failing NAL unit
+/// (`decode_into` ends a picture at the next slice segment, and drops it if a parameter set
+/// fails first).
+pub struct Decoder {
+    ledger: Ledger,
+    opts: Options,
+    limits: Limits,
+    /// None: Annex B; else the NAL length size of the `hvcC` record.
+    len_size: Option<usize>,
+    st: State,
+}
+
+impl Decoder {
+    fn start(opts: &Options, limits: &Limits, len_size: Option<usize>) -> Result<Decoder> {
+        let ledger = Ledger::default();
+        ledger.reset(limits.max_alloc, 0)?;
+        Ok(Decoder {
+            ledger,
+            opts: *opts,
+            limits: *limits,
+            len_size,
+            st: State::new(),
+        })
+    }
+
+    /// Runs the NAL units `nals` over this decoder; see [`attempt_with`].
+    fn push_with<'n, I: Iterator<Item = Result<Nal<'n>>>>(
+        &mut self,
+        nals: I,
+        tag: u64,
+        cancel: &AtomicBool,
+        out: Option<&mut Vec<Picture>>,
+    ) -> (Result<()>, bool) {
+        let Decoder {
+            ledger,
+            opts,
+            limits,
+            st,
+            ..
+        } = self;
+        st.tag = tag;
+        attempt_with(ledger, nals, opts, limits, cancel, st, out)
+    }
+
+    /// A decoder for an Annex B byte stream.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocLimit`] when `limits.max_alloc` is below the small reserve every decoder
+    /// books.
+    pub fn new(opts: &Options, limits: &Limits) -> Result<Decoder> {
+        Self::start(opts, limits, None)
+    }
+
+    /// A decoder for MP4 / HEIF samples: `config` is the `hvcC` box payload, whose parameter
+    /// sets are read now; every [`push`](Decoder::push) then holds NAL units with the record's
+    /// length size.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidData`] for a bad record or a bad parameter set in it,
+    /// [`Error::Unsupported`], [`Error::AllocLimit`] and [`Error::OutOfMemory`].
+    pub fn with_hvcc(config: &[u8], opts: &Options, limits: &Limits) -> Result<Decoder> {
+        let hv = nal::parse_hvcc(config)?;
+        let mut d = Self::start(opts, limits, Some(hv.length_size))?;
+        // No cancel flag: only parameter sets and SEI are read, so no picture is decoded here
+        // (any other NAL unit of the record is skipped).
+        let never = AtomicBool::new(false);
+        let nals = hv
+            .nals
+            .iter()
+            .copied()
+            .map(nal::header)
+            .filter(|r| match r {
+                Ok(n) => matches!(n.kind, 32..=34 | 39 | 40),
+                Err(_) => true,
+            });
+        let (r, _) = d.push_with(nals, 0, &never, None);
+        r?;
+        Ok(d)
+    }
+
+    /// Decodes `data`: one or more whole access units (an MP4 sample is one), Annex B or
+    /// length-prefixed as the constructor says. `tag` (a sample index or a timestamp) comes back
+    /// with every picture these access units produce. The last picture of `data` is complete
+    /// when the call returns, so [`pull`](Decoder::pull) gives every picture that C.5.2 outputs
+    /// by then. `data` must end at an access unit boundary: a picture split over two pushes is
+    /// [`Error::InvalidData`].
+    ///
+    /// Limits: `max_pictures` counts the pictures started in this call. The cancel flag is read
+    /// before every NAL unit and every CTU.
+    ///
+    /// A failing push drops the access unit it fails in (its slice segments and the SEI messages
+    /// waiting for it) and reads no further NAL unit of `data`; the pictures of the earlier
+    /// access units, the parameter sets and the DPB stay, and the next push goes on. The start
+    /// of the failing picture is not undone: a failed IRAP picture has used up the start of its
+    /// coded video sequence (and C.5.2.2 has run), so do not retry it as it is; flush and seek
+    /// to a sync sample. A picture whose reference was dropped is an error until the next IRAP
+    /// picture.
+    ///
+    /// # Errors
+    ///
+    /// The variants of [`decode_into`] except [`Error::NoPicture`]: a push with no picture is
+    /// `Ok`.
+    pub fn push(&mut self, data: &[u8], tag: u64, cancel: &AtomicBool) -> Result<()> {
+        let (r, _) = match self.len_size {
+            None => self.push_with(nal::annexb(data), tag, cancel, None),
+            Some(n) => self.push_with(nal::length_prefixed(data, n), tag, cancel, None),
+        };
+        r
+    }
+
+    /// The next output picture, in output order, with the tag of the push that decoded it. Does
+    /// no work; the picture's bytes leave the ledger.
+    pub fn pull(&mut self) -> Option<(u64, Picture)> {
+        let (tag, pic, n) = self.st.ready.pop_front()?;
+        self.ledger.release(n);
+        Some((tag, pic))
+    }
+
+    /// The end of the bitstream: every picture waiting in the DPB is output (then
+    /// [`pull`](Decoder::pull) it), and the next IRAP picture starts a new coded video sequence.
+    /// Pushing after a flush is a seek: start at a sync sample. Flushing twice is flushing once.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AllocLimit`] and [`Error::OutOfMemory`] (the pictures not output yet stay in the
+    /// DPB or the output queue; a retry outputs them).
+    pub fn flush(&mut self) -> Result<()> {
+        let cancel = AtomicBool::new(false);
+        let Decoder {
+            ledger,
+            opts,
+            limits,
+            st,
+            ..
+        } = self;
+        let mut run = Run::new(ledger, opts, limits, &cancel, st, None, None);
+        // A bumped picture a failed push left in the output queue comes out first.
+        run.commit(false)?;
+        run.flush()?;
+        run.st.after_eos = true;
+        Ok(())
+    }
+}
+
+/// One whole-stream call: a new decoder, the NAL units of `make()` as one push, then the end of
+/// the stream. Returns the result and whether the call must run again with one thread.
 fn attempt<'n, I: Iterator<Item = Result<Nal<'n>>>>(
     make: &impl Fn() -> I,
     opts: &Options,
@@ -1385,11 +1610,10 @@ fn attempt<'n, I: Iterator<Item = Result<Nal<'n>>>>(
     cancel: &AtomicBool,
     out: &mut Vec<Picture>,
 ) -> (Result<()>, bool) {
-    let ledger = Ledger::default();
-    if let Err(e) = ledger.reset(limits.max_alloc, 0) {
-        return (Err(e), false);
+    match Decoder::start(opts, limits, None) {
+        Ok(mut d) => d.push_with(make(), 0, cancel, Some(out)),
+        Err(e) => (Err(e), false),
     }
-    attempt_with(&ledger, make, opts, limits, cancel, out)
 }
 
 /// The NAL loop shared by Annex B and length-prefixed input; `make` gives the NAL units again for
@@ -1685,8 +1909,14 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+// The integration tests' encoder: real streams for the unit tests of the streaming decoder.
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod common;
+
 #[cfg(test)]
 mod tests {
+    use super::common;
     use super::*;
 
     #[test]
@@ -1839,7 +2069,16 @@ mod tests {
             AtomicBool::new(false),
         );
         let mut out = Vec::new();
-        let mut d = Decoder::new(&ledger, &opts, &limits, &cancel, &mut out, None);
+        let mut st = State::new();
+        let mut d = Run::new(
+            &ledger,
+            &opts,
+            &limits,
+            &cancel,
+            &mut st,
+            Some(&mut out),
+            None,
+        );
         // left[i]: what the ledger has left when unit i is read, so after unit i - 1.
         let left = RefCell::new(Vec::new());
         let nals = units.iter().map(|&(kind, payload)| {
@@ -1891,26 +2130,36 @@ mod tests {
             AtomicBool::new(false),
         );
         let mut out = Vec::new();
-        let mut d = Decoder::new(&ledger, &opts, &limits, &cancel, &mut out, None);
+        let mut st = State::new();
+        let mut d = Run::new(
+            &ledger,
+            &opts,
+            &limits,
+            &cancel,
+            &mut st,
+            Some(&mut out),
+            None,
+        );
         // Decode order 0, 1, 2 with POC 2, 0, 1: the output order is tickets 1, 2, 0.
         for (ticket, poc) in [(0usize, 2), (1, 0), (2, 1)] {
-            d.dpb.push(Waiting {
+            d.st.dpb.push(Waiting {
                 ticket,
                 poc,
                 latency: 0,
+                tag: 0,
             });
         }
         d.keep(2, Some((picture(1), 0)));
         d.flush().unwrap();
         // The head (ticket 1) has not arrived: nothing is output, nothing is skipped.
-        assert!(d.out.is_empty());
+        assert!(d.out.as_ref().is_some_and(|o| o.is_empty()));
         d.keep(1, Some((picture(0), 0)));
         d.commit(false).unwrap();
-        assert_eq!(d.out.iter().map(|p| p.poc).collect::<Vec<_>>(), [0, 1]);
+        assert_eq!(pocs(&d), [0, 1]);
         d.keep(0, Some((picture(2), 0)));
         d.finish_jobs().unwrap();
-        assert_eq!(d.out.iter().map(|p| p.poc).collect::<Vec<_>>(), [0, 1, 2]);
-        assert!(d.done.is_empty() && d.order.is_empty() && d.dpb.is_empty());
+        assert_eq!(pocs(&d), [0, 1, 2]);
+        assert!(d.st.done.is_empty() && d.st.order.is_empty() && d.st.dpb.is_empty());
     }
 
     #[test]
@@ -1924,12 +2173,22 @@ mod tests {
             AtomicBool::new(false),
         );
         let mut out = Vec::new();
-        let mut d = Decoder::new(&ledger, &opts, &limits, &cancel, &mut out, None);
+        let mut st = State::new();
+        let mut d = Run::new(
+            &ledger,
+            &opts,
+            &limits,
+            &cancel,
+            &mut st,
+            Some(&mut out),
+            None,
+        );
         for ticket in [0usize, 1] {
-            d.dpb.push(Waiting {
+            d.st.dpb.push(Waiting {
                 ticket,
                 poc: 0,
                 latency: 0,
+                tag: 0,
             });
         }
         ledger.reserve(150).unwrap();
@@ -1937,7 +2196,7 @@ mod tests {
         d.keep(1, Some((picture(0), 50)));
         d.discard_all();
         assert_eq!(ledger.left(), before);
-        assert!(d.done.is_empty() && d.dpb.is_empty() && d.out.is_empty());
+        assert!(d.st.done.is_empty() && d.st.dpb.is_empty());
     }
 
     #[test]
@@ -1952,9 +2211,18 @@ mod tests {
             AtomicBool::new(false),
         );
         let mut out = Vec::new();
-        let mut d = Decoder::new(&ledger, &opts, &limits, &cancel, &mut out, None);
+        let mut st = State::new();
+        let mut d = Run::new(
+            &ledger,
+            &opts,
+            &limits,
+            &cancel,
+            &mut st,
+            Some(&mut out),
+            None,
+        );
         // Pictures 0 and 1 are submitted and not dropped yet.
-        d.next_ticket = 2;
+        d.st.next_ticket = 2;
         d.release(10);
         d.release(20);
         assert_eq!(d.late.len(), 1);
@@ -1970,6 +2238,56 @@ mod tests {
         ledger.reserve(5).unwrap();
         d.release(5);
         assert_eq!(ledger.left(), before + 30);
+    }
+
+    fn pocs(d: &Run<'_, '_>) -> Vec<i32> {
+        d.out
+            .as_ref()
+            .map_or_else(Vec::new, |o| o.iter().map(|p| p.poc).collect())
+    }
+
+    #[test]
+    fn decoder_is_send() {
+        fn is_send<T: Send>() {}
+        is_send::<Decoder>();
+    }
+
+    #[test]
+    fn ledger_is_balanced_after_every_push() {
+        let s = common::stream(&common::Spec {
+            width: 128,
+            height: 128,
+            pictures: 4,
+            ..Default::default()
+        });
+        let aus = common::access_units(&s);
+        assert_eq!(aus.len(), 4);
+        let (opts, limits, cancel) = (
+            Options::default(),
+            Limits::default(),
+            AtomicBool::new(false),
+        );
+        let mut d = Decoder::new(&opts, &limits).unwrap();
+        let fresh = d.ledger.left();
+        let mut stored = None;
+        for (i, au) in aus.iter().enumerate() {
+            d.push(au, i as u64, &cancel).unwrap();
+            // The stream has no reordering: the picture of this push is out at once.
+            let (tag, pic) = d.pull().unwrap();
+            assert_eq!(tag, i as u64);
+            assert_eq!(pic.poc, 0);
+            assert!(d.pull().is_none());
+            // After the first push only the parameter sets stay booked, whatever the push count.
+            let left = d.ledger.left();
+            assert!(left < fresh);
+            assert_eq!(*stored.get_or_insert(left), left);
+            // A failing push (a NAL header with the forbidden bit) changes nothing.
+            assert!(d.push(&[0, 0, 1, 0x80, 1, 0], 0, &cancel).is_err());
+            assert_eq!(d.ledger.left(), left);
+        }
+        d.flush().unwrap();
+        assert!(d.pull().is_none());
+        assert_eq!(Some(d.ledger.left()), stored);
     }
 
     #[test]

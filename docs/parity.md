@@ -113,6 +113,10 @@ All of this runs in CI only; nothing is built or run on a developer machine.
    tiles (`TILES_A/B`) and SAO (`SAO_*`). The job fails when a name of `ARM_SET` matches no stream
    or a stream it matches gives no intra prefix. Everything else on aarch64 is covered by the
    cross-tier unit tests and the `*_tiers` fuzz targets (`fuzz-arm64`).
+9. G9 `--stream` equals the default: the oracle pushes one access unit at a time through
+   `hevc::Decoder`, pulls after each push and flushes at the end (`tests/common/split.rs` splits the
+   stream), and every output file equals that of `decode_into` (docs/inter.md, "Streaming decoder
+   (A0)").
 
 ## Counts
 

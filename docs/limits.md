@@ -92,3 +92,16 @@ The cancel flag is read before each NAL unit and before each CTU, per 16 rows of
   size before any input is decoded; the canvas (all planes) is charged before it is allocated,
   with the first input and its SEI still alive; each later input is decoded with what is left,
   one at a time.
+
+## Streaming decoder
+
+`hevc::Decoder` keeps one ledger for its whole life: `max_alloc` is the peak of everything it
+holds at once, that is the stored parameter sets, the pictures waiting in the DPB (at most
+`sps_max_num_reorder_pics`, at most 15, cropped), the pending prefix SEI, the picture being
+decoded during a `push`, and the pictures output but not yet taken with `pull` (a caller that
+never pulls gets `Error::AllocLimit`). `pull` gives a picture's bytes back to the ledger. With a
+pull after each push, memory does not grow with the stream. `max_pictures` counts the pictures
+started in one `push`, not in the decoder's life (a count per decoder would stop a 60 fps video
+after 68 s at the default). A `max_alloc` below the small reserve is `AllocLimit` from
+`Decoder::new`; one below a picture is `AllocLimit` from the push. docs/inter.md, "Streaming
+decoder (A0)".

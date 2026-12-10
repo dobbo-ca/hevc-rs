@@ -137,6 +137,24 @@ pub fn decode_hvcc(config: &[u8], samples: &[u8], opts: &Options, limits: &Limit
     cancel: &AtomicBool) -> Result<Vec<Picture>, Error>;
 pub fn decode_hvcc_into(config: &[u8], samples: &[u8], opts: &Options, limits: &Limits,
     cancel: &AtomicBool, out: &mut Vec<Picture>) -> Result<(), Error>;
+/// A stream given in pieces (src/decoder.rs; docs/inter.md, "Streaming decoder (A0)"). Keeps the
+/// parameter sets, POC state and DPB between calls and borrows nothing between them. `Send`.
+pub struct Decoder { /* private */ }
+impl Decoder {
+    /// Annex B input.
+    pub fn new(opts: &Options, limits: &Limits) -> Result<Decoder, Error>;
+    /// MP4 / HEIF input: `config` is the hvcC payload (its parameter sets are read here); every
+    /// push holds length-prefixed NAL units.
+    pub fn with_hvcc(config: &[u8], opts: &Options, limits: &Limits) -> Result<Decoder, Error>;
+    /// One or more whole access units (an MP4 sample is one). `tag` comes back with every picture
+    /// of them. Each picture is complete when the call returns (decoded on the calling thread,
+    /// filters in bands), so `pull` has every picture C.5.2 outputs by then.
+    pub fn push(&mut self, data: &[u8], tag: u64, cancel: &AtomicBool) -> Result<(), Error>;
+    /// The next output picture, in output order, and its tag. No work, no error.
+    pub fn pull(&mut self) -> Option<(u64, Picture)>;
+    /// End of the bitstream: every picture waiting in the DPB is output.
+    pub fn flush(&mut self) -> Result<(), Error>;
+}
 /// Info of the first SPS, no decode.
 pub fn probe(stream: &[u8], limits: &Limits) -> Result<Info, Error>;
 pub fn probe_hvcc(config: &[u8], limits: &Limits) -> Result<Info, Error>;
