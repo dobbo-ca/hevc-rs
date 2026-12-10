@@ -36,7 +36,7 @@ All of this runs in CI only; nothing is built or run on a developer machine.
 
 ## Gates
 
-`tests/parity/run.sh full` writes `summary.md`; a gate passes on an empty diff. G0, G2 and G4 are
+`tests/parity/run.sh full` writes `summary.md`; a gate passes on an empty diff. G2 and G4 are
 "soft": they fail only when `PARITY_DECODE=1`, which is the default of the Dockerfile.
 
 Every gate except G7 and G7t runs on the whole streams, P and B pictures included, one stream
@@ -55,9 +55,10 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
    it only when dec265 or ffmpeg decodes the stream and the hevc-rs error token is not
    `unsupported` or `limit`. The list per stream is
    `g0-package-md5.txt` (whole / pic / none / noout / mismatch) and the counts are in
-   `summary.md`. Soft, like G2: the formats of the files vary (per-plane or per-picture lists,
-   other encodings), so a mismatch can be a format the check does not read; it fails only when
-   `PARITY_DECODE=1`. Always a failure: no stream matched at all while the corpus is not empty.
+   `summary.md`. Hard: in the first run every one of the 152 streams hevc-rs decodes matched the
+   whole `.yuv` (the other 4 are `unsupported`), so a mismatch is a hevc-rs change, not a file
+   format the check does not read. Also a failure: no stream matched at all while the corpus is
+   not empty.
    The package MD5 is the reference of the conformance suite: a stream whose package MD5 matched
    counts as confirmed for G2 even where dec265 or ffmpeg differs (listed in `disagreements.txt`).
 1. G1 `probe` against `ffprobe`: `W H chroma depthY` of every stream.

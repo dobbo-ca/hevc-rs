@@ -483,7 +483,7 @@ EOT
     echo "| G0 package MD5: matched whole .yuv / matched per picture / no package MD5 / no hevc-rs output / MISMATCH | $g0w / $g0p / $g0n / $g0o / $g0m |"
     echo; echo "| gate | result |"; echo "|---|---|"
   } > "$REP/summary.md"
-  gate "G0 conformance package MD5 (hevc-rs whole .yuv is in the zip md5 files, or one file lists its picture MD5s in order)" $W/d-g0 soft
+  gate "G0 conformance package MD5 (hevc-rs whole .yuv is in the zip md5 files, or one file lists its picture MD5s in order)" $W/d-g0
   # No vacuous pass: with a corpus, at least one stream must have matched its package MD5.
   if [ "$n" -gt 0 ] && [ $((g0w + g0p)) -eq 0 ]; then
     echo "| G0 matched streams | FAIL, none of $n streams matched a package MD5 |" >> "$REP/summary.md"; bad=1
