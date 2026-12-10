@@ -198,6 +198,7 @@ src/cabac.rs        arithmetic decoding engine (spec model) + context state init
 src/ctu.rs          slice_segment_data: CTU, SAO syntax, coding quadtree, CU, PCM, transform tree
 src/residual.rs     residual_coding
 src/intra.rs        intra sample prediction (8.4.4.2)
+src/mc.rs           motion compensation: interpolation and weighted prediction (8.5.3.3)
 src/transform.rs    scaling (dequant) + inverse transform + transform skip + bypass (8.6)
 src/deblock.rs      deblocking filter (8.7.2)
 src/sao.rs          SAO (8.7.3)

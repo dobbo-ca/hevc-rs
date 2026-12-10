@@ -566,6 +566,12 @@ horizontal pass, the fetch window; about 35 KiB) lives in `SliceState` on the de
 stack, like the existing 14 KiB. Tests: A4 unit tests; the AMVP test encoder mode. CI: the
 no-filter comparison against dec265 on whole streams.
 
+Status: `src/mc.rs` is in (scalar, 8 to 12 bits, `McScratch` holding the blocks, `Wp::resolve` for the
+weights of `PredWeightTable`). Nothing calls it yet: the module declaration carries
+`allow(dead_code)` outside tests, and A3 wires it to the PU decode (and moves `McScratch` into
+`SliceState`). Its unit tests compare every luma and chroma fraction, the edge clamping, block
+shapes and the weighted stages with naive per-sample evaluations of the equations.
+
 ### A5: deblocking bS, constrained intra, full-stream gates
 
 Contains: bS 0/1/2 (8.7.2.3, 8.7.2.4); constrained intra prediction; the feature and the
