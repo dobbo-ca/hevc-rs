@@ -602,13 +602,14 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
 
     // The streaming decoder holds the DPB, not the stream: 200 pictures pushed and pulled one at
     // a time peak no higher than 4 (the same memory plus the allocator's slack), within
-    // `max_alloc`.
-    {
+    // `max_alloc`; with pictures that keep the previous one as a reference too.
+    for trail in [false, true] {
         let stream_peak = |n: usize| {
             let s = common::stream(&common::Spec {
                 width: 128,
                 height: 128,
                 pictures: n,
+                trail,
                 ..Default::default()
             });
             let aus = common::access_units(&s);
@@ -632,8 +633,59 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
         assert!(many <= 8 << 20, "peak {many} over max_alloc");
         assert!(
             many <= few + few / 8 + (16 << 10),
-            "the peak grows with the stream: {few} for 4 pictures, {many} for 200"
+            "the peak grows with the stream (trail {trail}): {few} for 4 pictures, {many} for 200"
         );
+    }
+
+    // Reference pictures are charged: pictures that name the previous one hold its planes next to
+    // the frame of the next, so a budget that fits the IDR stream does not fit the trail stream
+    // (eight 256x256 pictures, one thread), one more picture of planes (3 bytes per luma sample)
+    // does, and the real heap stays within the budget on the way, with one thread and with eight.
+    {
+        let spec = |trail| common::Spec {
+            width: 256,
+            height: 256,
+            pictures: 8,
+            trail,
+            ..Default::default()
+        };
+        let (idr, trail) = (common::stream(&spec(false)), common::stream(&spec(true)));
+        let at = |max_alloc: usize, max_threads: usize| Limits {
+            max_alloc,
+            max_threads,
+            ..Limits::default()
+        };
+        let decodes = |s: &[u8], max_alloc: usize| {
+            hevc::decode(s, &opts, &at(max_alloc, 1), &cancel).map(|p| p.len()) == Ok(8)
+        };
+        let (_, idr_need) =
+            peaked(|| hevc::decode(&idr, &opts, &at(1 << 30, 1), &cancel).map(drop));
+        let mut b = idr_need / 2;
+        while b <= 4 * idr_need && !decodes(&idr, b) {
+            b += 8 << 10;
+        }
+        assert!(decodes(&idr, b), "the IDR stream must decode");
+        let planes = 256 * 256 * 3;
+        assert_eq!(
+            hevc::decode(&trail, &opts, &at(b, 1), &cancel).map(drop),
+            Err(hevc::Error::AllocLimit)
+        );
+        assert!(
+            decodes(&trail, b + planes + (8 << 10)),
+            "the trail stream must decode"
+        );
+        for max_threads in [1, 8] {
+            let mut max_alloc = b;
+            while max_alloc <= b + planes + (64 << 10) {
+                let limits = at(max_alloc, max_threads);
+                let (_, peak) = peaked(|| hevc::decode(&trail, &opts, &limits, &cancel).map(drop));
+                assert!(
+                    peak <= max_alloc,
+                    "heap peak {peak} over max_alloc {max_alloc} (threads {max_threads}, trail)"
+                );
+                max_alloc += 8 << 10;
+            }
+        }
     }
 
     // Threads: the peak during decodes is the test's own, plus the sampler, plus at most

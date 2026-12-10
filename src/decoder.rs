@@ -8,6 +8,7 @@ use crate::ledger::{Held, Ledger, grow_one};
 use crate::limits::Limits;
 use crate::nal::{self, Nal};
 use crate::ps::{self, Active, Pps, Sps, SubLayerOrdering};
+use crate::refs::{self, DpbEntry, Marking, RefPic};
 use crate::sei::{self, PictureHash};
 use crate::slice::{self, SliceHeader};
 use crate::{ChromaFormat, Info, Options, Picture, Plane, SeiMessage, crop, deblock, sao};
@@ -311,25 +312,16 @@ impl Drop for Booked<'_> {
     }
 }
 
-/// A decoded picture waiting for output in the DPB ("needed for output"). The picture itself is
-/// the result of job `ticket` and may not be ready yet.
-struct Waiting {
-    ticket: usize,
-    poc: i32,
-    /// PicLatencyCount.
-    latency: u32,
-    /// The tag of the push that decoded the picture.
-    tag: u64,
-}
+/// Bytes booked with the box of each picture for what it becomes after its job: the `Arc`
+/// allocation of its [`RefPic`] (two counts and the value) and the outer plane list. The planes
+/// themselves are what `Frame::new` booked.
+const REF_BOX: usize = size_of::<RefPic>() + 2 * size_of::<usize>() + 3 * size_of::<Vec<u16>>();
 
-/// The "bumping" conditions of C.5.2.2 / C.5.2.3. `check_full` adds the DPB fullness condition
-/// of C.5.2.2 (all pictures are intra and none is kept for reference, so the DPB holds exactly
-/// the pictures waiting for output).
-fn must_bump(dpb: &[Waiting], o: &SubLayerOrdering, check_full: bool) -> bool {
-    if dpb.is_empty() {
-        return false;
-    }
-    if dpb.len() > o.max_num_reorder_pics as usize {
+/// The "bumping" conditions of C.5.2.2 / C.5.2.3: the reorder and latency conditions count the
+/// pictures waiting for output, and `check_full` adds the DPB fullness condition of C.5.2.2,
+/// which counts every picture of the DPB (the references too).
+fn must_bump(dpb: &[DpbEntry], o: &SubLayerOrdering, check_full: bool) -> bool {
+    if dpb.iter().filter(|e| e.output).count() > o.max_num_reorder_pics as usize {
         return true;
     }
     if o.max_latency_increase_plus1 != 0 {
@@ -338,7 +330,7 @@ fn must_bump(dpb: &[Waiting], o: &SubLayerOrdering, check_full: bool) -> bool {
             .max_num_reorder_pics
             .saturating_add(o.max_latency_increase_plus1)
             - 1;
-        if dpb.iter().any(|w| w.latency >= max_latency) {
+        if dpb.iter().any(|e| e.output && e.latency >= max_latency) {
             return true;
         }
     }
@@ -549,6 +541,25 @@ fn decode_picture(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool, worker
     Ok(Some((pic, charged + sei_charged)))
 }
 
+/// Moves the planes of a decoded picture out of `cur` into a [`RefPic`]. The bytes booked for
+/// them (and for the `RefPic` box) move with them: nothing is released and booked again, and
+/// the planes keep the lengths `Frame::new` booked (the filters take them and give them back).
+fn make_ref(cur: &mut Cur<'_>, ledger: &Arc<Ledger>) -> Arc<RefPic> {
+    let planes = std::mem::take(&mut cur.frame.planes);
+    let n = planes.iter().fold(REF_BOX, |a, p| {
+        a.saturating_add(p.len().saturating_mul(size_of::<u16>()))
+    });
+    cur.booked.n = cur.booked.n.saturating_sub(n);
+    RefPic::new(
+        planes,
+        cur.frame.width,
+        cur.frame.height,
+        cur.frame.stride,
+        Arc::clone(ledger),
+        n,
+    )
+}
+
 /// One finished picture (all its slice segments received) and its place in decode order.
 struct Job<'a> {
     ticket: usize,
@@ -613,7 +624,8 @@ const READY_ENTRY: usize = 2 * 16;
 /// What the decoder keeps between two access units (owned: nothing in it borrows the input).
 struct State {
     store: Store,
-    dpb: Vec<Waiting>,
+    /// Every picture kept for reference or waiting for output, in decode order.
+    dpb: Vec<DpbEntry>,
     /// The next picture is the first of the stream.
     first_pic: bool,
     /// An end of sequence (or bitstream) NAL unit was seen since the last picture.
@@ -659,7 +671,7 @@ impl State {
 /// Decoder state of one call (one push, or one whole-stream call): the borrowed ledger, options
 /// and cancel flag, the [`State`] kept between calls, the picture being built and the workers.
 struct Run<'a, 'p> {
-    ledger: &'a Ledger,
+    ledger: &'a Arc<Ledger>,
     opts: &'a Options,
     limits: &'a Limits,
     cancel: &'a AtomicBool,
@@ -678,6 +690,10 @@ struct Run<'a, 'p> {
     /// Releases of the front end that wait for the jobs submitted before them, as (the ticket
     /// that must be retired first, bytes). At most one entry per ticket.
     late: VecDeque<(usize, usize)>,
+    /// Reference pictures removed from the DPB while the jobs submitted before the removal may
+    /// still read them (a serial run frees them later), as (the ticket that must be retired
+    /// first, the picture). Empty at the start and at the end of a call.
+    dropped: VecDeque<(usize, Arc<RefPic>)>,
     /// A worker job failed (or the workers are gone): the call must run again with one thread.
     replay: bool,
     /// A worker job returned `Cancelled`.
@@ -686,9 +702,9 @@ struct Run<'a, 'p> {
 
 impl<'a, 'p> Run<'a, 'p> {
     /// A call on `st`. Every earlier picture is retired (a call ends with no job in flight), so
-    /// `retired` starts at the next ticket.
+    /// `retired` starts at the next ticket and `dropped` is empty.
     fn new(
-        ledger: &'a Ledger,
+        ledger: &'a Arc<Ledger>,
         opts: &'a Options,
         limits: &'a Limits,
         cancel: &'a AtomicBool,
@@ -720,6 +736,7 @@ impl<'a, 'p> Run<'a, 'p> {
             spent: BTreeMap::new(),
             retired,
             late: VecDeque::new(),
+            dropped: VecDeque::new(),
             replay: false,
             cancelled: false,
         }
@@ -881,7 +898,8 @@ impl<'a, 'p> Run<'a, 'p> {
         self.late.push_back((barrier, n));
     }
 
-    /// Releases the waiting bytes whose jobs are all retired.
+    /// Releases the waiting bytes and drops the waiting reference pictures whose jobs are all
+    /// retired.
     fn apply_late(&mut self) {
         while let Some(&(barrier, n)) = self.late.front() {
             if barrier > self.retired {
@@ -889,6 +907,36 @@ impl<'a, 'p> Run<'a, 'p> {
             }
             self.late.pop_front();
             self.ledger.release(n);
+        }
+        while let Some(&(barrier, _)) = self.dropped.front()
+            && barrier <= self.retired
+        {
+            self.dropped.pop_front();
+        }
+    }
+
+    /// Drops a reference picture that left the DPB: now when every earlier job is retired,
+    /// else when they are (the `release` rule applied to a picture: the memory the jobs see
+    /// never drops below the serial one).
+    fn drop_ref(&mut self, pic: Arc<RefPic>) {
+        if self.retired < self.st.next_ticket {
+            self.dropped.push_back((self.st.next_ticket, pic));
+        }
+    }
+
+    /// Gives the picture of job `ticket` to its DPB entry, or drops it when the entry is gone
+    /// (the arrival ticket is never earlier than the one of the removal, so the rule stays
+    /// one-sided).
+    fn attach(&mut self, ticket: usize, pic: Arc<RefPic>) {
+        if let Some(e) = self
+            .st
+            .dpb
+            .iter_mut()
+            .find(|e| e.ticket == ticket && e.marking != Marking::Unused)
+        {
+            e.pic = Some(pic);
+        } else {
+            self.drop_ref(pic);
         }
     }
 
@@ -963,6 +1011,18 @@ impl<'a, 'p> Run<'a, 'p> {
             self.release(act.charged);
             return Err(Error::InvalidData("sub-layer ordering info"));
         };
+        // 8.3.2: the pictures of the DPB that no set names are unused for reference now.
+        let lt = sh.lt.get(..usize::from(sh.num_lt)).unwrap_or(&[]);
+        refs::apply_rps(
+            &sh.rps,
+            lt,
+            poc,
+            sps.log2_max_poc_lsb,
+            irap && no_rasl,
+            &mut self.st.dpb,
+        );
+        self.release_unused();
+        self.prune();
         let freed = if irap && no_rasl && !self.st.first_pic {
             // A CRA here follows an end of sequence: NoOutputOfPriorPicsFlag is 1 for it.
             if kind == 21 || sh.no_output_of_prior_pics {
@@ -972,11 +1032,7 @@ impl<'a, 'p> Run<'a, 'p> {
                 self.flush()
             }
         } else {
-            let mut r = Ok(());
-            while r.is_ok() && must_bump(&self.st.dpb, &ordering, true) {
-                r = self.bump();
-            }
-            r
+            self.bump_before(&ordering)
         };
         if let Err(e) = freed {
             self.release(act.charged);
@@ -1077,18 +1133,17 @@ impl<'a, 'p> Run<'a, 'p> {
             .copied()
             .ok_or(Error::InvalidData("sub-layer ordering info"))?;
         let (poc, output) = (cur.poc, cur.output);
-        if output {
-            self.st.dpb.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-        }
+        self.st.dpb.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // The picture travels boxed (to a worker, back on the results channel, in `spent`): the
         // channel blocks and map nodes hold a pointer, not the picture. The box is booked here,
-        // in a serial run too, and released when the picture drops.
-        let n = size_of::<Cur<'_>>() + SPENT_ENTRY;
+        // in a serial run too, and released when the picture drops; `REF_BOX` moves to the
+        // `RefPic` with the planes (`make_ref`).
+        let n = size_of::<Cur<'_>>() + SPENT_ENTRY + REF_BOX;
         self.ledger.reserve(n)?;
         cur.booked.n += n;
         let ticket = self.st.next_ticket;
         self.st.next_ticket += 1;
-        self.submit(
+        let pic = self.submit(
             Job {
                 ticket,
                 cur: Box::new(cur),
@@ -1096,19 +1151,25 @@ impl<'a, 'p> Run<'a, 'p> {
             more,
         )?;
         if output {
-            // C.5.2.3: latency counts of the pictures that follow the current one in output order.
-            for w in &mut self.st.dpb {
-                if w.poc > poc {
-                    w.latency = w.latency.saturating_add(1);
+            // C.5.2.3: latency counts of the pictures waiting for output that follow the
+            // current one in output order.
+            for e in &mut self.st.dpb {
+                if e.output && e.poc > poc {
+                    e.latency = e.latency.saturating_add(1);
                 }
             }
-            self.st.dpb.push(Waiting {
-                ticket,
-                poc,
-                latency: 0,
-                tag: self.st.tag,
-            });
         }
+        // C.5.2.3: the current picture is a short-term reference picture. No `collect` ran since
+        // `submit`, so a worker's result cannot arrive before its entry exists.
+        self.st.dpb.push(DpbEntry {
+            ticket,
+            poc,
+            marking: Marking::ShortTerm,
+            output,
+            latency: 0,
+            tag: self.st.tag,
+            pic,
+        });
         while must_bump(&self.st.dpb, &ordering, false) {
             self.bump()?;
         }
@@ -1116,8 +1177,9 @@ impl<'a, 'p> Run<'a, 'p> {
     }
 
     /// Runs a job on a worker, or on the calling thread when no worker is free (or none runs).
-    /// A job that finds every worker busy starts one more, up to the cap.
-    fn submit(&mut self, job: Job<'a>, more: bool) -> Result<()> {
+    /// A job that finds every worker busy starts one more, up to the cap. A job that ran here
+    /// gives its picture back; one on a worker gives it to its DPB entry when it is done.
+    fn submit(&mut self, job: Job<'a>, more: bool) -> Result<Option<Arc<RefPic>>> {
         if self.pool.tx.is_none() && more {
             self.init_pool(&job);
         }
@@ -1137,7 +1199,7 @@ impl<'a, 'p> Run<'a, 'p> {
         match sent {
             Ok(()) => {
                 self.pool.inflight += 1;
-                Ok(())
+                Ok(None)
             }
             Err(job) => self.run_inline(job),
         }
@@ -1190,17 +1252,18 @@ impl<'a, 'p> Run<'a, 'p> {
 
     /// Decodes a picture on the calling thread. An error is returned as it is; when workers
     /// ran, the front end was ahead of the job, so the call is replayed with one thread.
-    fn run_inline(&mut self, job: Job<'a>) -> Result<()> {
+    fn run_inline(&mut self, job: Job<'a>) -> Result<Option<Arc<RefPic>>> {
         let Job { ticket, mut cur } = job;
         // The calling thread and its bands are the threads the picture workers leave free.
         let free = self.pool.threads.saturating_sub(self.pool.workers).max(1);
         let workers = filter_workers(free, &cur.act);
         let r = decode_picture(&mut cur, self.opts, self.cancel, workers);
+        let pic = r.is_ok().then(|| make_ref(&mut cur, self.ledger));
         self.retire(ticket, cur);
         match r {
             Ok(res) => {
                 self.keep(ticket, res);
-                Ok(())
+                Ok(pic)
             }
             Err(e) => {
                 if self.pool.workers > 0 && e != Error::Cancelled {
@@ -1227,7 +1290,7 @@ impl<'a, 'p> Run<'a, 'p> {
                 Some(rx) if block => rx.recv().ok(),
                 Some(rx) => rx.try_recv().ok(),
             };
-            let Some((ticket, r, cur)) = got else {
+            let Some((ticket, r, mut cur)) = got else {
                 if block {
                     // Every worker is gone: nothing more will come.
                     self.pool.inflight = 0;
@@ -1237,9 +1300,15 @@ impl<'a, 'p> Run<'a, 'p> {
             };
             block = false;
             self.pool.inflight -= 1;
+            let pic = r.is_ok().then(|| make_ref(&mut cur, self.ledger));
             self.retire(ticket, cur);
             match r {
-                Ok(res) => self.keep(ticket, res),
+                Ok(res) => {
+                    if let Some(pic) = pic {
+                        self.attach(ticket, pic);
+                    }
+                    self.keep(ticket, res);
+                }
                 Err(Error::Cancelled) => self.cancelled = true,
                 Err(_) => self.replay = true,
             }
@@ -1306,14 +1375,16 @@ impl<'a, 'p> Run<'a, 'p> {
         self.check()
     }
 
-    /// C.5.2.4: outputs the waiting picture with the smallest PicOrderCntVal.
+    /// C.5.2.4: outputs the waiting picture with the smallest PicOrderCntVal. The picture stays
+    /// in the DPB while it is a reference.
     fn bump(&mut self) -> Result<()> {
         let Some(i) = self
             .st
             .dpb
             .iter()
             .enumerate()
-            .min_by_key(|(_, w)| w.poc)
+            .filter(|(_, e)| e.output)
+            .min_by_key(|(_, e)| e.poc)
             .map(|(i, _)| i)
         else {
             return Ok(());
@@ -1322,16 +1393,65 @@ impl<'a, 'p> Run<'a, 'p> {
             .order
             .try_reserve(1)
             .map_err(|_| Error::OutOfMemory)?;
-        let w = self.st.dpb.remove(i);
-        self.st.order.push_back((w.ticket, w.tag));
+        if let Some(e) = self.st.dpb.get_mut(i) {
+            e.output = false;
+            self.st.order.push_back((e.ticket, e.tag));
+        }
+        self.prune();
         self.commit(false)
     }
 
-    /// Outputs every waiting picture in POC order.
-    fn flush(&mut self) -> Result<()> {
-        while !self.st.dpb.is_empty() {
+    /// C.5.2.2: bumps until the reorder, latency and fullness conditions hold. A DPB that is full
+    /// of references (or of pictures that are output already) cannot get room: `InvalidData`.
+    fn bump_before(&mut self, o: &SubLayerOrdering) -> Result<()> {
+        while must_bump(&self.st.dpb, o, true) {
+            if !self.st.dpb.iter().any(|e| e.output) {
+                return Err(Error::InvalidData("DPB overflow"));
+            }
             self.bump()?;
         }
+        Ok(())
+    }
+
+    /// Drops the uncropped planes of the pictures that are unused for reference: one that waits
+    /// for output keeps only its cropped copy.
+    fn release_unused(&mut self) {
+        for i in 0..self.st.dpb.len() {
+            let pic = match self.st.dpb.get_mut(i) {
+                Some(e) if e.marking == Marking::Unused => e.pic.take(),
+                _ => None,
+            };
+            if let Some(pic) = pic {
+                self.drop_ref(pic);
+            }
+        }
+    }
+
+    /// Removes the pictures that are unused for reference and not waiting for output.
+    fn prune(&mut self) {
+        let mut i = 0;
+        while let Some(e) = self.st.dpb.get(i) {
+            if e.marking == Marking::Unused && !e.output {
+                if let Some(pic) = self.st.dpb.remove(i).pic {
+                    self.drop_ref(pic);
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Outputs every waiting picture in POC order and empties the DPB: after the end of the
+    /// bitstream the next picture is an IRAP picture with NoRaslOutputFlag 1, which marks every
+    /// reference picture unused (8.3.2).
+    fn flush(&mut self) -> Result<()> {
+        while self.st.dpb.iter().any(|e| e.output) {
+            self.bump()?;
+        }
+        for e in &mut self.st.dpb {
+            e.marking = Marking::Unused;
+        }
+        self.prune();
         Ok(())
     }
 
@@ -1342,9 +1462,15 @@ impl<'a, 'p> Run<'a, 'p> {
         while self.pool.inflight > 0 {
             self.collect(true);
         }
-        for w in std::mem::take(&mut self.st.dpb) {
-            if let Some((_, charged)) = self.st.done.remove(&w.ticket) {
+        for e in std::mem::take(&mut self.st.dpb) {
+            // A picture that was bumped is no longer waiting: its result is still going out.
+            if e.output
+                && let Some((_, charged)) = self.st.done.remove(&e.ticket)
+            {
                 self.ledger.release(charged);
+            }
+            if let Some(pic) = e.pic {
+                self.drop_ref(pic);
             }
         }
     }
@@ -1403,7 +1529,7 @@ fn drive<'n>(
 /// One run of the NAL loop over `st`. Threads are used when `max_threads` is above 1 and `out`
 /// is given (a whole-stream call: only it can replay).
 fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
-    ledger: &'a Ledger,
+    ledger: &'a Arc<Ledger>,
     nals: I,
     opts: &'a Options,
     limits: &'a Limits,
@@ -1445,10 +1571,12 @@ fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// Decodes pictures from a stream given in pieces: push access units, pull pictures in output
 /// order, flush at the end of the stream (docs/inter.md, "Streaming decoder (A0)").
 ///
-/// The decoder keeps the parameter sets, the POC state and the pictures waiting for output
-/// between calls, and borrows nothing between them. Memory is charged to `Limits::max_alloc`
-/// over the decoder's whole life: the parameter sets, the pictures of the DPB and the pictures
-/// that were output but not pulled yet. A caller that never pulls gets [`Error::AllocLimit`].
+/// The decoder keeps the parameter sets, the POC state, the reference pictures and the pictures
+/// waiting for output between calls, and borrows nothing between them. Memory is charged to
+/// `Limits::max_alloc` over the decoder's whole life: the parameter sets, the pictures of the DPB
+/// (a reference picture is kept uncropped, as decoded, until the reference picture set of a later
+/// picture drops it; at most 16) and the pictures that were output but not pulled yet. A caller
+/// that never pulls gets [`Error::AllocLimit`].
 ///
 /// Only intra pictures decode for now; a P or B slice is [`Error::InterSlice`].
 ///
@@ -1459,7 +1587,7 @@ fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// (`decode_into` ends a picture at the next slice segment, and drops it if a parameter set
 /// fails first).
 pub struct Decoder {
-    ledger: Ledger,
+    ledger: Arc<Ledger>,
     opts: Options,
     limits: Limits,
     /// None: Annex B; else the NAL length size of the `hvcC` record.
@@ -1469,7 +1597,7 @@ pub struct Decoder {
 
 impl Decoder {
     fn start(opts: &Options, limits: &Limits, len_size: Option<usize>) -> Result<Decoder> {
-        let ledger = Ledger::default();
+        let ledger = Arc::new(Ledger::default());
         ledger.reset(limits.max_alloc, 0)?;
         Ok(Decoder {
             ledger,
@@ -2061,7 +2189,7 @@ mod tests {
             (34, pps.as_slice()),
             (35, &aud[..]),
         ];
-        let ledger = Ledger::default();
+        let ledger = Arc::new(Ledger::default());
         ledger.reset(1 << 20, 0).unwrap();
         let (opts, limits, cancel) = (
             Options::default(),
@@ -2122,7 +2250,7 @@ mod tests {
 
     #[test]
     fn results_commit_in_output_order_whatever_the_arrival_order() {
-        let ledger = Ledger::default();
+        let ledger = Arc::new(Ledger::default());
         ledger.reset(1 << 20, 0).unwrap();
         let (opts, limits, cancel) = (
             Options::default(),
@@ -2142,12 +2270,7 @@ mod tests {
         );
         // Decode order 0, 1, 2 with POC 2, 0, 1: the output order is tickets 1, 2, 0.
         for (ticket, poc) in [(0usize, 2), (1, 0), (2, 1)] {
-            d.st.dpb.push(Waiting {
-                ticket,
-                poc,
-                latency: 0,
-                tag: 0,
-            });
+            d.st.dpb.push(dpb_entry(ticket, poc, Marking::Unused, true));
         }
         d.keep(2, Some((picture(1), 0)));
         d.flush().unwrap();
@@ -2164,7 +2287,7 @@ mod tests {
 
     #[test]
     fn discarded_pictures_release_their_bytes() {
-        let ledger = Ledger::default();
+        let ledger = Arc::new(Ledger::default());
         ledger.reset(1 << 20, 0).unwrap();
         let before = ledger.left();
         let (opts, limits, cancel) = (
@@ -2184,14 +2307,17 @@ mod tests {
             None,
         );
         for ticket in [0usize, 1] {
-            d.st.dpb.push(Waiting {
-                ticket,
-                poc: 0,
-                latency: 0,
-                tag: 0,
-            });
+            d.st.dpb.push(dpb_entry(ticket, 0, Marking::Unused, true));
         }
-        ledger.reserve(150).unwrap();
+        ledger.reserve(214).unwrap();
+        d.st.dpb[0].pic = Some(RefPic::new(
+            Vec::new(),
+            [0; 3],
+            [0; 3],
+            [0; 3],
+            Arc::clone(&ledger),
+            64,
+        ));
         d.keep(0, Some((picture(0), 100)));
         d.keep(1, Some((picture(0), 50)));
         d.discard_all();
@@ -2201,7 +2327,7 @@ mod tests {
 
     #[test]
     fn front_end_releases_wait_for_the_jobs_submitted_before_them() {
-        let ledger = Ledger::default();
+        let ledger = Arc::new(Ledger::default());
         ledger.reset(1 << 20, 0).unwrap();
         ledger.reserve(30).unwrap();
         let before = ledger.left();
@@ -2238,6 +2364,197 @@ mod tests {
         ledger.reserve(5).unwrap();
         d.release(5);
         assert_eq!(ledger.left(), before + 30);
+    }
+
+    fn dpb_entry(ticket: usize, poc: i32, marking: Marking, output: bool) -> DpbEntry {
+        DpbEntry {
+            ticket,
+            poc,
+            marking,
+            output,
+            latency: 0,
+            tag: 0,
+            pic: None,
+        }
+    }
+
+    fn order(d: &Run<'_, '_>) -> Vec<usize> {
+        d.st.order.iter().map(|&(t, _)| t).collect()
+    }
+
+    fn tickets(d: &Run<'_, '_>) -> Vec<usize> {
+        d.st.dpb.iter().map(|e| e.ticket).collect()
+    }
+
+    /// A `Run` named `$d` on a fresh ledger named `$ledger` (1 MiB), whole-stream style.
+    macro_rules! run {
+        ($ledger:ident, $d:ident) => {
+            let $ledger = Arc::new(Ledger::default());
+            $ledger.reset(1 << 20, 0).unwrap();
+            let (opts, limits, cancel) = (
+                Options::default(),
+                Limits::default(),
+                AtomicBool::new(false),
+            );
+            let mut out = Vec::new();
+            let mut st = State::new();
+            let mut $d = Run::new(
+                &$ledger,
+                &opts,
+                &limits,
+                &cancel,
+                &mut st,
+                Some(&mut out),
+                None,
+            );
+        };
+    }
+
+    fn ordering(dec: u32, reorder: u32, plus1: u32) -> SubLayerOrdering {
+        SubLayerOrdering {
+            max_dec_pic_buffering_minus1: dec,
+            max_num_reorder_pics: reorder,
+            max_latency_increase_plus1: plus1,
+        }
+    }
+
+    #[test]
+    fn must_bump_counts_waiting_pictures_and_fullness_counts_all() {
+        use Marking::{ShortTerm, Unused};
+        let o = ordering(2, 1, 0);
+        let mut dpb = vec![
+            dpb_entry(0, 0, ShortTerm, false),
+            dpb_entry(1, 1, ShortTerm, false),
+        ];
+        assert!(!must_bump(&dpb, &o, true));
+        dpb.push(dpb_entry(2, 2, Unused, true));
+        assert!(must_bump(&dpb, &o, true));
+        assert!(!must_bump(&dpb, &o, false));
+        // Latency looks at the pictures waiting for output only.
+        let o = ordering(4, 4, 1);
+        let mut e = dpb_entry(0, 0, ShortTerm, false);
+        e.latency = 9;
+        assert!(!must_bump(&[e], &o, false));
+        let mut e = dpb_entry(0, 0, ShortTerm, true);
+        e.latency = 4;
+        assert!(must_bump(&[e], &o, false));
+    }
+
+    #[test]
+    fn bump_before_frees_room_or_reports_an_overflow() {
+        use Marking::{ShortTerm, Unused};
+        let o = ordering(1, 1, 0);
+        // A waiting picture that is no reference leaves the DPB.
+        run!(ledger, d);
+        d.st.dpb.push(dpb_entry(0, 0, ShortTerm, false));
+        d.st.dpb.push(dpb_entry(1, 1, Unused, true));
+        d.bump_before(&o).unwrap();
+        assert_eq!((order(&d), tickets(&d)), (vec![1], vec![0]));
+        // Only references: no room can be made.
+        run!(ledger2, d2);
+        d2.st.dpb.push(dpb_entry(0, 0, ShortTerm, false));
+        d2.st.dpb.push(dpb_entry(1, 1, ShortTerm, false));
+        assert_eq!(
+            d2.bump_before(&o).unwrap_err(),
+            Error::InvalidData("DPB overflow")
+        );
+        assert_eq!(tickets(&d2), [0, 1]);
+        // A waiting reference is output and stays, and the DPB is still full.
+        run!(ledger3, d3);
+        d3.st.dpb.push(dpb_entry(0, 0, ShortTerm, true));
+        d3.st.dpb.push(dpb_entry(1, 1, ShortTerm, false));
+        assert_eq!(
+            d3.bump_before(&o).unwrap_err(),
+            Error::InvalidData("DPB overflow")
+        );
+        assert_eq!((order(&d3), tickets(&d3)), (vec![0], vec![0, 1]));
+        assert!(!d3.st.dpb.iter().any(|e| e.output));
+    }
+
+    #[test]
+    fn references_removed_while_jobs_are_in_flight_wait_for_them() {
+        run!(ledger, d);
+        let before = ledger.left();
+        let ref_pic = |n: usize| {
+            ledger.reserve(n).unwrap();
+            RefPic::new(Vec::new(), [0; 3], [0; 3], [0; 3], Arc::clone(&ledger), n)
+        };
+        // Jobs 0 and 1 are submitted and not retired.
+        d.st.next_ticket = 2;
+        d.drop_ref(ref_pic(40));
+        assert_eq!(ledger.left(), before - 40);
+        d.retired = 1;
+        d.apply_late();
+        assert_eq!(ledger.left(), before - 40);
+        d.retired = 2;
+        d.apply_late();
+        assert_eq!(ledger.left(), before);
+        // A result whose entry is gone is dropped with the barrier of its arrival.
+        d.st.next_ticket = 3;
+        d.attach(2, ref_pic(10));
+        assert_eq!(ledger.left(), before - 10);
+        d.retired = 3;
+        d.apply_late();
+        assert_eq!(ledger.left(), before);
+        // A result whose entry exists goes into it.
+        d.st.dpb.push(dpb_entry(5, 0, Marking::ShortTerm, false));
+        d.attach(5, ref_pic(10));
+        assert!(d.st.dpb.first().is_some_and(|e| e.pic.is_some()));
+        assert_eq!(ledger.left(), before - 10);
+    }
+
+    #[test]
+    fn trail_pictures_stay_as_references() {
+        let s = common::stream(&common::Spec {
+            width: 128,
+            height: 128,
+            pictures: 3,
+            trail: true,
+            ..Default::default()
+        });
+        let aus = common::access_units(&s);
+        assert_eq!(aus.len(), 3);
+        let (opts, limits, cancel) = (
+            Options::default(),
+            Limits::default(),
+            AtomicBool::new(false),
+        );
+        let mut d = Decoder::new(&opts, &limits).unwrap();
+        let mut left = Vec::new();
+        let mut luma = Vec::new();
+        for (i, au) in aus.iter().enumerate() {
+            d.push(au, i as u64, &cancel).unwrap();
+            let (_, pic) = d.pull().unwrap();
+            assert_eq!(pic.poc, i as i32);
+            luma.push(pic.planes[0].samples.clone());
+            left.push(d.ledger.left());
+            let tickets: Vec<usize> = d.st.dpb.iter().map(|e| e.ticket).collect();
+            let want: &[usize] = [&[0][..], &[0, 1], &[1, 2]][i];
+            assert_eq!(tickets, want);
+            assert!(
+                d.st.dpb
+                    .iter()
+                    .all(|e| e.marking == Marking::ShortTerm && !e.output && e.pic.is_some())
+            );
+        }
+        // Each reference holds its planes (3/2 samples of 2 bytes per luma sample) and its box.
+        let one = 128 * 128 * 3 + REF_BOX;
+        assert_eq!(left[0] - left[1], one);
+        assert_eq!(left[1], left[2]);
+        let pic = d.st.dpb.last().and_then(|e| e.pic.clone()).unwrap();
+        assert_eq!(pic.width, [128, 64, 64]);
+        assert_eq!(pic.height, [128, 64, 64]);
+        assert_eq!(pic.stride, pic.width);
+        let crate::Samples::U8(want) = &luma[2] else {
+            panic!("8-bit luma");
+        };
+        let got: Vec<u8> = pic.planes[0].iter().map(|&v| v as u8).collect();
+        assert_eq!(&got, want);
+        drop(pic);
+        // The end of the stream marks every reference unused.
+        d.flush().unwrap();
+        assert!(d.st.dpb.is_empty());
+        assert_eq!(d.ledger.left() - left[2], 2 * one);
     }
 
     fn pocs(d: &Run<'_, '_>) -> Vec<i32> {
@@ -2277,7 +2594,8 @@ mod tests {
             assert_eq!(tag, i as u64);
             assert_eq!(pic.poc, 0);
             assert!(d.pull().is_none());
-            // After the first push only the parameter sets stay booked, whatever the push count.
+            // After the first push the parameter sets and the reference picture stay booked, whatever
+            // the push count.
             let left = d.ledger.left();
             assert!(left < fresh);
             assert_eq!(*stored.get_or_insert(left), left);
@@ -2287,7 +2605,11 @@ mod tests {
         }
         d.flush().unwrap();
         assert!(d.pull().is_none());
-        assert_eq!(Some(d.ledger.left()), stored);
+        // The reference picture of the last push is gone: its planes and its box are back.
+        assert_eq!(
+            d.ledger.left() - stored.unwrap_or_default(),
+            128 * 128 * 3 + REF_BOX
+        );
     }
 
     #[test]

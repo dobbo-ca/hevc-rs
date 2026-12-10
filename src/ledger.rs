@@ -13,8 +13,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// below this is `Error::AllocLimit` at once.
 ///
 /// With threads, the bookkeeping of the front end is also not charged and also covered here:
-/// the maps and queues of the tickets (`done`, `spent`, `late`, `order`; at most the pictures in
-/// flight and in the DPB, and every output picture in `done` is charged for far more than its
+/// the maps and queues of the tickets (`done`, `spent`, `late`, `dropped`, `order`) and the DPB
+/// entries (one small record each; at most the pictures in flight and in the DPB, and every
+/// output picture in `done` is charged for far more than its
 /// map node), the channels (the results channel keeps blocks of 31 slots of a few hundred bytes:
 /// a picture travels boxed, and its box is charged with it) and the `Arc`s and `Box`es of a
 /// worker (a few hundred bytes each, against a thread stack of megabytes that is not charged
