@@ -469,11 +469,11 @@ EOT
 ARM_SET='WPP_._ericsson_MAIN10_ DBLK_A_MAIN10_ TSUNEQBD_A_MAIN10_ INITQP_B_Main10_ WP_A_MAIN10_ WP_MAIN10_B_ GENERAL_ ipcm_ TSKIP_A_ SLIST_ DBLK_._ TILES_ LS_ SAO_'
 # INTER_SET: whole streams (conformance streams with P and B slices), decoded in full beside the
 # prefixes so that an aarch64 run decodes inter pictures: merge and parallel merge (MERGE_A/C,
-# PMERGE_A), MV clipping and picture-edge references (MVCLIP_A, MVEDGE_A), POC and reference
-# lists (POC_A), weighted prediction (WP_A/WP_B_Toshiba). Same rules as ARM_SET: each prefix must
+# PMERGE_A), MV clipping and picture-edge references (MVCLIP_A, MVEDGE_A), TMVP (TMVP_A), RPS
+# and reference lists (RPS_A), weighted prediction (WP_A/WP_B_Toshiba). Same rules as ARM_SET: each prefix must
 # match a stream and every stream it matches must decode, so none can drop out unseen. None may be
 # among the first 20 (its output would share a name with its prefix's).
-INTER_SET='MERGE_A_TI_ MERGE_C_TI_ PMERGE_A_TI_ MVCLIP_A_ MVEDGE_A_ POC_A_ WP_A_Toshiba_ WP_B_Toshiba_'
+INTER_SET='MERGE_A_TI_ MERGE_C_TI_ PMERGE_A_TI_ MVCLIP_A_ MVEDGE_A_ TMVP_A_MS_ RPS_A_docomo_ WP_A_Toshiba_ WP_B_Toshiba_'
 ref() {
   rm -rf $W; mkdir -p $W/all $W/in "$1/prefix" "$1/whole" "$1/out"
   gather $W/all

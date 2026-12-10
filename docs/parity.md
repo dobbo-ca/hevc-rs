@@ -121,15 +121,15 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
    `INTER_SET` (`tests/parity/run.sh`) adds whole conformance streams with P and B slices, all
    416x240 8-bit 4:2:0: `MERGE_A` and `MERGE_C` and `PMERGE_A` (merge and parallel merge, 8
    pictures each), `MVCLIP_A` (5) and `MVEDGE_A` (17) (MV clipping, references past the picture
-   edge), `POC_A` (5, POC and reference lists) and `WP_A_Toshiba` and `WP_B_Toshiba` (256 each,
+   edge), `TMVP_A` (17, temporal MV prediction), `RPS_A_docomo` (44, RPS and reference lists) and `WP_A_Toshiba` and `WP_B_Toshiba` (256 each,
    weighted prediction). `ref` copies them
    to `<ref>/whole`, and `arm` decodes `prefix/` and `whole/` into one output tree compared with
    the x86_64 one, so the NEON deblocking with bS 1, inter residuals and motion compensation run on
    aarch64. As for `ARM_SET`, `ref` fails when a name matches no stream or a matched stream gives
    no `.yuv` (rejected) or holds no P or B picture (its intra prefix decodes to as many pictures),
    and `arm` fails when `whole/` lacks a name or its output differs, so a
-   renamed, rejected or intra-only stream cannot drop out unseen. The whole streams add 563
-   pictures (149,760 bytes each, about 84 MB) to the uploaded tree.
+   renamed, rejected or intra-only stream cannot drop out unseen. The whole streams add 619
+   pictures (149,760 bytes each, about 93 MB) to the uploaded tree.
 9. G9 `--stream` equals the default: the oracle pushes one access unit at a time through
    `hevc::Decoder`, pulls after each push and flushes at the end (`tests/common/split.rs` splits the
    stream), and every output file equals that of `decode_into` (docs/inter.md, "Streaming decoder
