@@ -377,8 +377,8 @@ EOT
         echo "$s: not confirmed (dec265 $de, ffmpeg $ff, hash ok $ok/$pics)" >> $W/d-confirm
       fi
     fi
-    # Report only: a stream dec265 or ffmpeg decodes that hevc-rs rejects with a token other than
-    # unsupported or limit (an inter bug can end as invalid with every other gate green).
+    # G2r: a stream dec265 or ffmpeg decodes that hevc-rs rejects with a token other than
+    # unsupported or limit (a stream that ends in an error drops out of G2 and G4).
     if [ -f "$o/rs1/$s.err" ] && { [ -f "$o/de.yuv" ] || [ -f "$o/ff.yuv" ]; }; then
       t=$(cat "$o/rs1/$s.err"); case $t in unsupported|limit) ;; *) echo "$s: $t" >> $W/d-reject ;; esac
     fi
@@ -440,12 +440,12 @@ EOT
   } > "$REP/summary.md"
   gate "G1 probe vs ffprobe (W H chroma depthY)" $W/d-probe
   gate "G2 every stream confirmed (dec265 or ffmpeg equal, or every picture hash ok)" $W/d-confirm soft
+  gate "G2r no stream a reference decodes is rejected (token other than unsupported or limit)" $W/d-reject soft
   gate "G4 decoded picture hash (no bad)" $W/d-hash soft
   gate "G5 1 thread vs default threads" $W/d-threads
   gate "G8 HEVC_SIMD=scalar and avx2 vs the default tier" $W/d-tiers
   gate "G9 streaming decoder (--stream) vs decode_into" $W/d-stream
   echo "| G6 (report only) dec265 vs hevc-rs, deblocking and SAO off | $(wc -l < $W/d-nofilters) diff lines |" >> "$REP/summary.md"
-  echo "| (report only) streams a reference decodes that hevc-rs rejects as invalid | $(wc -l < $W/d-reject) |" >> "$REP/summary.md"
   gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
   gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm
   [ -s $W/ffprobe-failed ] && { echo; echo "ffprobe failed (G1 skips them), first 50:"; echo; head -n 50 $W/ffprobe-failed | sed 's/^/    /'; } >> "$REP/summary.md"

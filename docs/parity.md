@@ -12,8 +12,8 @@ All of this runs in CI only; nothing is built or run on a developer machine.
   `limit`, `cancelled` (`inter` is no longer written: P and B slices decode).
 - `oracle probe <in> <out>` writes `<name>.probe`: `W H chroma depthY depthC` (chroma 400 or 420).
 - `oracle prefix <in> <out>` writes `<name>.bit`, the Annex B NAL units before the first picture
-  with a P or B slice (`hevc::intra_prefix`); no file when no picture is left. Only the
-  `parity-ref` and `parity-arm64` jobs use it: `run.sh full` decodes the whole streams.
+  with a P or B slice (`hevc::intra_prefix`); no file when no picture is left. The
+  `parity-ref`, `parity-arm64` and profile jobs use it: `run.sh full` decodes the whole streams.
 - libde265 v1.0.15 `dec265` (built from the tag) and Debian bookworm ffmpeg (`-f rawvideo`, native
   pix_fmt, `-fps_mode passthrough`) decode the same whole streams.
 - `examples/heic.rs`: `heic <in-dir> <out-dir>` decodes the primary image of every `*.heic`,
@@ -48,7 +48,9 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
    ffmpeg output (ffmpeg may drop pictures at a size change; every picture it writes must equal
    the matching one), or every picture has a decoded picture hash SEI that matched. A stream
    where an oracle differs while another check confirms hevc-rs is listed in
-   `disagreements.txt`, not a failure.
+   `disagreements.txt`, not a failure. G2r (`d-reject.diff`, gated with G2): no stream that
+   dec265 or ffmpeg decodes ends in a hevc-rs error other than `unsupported` or `limit`, so a
+   stream cannot leave G2 and G4 by failing part way.
 3. G3 the per-stream dec265 and ffmpeg comparisons (`d-dec265.diff`, `d-ffmpeg.diff`,
    `streams.tsv`) that feed G2; reported, not a separate gate.
 4. G4 decoded picture hash: no `.info` line is `bad`.

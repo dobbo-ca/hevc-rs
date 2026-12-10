@@ -533,8 +533,8 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
   prediction and residual without bS.
 - A5 (gate): G2 over the whole streams (each stream equal to dec265, or to ffmpeg, or every
   picture's hash ok), G4 no bad hash, G5 threads, G8 SIMD tiers. The prefix pass is dropped from
-  the x86_64 jobs (the whole streams contain it) but the arm64 jobs (`ref`, `arm`) stay on the
-  prefixes, so no aarch64 run decodes an inter picture; `intra_prefix` stays in the API and in the `annexb` fuzz
+  `run.sh full` (the whole streams contain it); `ref` (x86_64), `arm` (aarch64) and the profile
+  job stay on the prefixes, so no aarch64 run decodes an inter picture; `intra_prefix` stays in the API and in the `annexb` fuzz
   target. `docs/parity.md` gets the new counts.
 
 ### Fuzz targets
@@ -683,7 +683,7 @@ slice. Constrained intra prediction is one extra condition in the `avail` closur
 the `InterSlice` check are gone; `Store::slice_header` returns `HIGH_PRECISION_OFFSETS` for a P or
 B slice of an SPS with `high_precision_offsets_enabled_flag`, and `intra_prefix` cuts at the first
 such picture as it cut at the first P or B picture. CI: `run.sh full` decodes the whole streams
-one stream at a time (G2, G4, G5, G8, G9); `ref` and `arm` stay on the intra prefixes (whole
+one stream at a time (G2, G2r, G4, G5, G8, G9); `ref`, `arm` and the profile job stay on the intra prefixes (whole
 streams would make the uploaded tree large), so aarch64 compares no inter picture. The counts of
 the first green run go to docs/parity.md.
 
