@@ -12,7 +12,9 @@ All of this runs in CI only; nothing is built or run on a developer machine.
   `limit`, `cancelled`. `InterSlice` after at least one picture is not an error.
 - `oracle probe <in> <out>` writes `<name>.probe`: `W H chroma depthY depthC` (chroma 400 or 420).
 - `oracle prefix <in> <out>` writes `<name>.bit`, the Annex B NAL units before the first picture
-  with a P or B slice (`hevc::intra_prefix`); no file when no picture is left.
+  with a P or B slice (`hevc::intra_prefix`); no file when no picture is left. `summary.md` lists
+  the number of streams whose prefix holds fewer NAL units than the stream (the streams with P or
+  B slices), so the coverage of the intra prefixes is listed, not assumed.
 - libde265 v1.0.15 `dec265` (built from the tag) and Debian bookworm ffmpeg (`-f rawvideo`, native
   pix_fmt, `-fps_mode passthrough`) decode the same prefix files.
 - `examples/heic.rs`: `heic <in-dir> <out-dir>` decodes the primary image of every `*.heic`,

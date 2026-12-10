@@ -230,9 +230,13 @@ impl Store {
     }
 
     /// Slice segment header (7.3.6.1) of a VCL NAL unit whose unescaped payload is `r`. A P or B
-    /// slice is `Error::InterSlice`.
+    /// slice is `Error::InterSlice`, after its header has been parsed and checked.
     fn slice_header(&mut self, r: &[u8], kind: u8) -> Result<SliceHeader> {
         let sh = slice::parse(r, kind, &self.sps, &self.pps, self.prev.as_ref())?;
+        // The inter feature gate (A5 deletes it).
+        if sh.slice_type != 2 {
+            return Err(Error::InterSlice);
+        }
         if !sh.dependent {
             self.prev = Some(sh.clone());
         }
@@ -1650,15 +1654,16 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>> {
                     pictures += 1;
                 }
                 let (_held, r) = rbsp(nal.payload, &ledger)?;
-                match store.slice_header(&r, nal.kind) {
-                    Ok(_) => {}
-                    Err(Error::InterSlice) => {
-                        // Drop the whole picture that holds the inter slice, and the rest.
-                        out.truncate(pic_start);
-                        pictures = pictures.saturating_sub(1);
-                        break;
-                    }
+                let inter = match store.slice_header(&r, nal.kind) {
+                    Ok(sh) => sh.slice_type != 2,
+                    Err(Error::InterSlice) => true,
                     Err(e) => return Err(e),
+                };
+                if inter {
+                    // Drop the whole picture that holds the inter slice, and the rest.
+                    out.truncate(pic_start);
+                    pictures = pictures.saturating_sub(1);
+                    break;
                 }
             }
             _ => {}
@@ -1683,6 +1688,21 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn p_slice_header_parses_and_is_gated() {
+        let (f, bytes) = slice::tests::p_slice();
+        let mut store = Store::new();
+        store.sps[0] = Some(Arc::new(f.sps));
+        store.pps[0] = Some(Arc::new(f.pps));
+        // The header is valid (slice::parse accepts it); the gate returns InterSlice and does not
+        // keep it as the previous slice.
+        assert_eq!(
+            store.slice_header(&bytes, 1).unwrap_err(),
+            Error::InterSlice
+        );
+        assert!(store.prev.is_none());
+    }
 
     #[test]
     fn empty_stream_and_cancel() {

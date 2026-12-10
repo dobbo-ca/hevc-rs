@@ -192,7 +192,7 @@ src/bits.rs         BitReader over an RBSP
 src/nal.rs          Annex B and length-prefixed splitting, NAL header, emulation prevention, hvcC
 src/ps.rs           VPS (minimal), SPS, PPS, profile_tier_level, st_ref_pic_set, VUI/HRD skip
 src/scaling.rs      scaling_list_data, default lists, ScalingFactor derivation
-src/slice.rs        slice_segment_header (I slices)
+src/slice.rs        slice_segment_header (I, P and B fields; P and B are gated in decoder.rs)
 src/sei.rs          SEI message walk; decoded picture hash (payloadType 132); hash compute
 src/cabac.rs        arithmetic decoding engine (spec model) + context state init (initType 0)
 src/ctu.rs          slice_segment_data: CTU, SAO syntax, coding quadtree, CU, PCM, transform tree
@@ -280,7 +280,8 @@ PicHeightInCtbsY, PicWidthInMinCbsY, PicHeightInMinCbsY, SubWidthC, SubHeightC,
 QpBdOffsetY = 6 * (BitDepthY - 8), QpBdOffsetC, Log2MinTrafoSize, Log2MaxTrafoSize.
 
 `Pps`: pps_id, sps_id, dependent_slice_segments_enabled, output_flag_present,
-num_extra_slice_header_bits, sign_data_hiding_enabled, cabac_init_present, init_qp
+num_extra_slice_header_bits, sign_data_hiding_enabled, cabac_init_present,
+num_ref_idx_l0/l1_default_active_minus1 (0..=14), init_qp
 (26 + init_qp_minus26; range -(26 + QpBdOffsetY)..=25 checked at activation),
 constrained_intra_pred, transform_skip_enabled, cu_qp_delta_enabled, diff_cu_qp_delta_depth,
 cb_qp_offset, cr_qp_offset (-12..=12), slice_chroma_qp_offsets_present, weighted flags,
@@ -326,6 +327,9 @@ pub(crate) struct SliceHeader {
     pub pic_output: bool,          // default true
     pub poc_lsb: u32,              // 0 for IDR
     pub sao_luma: bool, pub sao_chroma: bool,
+    // P and B fields (docs/inter.md, "Slice header fields"): slice_type, rps, lt, num_lt,
+    // temporal_mvp, num_ref_idx, list_entry, mvd_l1_zero, cabac_init, collocated_from_l0,
+    // collocated_ref_idx, pred_weights, max_num_merge_cand.
     pub qp_delta: i32,
     pub cb_qp_offset: i32, pub cr_qp_offset: i32,
     pub deblocking_disabled: bool,
@@ -334,14 +338,18 @@ pub(crate) struct SliceHeader {
     pub data_offset: usize,        // byte offset of slice_segment_data in the RBSP
 }
 /// Parses one slice segment header. `prev` is the header of the previous independent slice
-/// segment of the same picture (dependent segments copy its fields). slice_type != 2 →
-/// Err(InterSlice), detected before anything after slice_type is parsed.
+/// segment of the same picture (dependent segments copy its fields). P and B headers are parsed
+/// and checked in full (docs/inter.md, "Slice header fields"); `Store::slice_header` then returns
+/// Err(InterSlice) for slice_type != 2.
 pub(crate) fn parse(rbsp: &[u8], nal_kind: u8, sps_of: impl Fn(u32)->..., ... ) -> Result<SliceHeader>;
 ```
 
 A non-IDR I slice still carries short_term_ref_pic_set_sps_flag / st_ref_pic_set (with inter RPS
 prediction against the SPS sets) / long-term fields / slice_temporal_mvp_enabled_flag: all are
-parsed and dropped. `collocated`, num_ref_idx and weighted prediction are never present in an I
+parsed and stored in `SliceHeader` (docs/inter.md). A set that does not fit the DPB
+(NumNegativePics + NumPositivePics + long-term entries above sps_max_dec_pic_buffering_minus1),
+`lt_idx_sps` out of range and `delta_poc_msb_cycle_lt` out of range are InvalidData.
+`collocated`, num_ref_idx and weighted prediction are never present in an I
 slice. slice_segment_header_extension bytes are skipped. After the header,
 byte_alignment() (one 1 bit then 0 bits) must hold, else InvalidData.
 

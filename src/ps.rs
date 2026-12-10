@@ -658,6 +658,8 @@ pub(crate) struct Pps {
     pub num_extra_slice_header_bits: u32,
     pub sign_data_hiding_enabled: bool,
     pub cabac_init_present: bool,
+    pub num_ref_idx_l0_default_active_minus1: u32,
+    pub num_ref_idx_l1_default_active_minus1: u32,
     /// 26 + init_qp_minus26.
     pub init_qp: i32,
     pub constrained_intra_pred: bool,
@@ -709,8 +711,10 @@ pub(crate) fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
     let num_extra_slice_header_bits = r.u(3)?;
     let sign_data_hiding_enabled = r.flag()?;
     let cabac_init_present = r.flag()?;
-    ue_max(&mut r, 14, "num_ref_idx_l0_default_active_minus1")?;
-    ue_max(&mut r, 14, "num_ref_idx_l1_default_active_minus1")?;
+    let num_ref_idx_l0_default_active_minus1 =
+        ue_max(&mut r, 14, "num_ref_idx_l0_default_active_minus1")?;
+    let num_ref_idx_l1_default_active_minus1 =
+        ue_max(&mut r, 14, "num_ref_idx_l1_default_active_minus1")?;
     let init_qp = 26i32.saturating_add(r.se()?);
     let constrained_intra_pred = r.flag()?;
     let transform_skip_enabled = r.flag()?;
@@ -791,6 +795,8 @@ pub(crate) fn parse_pps(rbsp: &[u8]) -> Result<Pps> {
         num_extra_slice_header_bits,
         sign_data_hiding_enabled,
         cabac_init_present,
+        num_ref_idx_l0_default_active_minus1,
+        num_ref_idx_l1_default_active_minus1,
         init_qp,
         constrained_intra_pred,
         transform_skip_enabled,
