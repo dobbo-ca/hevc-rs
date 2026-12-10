@@ -132,8 +132,9 @@ the CTB part of the answer for the last CTB asked. An available run is copied fr
 unavailable run is filled with its predecessor (substitution). `tests::gather_matches_per_sample`
 and `tests::gather_matches_per_sample_random` (random CTB and min-TB sizes, tiles, independent and
 dependent slice segments, CTBs never started, aligned and unaligned blocks, luma and chroma) check
-it against one `Frame::available` call per sample. constrained_intra_pred_flag cannot remove a
-sample in an intra-only decoder (every neighbour is intra), so the gather does not read it.
+it against one `Frame::available` call per sample. With constrained_intra_pred_flag the gather
+also asks `pred` bit 1 once per run (a run lies in one CU, as MinTbLog2SizeY is below
+MinCbLog2SizeY), and the random test varies the flag and the inter blocks.
 
 Tests: `tiers_match_scalar` (all sizes, modes, bit depths 8/10/12/16, extreme and over-range
 samples), `frames_match_scalar` (whole frames, luma and chroma, every aligned position),

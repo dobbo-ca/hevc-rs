@@ -1,18 +1,20 @@
-//! slice_segment_data (H.265 7.3.8.1 .. 7.3.8.10) for I slices: parsing and reconstruction in
-//! decoding order. For every transform block the intra prediction runs first, then the residual
+//! slice_segment_data (H.265 7.3.8.1 .. 7.3.8.10) of I, P and B slices: parsing and reconstruction
+//! in decoding order. For every transform block the intra prediction runs first, then the residual
 //! is parsed (`residual.rs`) and added (`transform.rs`), so later blocks see reconstructed
 //! neighbours.
 //!
 //! Also here: the CABAC context initialisation / WPP / dependent-slice rules (9.3.1, 9.3.2),
 //! SAO syntax (7.3.8.3), the luma / chroma intra mode derivation (8.4.2, 8.4.3), the QP derivation
-//! (8.6.1) and the deblocking edge marking (8.7.2.2, 8.7.2.4: every edge is intra, so bS is 2).
+//! (8.6.1) and the deblocking edge marking (8.7.2.2 to 8.7.2.4: bS 2 for an intra edge, 1 for
+//! coefficients or motion, else 0).
 
 use crate::Options;
 use crate::bits::BitReader;
 use crate::cabac::{Cabac, Contexts, Ctx};
 use crate::error::{Error, Result};
 use crate::frame::{
-    Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_INTER, PRED_SKIP, SaoParams, SliceParams,
+    Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_CODED, PRED_INTER, PRED_SKIP, SaoParams,
+    SliceParams,
 };
 use crate::intra::{Scratch, predict};
 use crate::mc::{Blk, McScratch, RefPlane, Wp};
@@ -396,6 +398,42 @@ fn collocated_picture<'a>(
         poc: srefs.poc_of(l, i)?,
         from_l0: sh.collocated_from_l0,
     })
+}
+
+/// 8.7.2.4: the boundary strength of the edge segment between luma p0 at `p` and q0 at `q`, q in
+/// the inter CU being decoded. p is always decoded before q (left or above, also across slices
+/// and tiles), so its grids are final. `transform`: the edge is also a transform block edge
+/// (8.7.2.2).
+fn edge_bs(
+    f: &Frame,
+    act: &Active,
+    p: (usize, usize),
+    q: (usize, usize),
+    transform: bool,
+) -> Result<u8> {
+    let flags = |(x, y): (usize, usize)| f.pred_at(x, y).unwrap_or(0);
+    let (fp, fq) = (flags(p), flags(q));
+    if fp & fq & PRED_INTER == 0 {
+        return Ok(2);
+    }
+    if transform && (fp | fq) & PRED_CODED != 0 {
+        return Ok(1);
+    }
+    // The motion of a cell and the slots of the lists of its own slice (p can be in another one).
+    let motion = |(x, y): (usize, usize)| -> Option<(PuMv, [Option<usize>; 2])> {
+        let m = f.mv_at(x, y)?;
+        let ctb = Frame::ctb_addr(act, i32::try_from(x).ok()?, i32::try_from(y).ok()?)?;
+        let r = f
+            .slice_refs
+            .get(usize::try_from(*f.slice_idx.get(ctb)?).ok()?)?;
+        Some((
+            m,
+            [0usize, 1].map(|l| m.ref_idx.get(l).and_then(|&i| r.slot_of(l, i))),
+        ))
+    };
+    let bad = || Error::InvalidData("deblocking edge");
+    let ((mp, sp), (mq, sq)) = (motion(p).ok_or_else(bad)?, motion(q).ok_or_else(bad)?);
+    Ok(mv::motion_bs(&mp, sp, &mq, sq))
 }
 
 /// 7.3.8.1 slice_segment_data for the slice segment whose record is `frame.slices[slice_idx]`.
@@ -791,17 +829,52 @@ impl Dec<'_, '_> {
     }
 
     /// 8.7.2.2 for a leaf transform block (or a PCM CU): marks its left and top edges on the 8x8
-    /// grid with bS 2 (all blocks are intra, 8.7.2.4).
+    /// grid with bS (8.7.2.4).
     fn mark_tb(&mut self, x: usize, y: usize, log2: u32) -> Result<()> {
         if !self.deblock {
             return Ok(());
         }
         let n = 1usize << log2;
         if x & 7 == 0 && (x != self.cu.x0 || self.cu.filter_left) {
-            self.frame.fill_edge_v(x, y, 4, n, 2)?;
+            self.mark_edge(x, y, n, true, true)?;
         }
         if y & 7 == 0 && (y != self.cu.y0 || self.cu.filter_top) {
-            self.frame.fill_edge_h(x, y, n, 4, 2)?;
+            self.mark_edge(x, y, n, false, true)?;
+        }
+        Ok(())
+    }
+
+    /// Sets bS on the `n` luma samples of the left (`vertical`) or top edge of the block at
+    /// (x, y), one value per 4-sample segment; an intra CU is 2 throughout (8.7.2.4, q0 intra).
+    /// `transform`: the edge is also a transform block edge.
+    fn mark_edge(
+        &mut self,
+        x: usize,
+        y: usize,
+        n: usize,
+        vertical: bool,
+        transform: bool,
+    ) -> Result<()> {
+        if !self.cu.inter {
+            return if vertical {
+                self.frame.fill_edge_v(x, y, 4, n, 2)
+            } else {
+                self.frame.fill_edge_h(x, y, n, 4, 2)
+            };
+        }
+        let bad = || Error::InvalidData("deblocking edge");
+        for k in (0..n).step_by(4) {
+            let (q, p) = if vertical {
+                ((x, y + k), (x.checked_sub(1).ok_or_else(bad)?, y + k))
+            } else {
+                ((x + k, y), (x + k, y.checked_sub(1).ok_or_else(bad)?))
+            };
+            let bs = edge_bs(self.frame, self.act, p, q, transform)?;
+            if vertical {
+                self.frame.fill_edge_v(q.0, q.1, 4, 4, bs)?;
+            } else {
+                self.frame.fill_edge_h(q.0, q.1, 4, 4, bs)?;
+            }
         }
         Ok(())
     }
@@ -945,6 +1018,20 @@ impl Dec<'_, '_> {
             self.frame.fill_mv(pb.x, pb.y, w, h, m)?;
             self.predict(&pb, &m)?;
         }
+        if self.deblock {
+            // 8.7.2.3: the inner prediction block edges on the 8x8 grid (the AMP quarter edges of
+            // a 16x16 CU and the 4-sample edges of an 8x8 CU are off it). A prediction edge that
+            // is also a transform edge is set again by mark_tb with the transform rule.
+            for &(dx, dy, w, h) in rects.iter().take(count) {
+                let (x, y) = (x0 + dx, y0 + dy);
+                if dx > 0 && x & 7 == 0 {
+                    self.mark_edge(x, y, h, true, false)?;
+                }
+                if dy > 0 && y & 7 == 0 {
+                    self.mark_edge(x, y, w, false, false)?;
+                }
+            }
+        }
         let [first, ..] = pus;
         // rqt_root_cbf is inferred 1 for 2Nx2N with merge_flag; a skipped CU has no residual.
         let root = if skip {
@@ -967,6 +1054,9 @@ impl Dec<'_, '_> {
                 },
                 (false, false),
             )?;
+        } else {
+            // Without a transform tree the CU boundary is still a transform block edge (8.7.2.2).
+            self.mark_tb(x0, y0, log2)?;
         }
         Ok(())
     }
@@ -1379,6 +1469,10 @@ impl Dec<'_, '_> {
         }
         let qp = self.qp_prime(c);
         let n = 1usize << log2;
+        if c == 0 && inter {
+            // cbf_luma 1: the transform block has non-zero levels (bS 1 of 8.7.2.4).
+            self.frame.fill_pred(x, y, n, n, PRED_INTER | PRED_CODED)?;
+        }
         let coeffs = self
             .st
             .coeffs
@@ -2098,6 +2192,69 @@ mod tests {
     }
 
     #[test]
+    fn edge_bs_from_grids() {
+        use crate::limits::Limits;
+        use crate::ps::tests::{ledger, pps_bits, sps_bits};
+        use crate::ps::{activate, parse_pps, parse_sps};
+
+        let l = Arc::new(ledger());
+        let sps = parse_sps(&sps_bits(64, 64)).unwrap();
+        let pps = parse_pps(&pps_bits(1)).unwrap();
+        let act = activate(Arc::new(sps), Arc::new(pps), &Limits::default(), &l).unwrap();
+        let mut f = Frame::new(&act, &l).unwrap();
+        f.book_inter(&l).unwrap();
+        // CTBs 0 and 1 are slice 0 (list 0: slots 5, 7), CTBs 2 and 3 slice 1 (list 0: slot 7).
+        for addr in [0, 2] {
+            f.push_slice(slice_params(addr), &l).unwrap();
+        }
+        for (rs, s) in [0, 0, 1, 1].into_iter().enumerate() {
+            f.start_ctb(rs, s).unwrap();
+        }
+        let mut r0 = SliceRefs {
+            len: [2, 0],
+            ..SliceRefs::default()
+        };
+        r0.slot[0][..2].copy_from_slice(&[5, 7]);
+        let mut r1 = SliceRefs {
+            len: [1, 0],
+            ..SliceRefs::default()
+        };
+        r1.slot[0][0] = 7;
+        f.set_slice_refs(0, r0, &l).unwrap();
+        f.set_slice_refs(1, r1, &l).unwrap();
+        f.fill_pred(0, 0, 64, 64, PRED_INTER).unwrap();
+        let uni = |r: i8, x: i16| PuMv {
+            mv: [[x, 0], [0, 0]],
+            ref_idx: [r, -1],
+        };
+        f.fill_mv(0, 0, 64, 64, uni(0, 1)).unwrap();
+
+        // An intra cell on either side is 2, transform edge or not.
+        f.fill_pred(40, 0, 4, 4, 0).unwrap();
+        assert_eq!(edge_bs(&f, &act, (40, 0), (44, 0), false).unwrap(), 2);
+        assert_eq!(edge_bs(&f, &act, (36, 0), (40, 0), true).unwrap(), 2);
+
+        // Coefficients in either transform block count on a transform edge only.
+        f.fill_pred(16, 16, 4, 4, PRED_INTER | PRED_CODED).unwrap();
+        assert_eq!(edge_bs(&f, &act, (12, 16), (16, 16), true).unwrap(), 1);
+        assert_eq!(edge_bs(&f, &act, (16, 16), (20, 16), true).unwrap(), 1);
+        assert_eq!(edge_bs(&f, &act, (12, 16), (16, 16), false).unwrap(), 0);
+
+        // The motion rule, with a vector difference of 3 and of 4 quarter samples.
+        f.fill_mv(20, 20, 4, 4, uni(0, 4)).unwrap();
+        assert_eq!(edge_bs(&f, &act, (16, 20), (20, 20), false).unwrap(), 0);
+        f.fill_mv(20, 20, 4, 4, uni(0, 5)).unwrap();
+        assert_eq!(edge_bs(&f, &act, (16, 20), (20, 20), false).unwrap(), 1);
+
+        // Across the slice boundary at y = 32 the pictures are compared by slot: entry 1 of
+        // slice 0 and entry 0 of slice 1 are slot 7, entry 0 of slice 0 is slot 5.
+        f.fill_mv(8, 28, 4, 4, uni(1, 1)).unwrap();
+        assert_eq!(edge_bs(&f, &act, (8, 28), (8, 32), false).unwrap(), 0);
+        f.fill_mv(8, 28, 4, 4, uni(0, 1)).unwrap();
+        assert_eq!(edge_bs(&f, &act, (8, 28), (8, 32), false).unwrap(), 1);
+    }
+
+    #[test]
     fn coding_unit_pred_mode_flag_and_rqt_root_cbf() {
         // pred_mode_flag 1 is MODE_INTRA: no part_mode above the minimum CB size, then the intra
         // syntax (mpm_idx 0, chroma mode 4, no split, no cbf).
@@ -2134,7 +2291,7 @@ mod tests {
             e.decision(&mut x.cbf_cb_cr[0], false);
             put_dc_luma32(e, x);
         });
-        assert_eq!(got, (true, Some(PRED_INTER)));
+        assert_eq!(got, (true, Some(PRED_INTER | PRED_CODED)));
 
         // 2Nx2N without merge_flag: rqt_root_cbf is coded (0 here: no transform tree).
         let got = cu_run(|e, x| {
@@ -2166,7 +2323,7 @@ mod tests {
             e.decision(&mut x.cbf_cb_cr[0], false);
             put_dc_luma32(e, x);
         });
-        assert_eq!(got, (true, Some(PRED_INTER)));
+        assert_eq!(got, (true, Some(PRED_INTER | PRED_CODED)));
     }
 
     /// transform_tree of an inter 32x32 CU at (0, 0) of part mode `part`.

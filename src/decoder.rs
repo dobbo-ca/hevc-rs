@@ -179,6 +179,11 @@ fn replace_set<T>(
     Ok(std::mem::replace(held, cost))
 }
 
+/// A P or B slice of an SPS with high_precision_offsets_enabled_flag: the weighted prediction
+/// offsets of that range extension are not decoded.
+const HIGH_PRECISION_OFFSETS: Error =
+    Error::Unsupported("high precision weighted prediction offsets");
+
 impl Store {
     fn new() -> Self {
         Self {
@@ -232,13 +237,16 @@ impl Store {
     }
 
     /// Slice segment header (7.3.6.1) of a VCL NAL unit whose unescaped payload is `r`. A P or B
-    /// slice is `Error::InterSlice` (without the `unstable-inter` feature), after its header has
-    /// been parsed and checked.
+    /// slice of an SPS with high_precision_offsets_enabled_flag is `Error::Unsupported`, after its
+    /// header has been parsed and checked.
     fn slice_header(&mut self, r: &[u8], kind: u8) -> Result<SliceHeader> {
         let sh = slice::parse(r, kind, &self.sps, &self.pps, self.prev.as_ref())?;
-        // The inter feature gate (A5 deletes it).
-        if cfg!(not(feature = "unstable-inter")) && sh.slice_type != 2 {
-            return Err(Error::InterSlice);
+        if sh.slice_type != 2
+            && self
+                .lookup(sh.pps_id)
+                .is_some_and(|(sps, _)| sps.high_precision_offsets_enabled)
+        {
+            return Err(HIGH_PRECISION_OFFSETS);
         }
         if !sh.dependent {
             self.prev = Some(sh.clone());
@@ -1683,8 +1691,6 @@ fn attempt_with<'a, 'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// picture drops it; at most 16) and the pictures that were output but not pulled yet. A caller
 /// that never pulls gets [`Error::AllocLimit`].
 ///
-/// Only intra pictures decode for now; a P or B slice is [`Error::InterSlice`].
-///
 /// A picture is decoded at the end of its push, on the calling thread, with deblocking and SAO
 /// in up to `max_threads` bands; no thread outlives a call. The pictures of a stream pushed in
 /// pieces are those of [`decode`] over the whole stream. After an error the output can hold one
@@ -1883,8 +1889,7 @@ fn run<'n, I: Iterator<Item = Result<Nal<'n>>>>(
 ///
 /// # Errors
 ///
-/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::InterSlice`] (the pictures before
-/// the P or B slice are in `out`), [`Error::NoPicture`], [`Error::WidthLimit`],
+/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
 /// [`Error::AllocLimit`], [`Error::OutOfMemory`] and [`Error::Cancelled`].
 pub fn decode_into(
@@ -1897,7 +1902,7 @@ pub fn decode_into(
     run(|| nal::annexb(stream), opts, limits, cancel, out)
 }
 
-/// Decodes an Annex B byte stream: every intra picture, in output order, cropped to the
+/// Decodes an Annex B byte stream: every picture, in output order, cropped to the
 /// conformance window.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
@@ -1906,8 +1911,7 @@ pub fn decode_into(
 ///
 /// # Errors
 ///
-/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::InterSlice`] (use [`decode_into`] to
-/// keep the earlier pictures), [`Error::NoPicture`], [`Error::WidthLimit`],
+/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
 /// [`Error::AllocLimit`], [`Error::OutOfMemory`] and [`Error::Cancelled`].
 pub fn decode(
@@ -1929,7 +1933,7 @@ pub fn decode(
 ///
 /// # Errors
 ///
-/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::InterSlice`], [`Error::NoPicture`],
+/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
 /// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`] and
 /// [`Error::Cancelled`].
@@ -1953,7 +1957,7 @@ pub fn decode_hvcc_into(
 }
 
 /// Decodes HEIF/MP4 samples: `config` is the `hvcC` box payload, `samples` the length-prefixed
-/// NAL units. Every intra picture, in output order.
+/// NAL units. Every picture, in output order.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
 /// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
@@ -1961,7 +1965,7 @@ pub fn decode_hvcc_into(
 ///
 /// # Errors
 ///
-/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::InterSlice`], [`Error::NoPicture`],
+/// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
 /// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`] and
 /// [`Error::Cancelled`].
@@ -2113,8 +2117,8 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>> {
                 let (_held, r) = rbsp(nal.payload, &ledger)?;
                 let inter = match store.slice_header(&r, nal.kind) {
                     Ok(sh) => sh.slice_type != 2,
-                    Err(Error::InterSlice) => true,
-                    Err(e) => return Err(e),
+                    Err(e) if e != HIGH_PRECISION_OFFSETS => return Err(e),
+                    Err(_) => true,
                 };
                 if inter {
                     // Drop the whole picture that holds the inter slice, and the rest.
@@ -2153,24 +2157,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(not(feature = "unstable-inter"))]
-    fn p_slice_header_parses_and_is_gated() {
-        let (f, bytes) = slice::tests::p_slice();
-        let mut store = Store::new();
-        store.sps[0] = Some(Arc::new(f.sps));
-        store.pps[0] = Some(Arc::new(f.pps));
-        // The header is valid (slice::parse accepts it); the gate returns InterSlice and does not
-        // keep it as the previous slice.
-        assert_eq!(
-            store.slice_header(&bytes, 1).unwrap_err(),
-            Error::InterSlice
-        );
-        assert!(store.prev.is_none());
-    }
-
-    #[cfg(feature = "unstable-inter")]
-    #[test]
-    fn p_slice_header_passes_the_feature_gate() {
+    fn p_slice_header_is_accepted() {
         let (f, bytes) = slice::tests::p_slice();
         let mut store = Store::new();
         store.sps[0] = Some(Arc::new(f.sps));
@@ -2178,6 +2165,22 @@ mod tests {
         let sh = store.slice_header(&bytes, 1).unwrap();
         assert_eq!(sh.slice_type, 1);
         assert!(store.prev.is_some());
+    }
+
+    #[test]
+    fn p_slice_with_high_precision_offsets_is_unsupported() {
+        let (mut f, bytes) = slice::tests::p_slice();
+        f.sps.high_precision_offsets_enabled = true;
+        let mut store = Store::new();
+        store.sps[0] = Some(Arc::new(f.sps));
+        store.pps[0] = Some(Arc::new(f.pps));
+        // The header is valid (slice::parse accepts it); the check does not keep it as the
+        // previous slice.
+        assert_eq!(
+            store.slice_header(&bytes, 1).unwrap_err(),
+            HIGH_PRECISION_OFFSETS
+        );
+        assert!(store.prev.is_none());
     }
 
     #[test]

@@ -603,9 +603,6 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
     // The streaming decoder holds the DPB, not the stream: 200 pictures pushed and pulled one at
     // a time peak no higher than 4 (the same memory plus the allocator's slack), within
     // `max_alloc`; with pictures that keep the previous one as a reference too.
-    #[cfg(not(feature = "unstable-inter"))]
-    let modes = [(false, None), (true, None)];
-    #[cfg(feature = "unstable-inter")]
     let modes = [
         (false, None),
         (true, None),

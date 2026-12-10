@@ -1,6 +1,6 @@
 //! Deblocking filter (8.7.2) for a whole picture, 4:0:0 or 4:2:0.
 //!
-//! The edge strengths (`Frame::edge_v` / `edge_h`, 0 or 2) already carry the filterEdgeFlag and
+//! The edge strengths (`Frame::edge_v` / `edge_h`, 0, 1 or 2) already carry the filterEdgeFlag and
 //! slice_deblocking_filter_disabled_flag decisions made while the CUs were parsed. Here: luma
 //! edges on the 8x8 grid, chroma edges where the chroma sample position is a multiple of 8 and
 //! bS is 2; all vertical edges of the picture first, then the horizontal edges on that result.

@@ -45,17 +45,12 @@ RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings
-# The inter paths are behind the unstable-inter feature until the last inter PR: lint them too.
-RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets --features unstable-inter -- -D warnings
 # The NEON modules are not all compiled for x86_64, so lint the aarch64 target too.
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
     && cargo test --locked --lib -- --nocapture tier_is_detected_or_forced
-RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast --features unstable-inter
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && HEVC_SIMD=scalar cargo test --locked --no-fail-fast
 # The second run forces the scalar tier through HEVC_SIMD=scalar for every test that decodes through
@@ -169,7 +164,8 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
     sh tests/parity/run.sh ref /ref
 
 # Parity gates (tests/parity/run.sh full): ffprobe vs probe, libde265 and ffmpeg vs hevc-rs
-# pictures, decoded picture hashes, --threads 1 vs default threads. The stage does not fail on a
+# pictures, decoded picture hashes, --threads 1 vs default threads, SIMD tiers and the streaming
+# decoder, on the whole streams (P and B pictures included), one stream at a time. The stage does not fail on a
 # diff: the report (summary.md, *.diff, status) is the build output (target parity-report), and
 # the workflow fails on `status`, as the report is wanted most when the gate is red.
 # PARITY_DECODE=1 (the default) gates the picture comparisons (dec265, ffmpeg, hash); 0 makes
@@ -185,8 +181,6 @@ RUN --mount=type=cache,id=hevc-rs-target-parity,sharing=locked,target=/src/targe
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle --example heic \
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
-    && cargo build --locked --release --example oracle --features unstable-inter --target-dir target/inter \
-    && cp target/inter/release/examples/oracle /usr/local/bin/hevc-oracle-inter \
     && cp target/release/examples/heic /usr/local/bin/hevc-heic
 ARG PARITY_DECODE=1
 RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \

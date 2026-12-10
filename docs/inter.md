@@ -319,7 +319,7 @@ Job (`decode_picture`, A3a to A5):
   the coding block). `deblock.rs` needs no code change: it already uses `2 * (bS - 1)` in the tC
   index and filters chroma only at bS 2 (deblock.rs:109, :121).
 - `intra.rs` (A5): constrained intra prediction. With `constrained_intra_pred_flag` = 1 a
-  neighbouring sample in a non-intra CU is not available (8.4.4.2.2); the gather asks `pred`
+  neighbouring sample in a non-intra CU is not available (8.4.4.2.1); the gather asks `pred`
   bit 1 per min-TB run, next to the availability it already asks. Substitution is unchanged (v1
   has no special CIP substitution). docs/safety.md, "the gather does not read it", changes.
 - `deblock.rs`, `sao.rs`, `residual.rs`, `transform.rs`, `crop.rs`, `sei.rs`: no change beyond
@@ -373,7 +373,7 @@ not in `slice::parse`, so until A5 such a
 stream still gets `InterSlice` and keeps its intra prefix.
 
 `intra_prefix` keeps its contract: it cuts at the first picture with a slice
-whose `slice_type` is not 2 (it checks the field as well as matching `Err(InterSlice)`).
+whose `slice_type` is not 2 (it checks the field as well as matching the `HIGH_PRECISION_OFFSETS` error).
 
 ## Threading
 
@@ -431,9 +431,8 @@ added.
   not checked, each slice uses its own (no memory risk).
 - Limits: `AllocLimit` / `OutOfMemory` for the inter grids, `col`, the slice reference records;
   `Cancelled` from the per-CTU check (a CTU's motion compensation is bounded by 64x64 samples).
-- `Error::InterSlice`: returned by the front end for P and B slices until A5 (see the PR
-  sequence), never after. The variant stays (removing a variant is a breaking change); its doc
-  says it is no longer returned.
+- `Error::InterSlice`: not returned since A5 (see the PR sequence). The variant stays (removing a
+  variant is a breaking change); its doc says it is no longer returned.
 
 ## Feature gate
 
@@ -444,8 +443,9 @@ spawns no worker" behaviour are unchanged. Raising it in the CTU loop instead wo
 error: with workers running, the call would replay serially and decode the intra pictures twice.
 
 From A3a a cargo feature `unstable-inter` (not default, not documented as API) removes that one
-check, so CI can decode inter streams before they are correct. A5 deletes the feature and the
-check. One known change in A1: a P or B slice whose header is malformed after `slice_type` gives
+check, so CI can decode inter streams before they are correct. A5 deleted the feature and the
+check; the `high_precision_offsets_enabled_flag` check (`HIGH_PRECISION_OFFSETS` in decoder.rs)
+takes its place. One known change in A1: a P or B slice whose header is malformed after `slice_type` gives
 `InvalidData` instead of `InterSlice` (the parity token `invalid` instead of `inter`), only for
 corrupt streams.
 
@@ -533,7 +533,8 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
   prediction and residual without bS.
 - A5 (gate): G2 over the whole streams (each stream equal to dec265, or to ffmpeg, or every
   picture's hash ok), G4 no bad hash, G5 threads, G8 SIMD tiers. The prefix pass is dropped from
-  CI (the whole streams contain it); `intra_prefix` stays in the API and in the `annexb` fuzz
+  the x86_64 jobs (the whole streams contain it) but the arm64 jobs (`ref`, `arm`) stay on the
+  prefixes, so no aarch64 run decodes an inter picture; `intra_prefix` stays in the API and in the `annexb` fuzz
   target. `docs/parity.md` gets the new counts.
 
 ### Fuzz targets
@@ -666,6 +667,25 @@ the Cargo.toml description ("intra-only decoder"), the rustdoc of `decode`, `dec
 `decode_hvcc` and `decode_hvcc_into` in decoder.rs ("every intra picture", `InterSlice` under
 Errors) and of `decode_heic` in heic.rs, threading.md (barrier), limits.md, safety.md (gather),
 parity.md, fuzzing.md. Tests: A5 unit tests; the full corpus.
+
+Status: in. bS is set as each edge is marked, not in a pass at the end of the CU: every input is
+final at that point (the PU motion of the CU is stored before its transform tree, `block` sets
+`PRED_CODED` before `mark_tb` of the same transform block, and p is earlier in z-scan order), so
+the result is that of an end-of-CU pass, with no edge markers and no second walk. `mark_tb` and
+`mark_edge` (ctu.rs) write bS per 4-sample segment through `edge_bs`; an intra CU takes the
+former fast path (bS 2 throughout). `inter_cu` marks the inner PU edges on the 8x8 grid after
+the motion of all its PUs is stored, and calls `mark_tb` for the CU boundary when there is no
+transform tree. `PRED_CODED` is `pred` bit 2, set on the transform block when `block` parses a
+luma residual of an inter CU. The motion conditions are `mv::motion_bs`; the slots of the p side
+come from p's own slice record (`Frame::slice_idx`, `Frame::slice_refs`), not from the current
+slice. Constrained intra prediction is one extra condition in the `avail` closure of
+`intra::gather` (8.4.4.2.1; 8.4.4.2.2 is the substitution, which does not change). The feature and
+the `InterSlice` check are gone; `Store::slice_header` returns `HIGH_PRECISION_OFFSETS` for a P or
+B slice of an SPS with `high_precision_offsets_enabled_flag`, and `intra_prefix` cuts at the first
+such picture as it cut at the first P or B picture. CI: `run.sh full` decodes the whole streams
+one stream at a time (G2, G4, G5, G8, G9); `ref` and `arm` stay on the intra prefixes (whole
+streams would make the uploaded tree large), so aarch64 compares no inter picture. The counts of
+the first green run go to docs/parity.md.
 
 ### Order with A0
 

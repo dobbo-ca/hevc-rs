@@ -35,6 +35,45 @@ impl PuMv {
     }
 }
 
+/// 8.7.2.4, the motion conditions of the boundary strength between the luma prediction blocks of
+/// p0 and q0: 1 when they use different reference pictures or a different number of motion
+/// vectors, or a pair of vectors for the same picture differs by 4 or more quarter luma samples
+/// in a component; else 0. `ps` and `qs` hold the slot (`Cur::refs`) of the picture of each list,
+/// None for an unused list; the same slot is the same picture.
+pub(crate) fn motion_bs(p: &PuMv, ps: [Option<usize>; 2], q: &PuMv, qs: [Option<usize>; 2]) -> u8 {
+    let far = |a: [i16; 2], b: [i16; 2]| {
+        a.iter()
+            .zip(&b)
+            .any(|(&a, &b)| (i32::from(a) - i32::from(b)).abs() >= 4)
+    };
+    let ([mp0, mp1], [mq0, mq1]) = (p.mv, q.mv);
+    let differs = match (ps, qs) {
+        ([Some(a), Some(b)], [Some(c), Some(d)]) => {
+            if a != b {
+                if (a, b) == (c, d) {
+                    far(mp0, mq0) || far(mp1, mq1)
+                } else if (a, b) == (d, c) {
+                    far(mp0, mq1) || far(mp1, mq0)
+                } else {
+                    true
+                }
+            } else if c == a && d == a {
+                (far(mp0, mq0) || far(mp1, mq1)) && (far(mp0, mq1) || far(mp1, mq0))
+            } else {
+                true
+            }
+        }
+        ([Some(a), None], [Some(c), None]) => a != c || far(mp0, mq0),
+        ([Some(a), None], [None, Some(c)]) => a != c || far(mp0, mq1),
+        ([None, Some(a)], [Some(c), None]) => a != c || far(mp1, mq0),
+        ([None, Some(a)], [None, Some(c)]) => a != c || far(mp1, mq1),
+        // A different number of vectors (none at all only on a broken lookup: filter, never
+        // panic).
+        _ => true,
+    };
+    u8::from(differs)
+}
+
 /// A prediction block and the coding block it is in.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pb {
@@ -1196,5 +1235,126 @@ mod tests {
         assert_eq!(col.len(), 8);
         assert_eq!((col[0].ref_poc[0], col[0].mv[0]), (4, [1, 1]));
         assert_eq!((col[2].ref_poc[0], col[2].mv[0]), (12, [2, 2]));
+    }
+
+    #[test]
+    fn motion_bs_cases() {
+        let u0 = |s: usize| [Some(s), None];
+        let u1 = |s: usize| [None, Some(s)];
+        let pu = |mv0: [i16; 2], mv1: [i16; 2]| PuMv {
+            mv: [mv0, mv1],
+            ref_idx: [0, 0],
+        };
+        let z = [0, 0];
+        // (p, p slots, q, q slots, bS)
+        let cases = [
+            // One vector each.
+            (pu([1, 1], z), u0(2), pu([4, 1], z), u0(2), 0),
+            (pu([1, 1], z), u0(2), pu([5, 1], z), u0(2), 1),
+            (pu([1, 1], z), u0(2), pu([1, -3], z), u0(2), 1),
+            (pu([1, 1], z), u0(2), pu([1, -2], z), u0(2), 0),
+            (pu([1, 1], z), u0(2), pu([1, 1], z), u0(3), 1),
+            // The list does not matter, the picture does.
+            (pu([1, 1], z), u0(2), pu(z, [1, 1]), u1(2), 0),
+            (pu([1, 1], z), u0(2), pu(z, [1, 1]), u1(3), 1),
+            // One vector against two.
+            (
+                pu([1, 1], z),
+                u0(2),
+                pu([1, 1], [1, 1]),
+                [Some(2), Some(2)],
+                1,
+            ),
+            // Two vectors for two pictures, paired by picture.
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([3, 0], [8, 11]),
+                [Some(2), Some(3)],
+                0,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([4, 0], [8, 8]),
+                [Some(2), Some(3)],
+                1,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([0, 0], [8, 12]),
+                [Some(2), Some(3)],
+                1,
+            ),
+            // Crossed lists: the pairing follows the pictures.
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([8, 8], [0, 0]),
+                [Some(3), Some(2)],
+                0,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([0, 0], [8, 8]),
+                [Some(3), Some(2)],
+                1,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(4)],
+                1,
+            ),
+            // Two vectors for the same picture: both pairings must fail.
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                0,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([8, 8], [0, 0]),
+                [Some(2), Some(2)],
+                0,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([0, 0], [8, 12]),
+                [Some(2), Some(2)],
+                1,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([8, 11], [3, 0]),
+                [Some(2), Some(2)],
+                0,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(3)],
+                1,
+            ),
+            (
+                pu([0, 0], [8, 8]),
+                [Some(2), Some(2)],
+                pu([0, 0], [8, 8]),
+                [Some(3), Some(3)],
+                1,
+            ),
+        ];
+        for (n, (p, ps, q, qs, want)) in cases.into_iter().enumerate() {
+            assert_eq!(motion_bs(&p, ps, &q, qs), want, "case {n}");
+        }
     }
 }

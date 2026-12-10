@@ -1,7 +1,8 @@
 #!/bin/sh
 # Parity gates of hevc-rs (docs/design.md, "Oracles and parity"). CI only, called by
 # .github/ci/Dockerfile; needs the oracle binaries on PATH.
-#   run.sh full <report-dir>   the gates on /data/x + tests/data/fuzz-grown, and G7 and G7t on /heic/x
+#   run.sh full <report-dir>   the gates on the whole streams of /data/x + tests/data/fuzz-grown (one
+#                              stream at a time), and G7 and G7t on /heic/x
 #   run.sh ref <out-dir>       hevc-oracle on the first 20 corpus streams and ARM_SET, one thread
 #   run.sh arm <ref-dir>       the aarch64 oracle (native arm64) on the same prefixes vs <ref-dir>
 # Binaries: hevc-oracle (examples/oracle), hevc-heic (examples/heic), dec265 (libde265),
@@ -83,22 +84,16 @@ subseq() {
   [ $sq_m -gt 0 ] && [ $sq_o -eq "$sq_total" ]
 }
 
-# cmpyuv <dirA> <labelA> <dirB> <labelB> <diff-file> <stats-file> [names-file]: compare the .yuv
-# files of the two dirs by name (only the names listed in names-file, when given). A name with
-# output on one side only is a diff line. stats-file gets "<pairs compared> <bytes compared>".
-cmpyuv() {
-  { (cd "$1" && ls | sed -n 's/\.yuv$//p'); (cd "$3" && ls | sed -n 's/\.yuv$//p'); } | sort -u > $W/names
-  if [ -n "${7:-}" ]; then grep -Fx -f "$7" $W/names > $W/names.t; mv $W/names.t $W/names; fi
-  : > "$5"; cmpn=0 cmpb=0
-  while IFS= read -r n; do
-    a=$1/$n.yuv b=$3/$n.yuv
-    if [ -f "$a" ] && [ -f "$b" ]; then
-      cmpn=$((cmpn + 1)); cmpb=$((cmpb + $(wc -c < "$b")))
-      cmp -s "$a" "$b" || echo "$n: yuv differs ($2 $(wc -c < "$a") bytes, $4 $(wc -c < "$b") bytes)" >> "$5"
-    elif [ -f "$a" ]; then echo "$n: only $2 has output" >> "$5"
-    else echo "$n: only $4 has output" >> "$5"; fi
-  done < $W/names
-  echo "$cmpn $cmpb" > "$6"
+# cmp1 <fileA> <labelA> <fileB> <labelB> <diff-file> <name>: compare the .yuv files of one stream.
+# A file with output on one side only is a diff line; neither is nothing. Sets `both` to 1 when
+# both files exist.
+cmp1() {
+  both=0
+  if [ -f "$1" ] && [ -f "$3" ]; then
+    both=1
+    cmp -s "$1" "$3" || echo "$6: yuv differs ($2 $(wc -c < "$1") bytes, $4 $(wc -c < "$3") bytes)" >> "$5"
+  elif [ -f "$1" ]; then echo "$6: only $2 has output" >> "$5"
+  elif [ -f "$3" ]; then echo "$6: only $4 has output" >> "$5"; fi
 }
 
 # normi <info-file>: "W H chroma depthY depthC alpha" of an HEIC .info, with depthC "-" when the
@@ -275,45 +270,12 @@ heic_xfrm_part() {
 
 full() {
   REP=$1 bad=0
-  rm -rf $W; mkdir -p "$REP" $W/prefix $W/de $W/denf $W/ff $W/ffp
+  rm -rf $W; mkdir -p "$REP" $W/rs1 $W/ffp
   gather $W/in
   n=$(ls $W/in | wc -l)
   [ "$n" -gt 0 ] || { echo "corpus is empty" >&2; bad=1; }
 
-  run hevc-oracle prefix $W/in $W/prefix
   run hevc-oracle probe $W/in $W/probe
-  run hevc-oracle --threads 1 $W/prefix $W/rs1
-  run hevc-oracle $W/prefix $W/rsn
-  # G9: the streaming decoder (one access unit per push) gives the same files.
-  run hevc-oracle --threads 1 --stream $W/prefix $W/rss
-  run hevc-oracle --threads 1 --no-filters $W/prefix $W/rsnf
-  # G8: the lower SIMD tiers give the same files as the default (best) tier, avx512 on the CI
-  # hosts.
-  for t in scalar avx2; do
-    export HEVC_SIMD=$t; run hevc-oracle --threads 1 $W/prefix $W/rs-$t; unset HEVC_SIMD
-  done
-
-  # libde265 and ffmpeg on every prefix stream. ffmpeg's pix_fmt comes from the hevc-rs probe.
-  : > $W/ffnames; : > $W/ffskip
-  for p in $W/prefix/*.bit; do
-    [ -f "$p" ] || continue
-    b=${p##*/}; s=${b%.bit}
-    dec265 -q -o "$W/de/$s.yuv" "$p" > /dev/null 2>&1 || { rm -f "$W/de/$s.yuv"; echo "dec265 failed" > "$W/de/$s.err"; }
-    dec265 -q --disable-deblocking --disable-sao -o "$W/denf/$s.yuv" "$p" > /dev/null 2>&1 || rm -f "$W/denf/$s.yuv"
-    [ -f "$W/probe/$s.probe" ] || continue
-    read -r w h c d dc _ < "$W/probe/$s.probe"
-    case "$(norm "$c")/$d" in
-      mono/8) pf=gray ;; mono/10) pf=gray10le ;; mono/12) pf=gray12le ;;
-      420/8) pf=yuv420p ;; 420/10) pf=yuv420p10le ;; 420/12) pf=yuv420p12le ;;
-      *) pf= ;;
-    esac
-    # ffmpeg has one depth per pix_fmt: luma and chroma depths must match.
-    [ -z "$pf" ] || [ "${dc:-$d}" = "$d" ] || pf=
-    if [ -z "$pf" ]; then echo "$s" >> $W/ffskip; continue; fi
-    echo "$s" >> $W/ffnames
-    ffmpeg -nostdin -v error -flags unaligned -i "$p" -autoscale 0 -f rawvideo -fps_mode passthrough -pix_fmt "$pf" "$W/ff/$s.yuv" > /dev/null 2>&1 \
-      || { rm -f "$W/ff/$s.yuv"; echo "ffmpeg failed" > "$W/ff/$s.err"; }
-  done
 
   # ffprobe on every input: "W H chroma depthY" in the same shape as the hevc-rs probe.
   : > $W/ffprobe-failed
@@ -333,6 +295,95 @@ EOT
     else
       echo "$s" >> $W/ffprobe-failed
     fi
+  done
+
+  # The whole streams, P and B pictures included, one stream at a time: every decoder's .yuv
+  # files exist only while their stream is compared (the whole corpus at once would not fit the
+  # disk). The .info and .err files of the one-thread run stay in $W/rs1 for G1, G4 and the
+  # summary. ffmpeg's pix_fmt comes from the hevc-rs probe.
+  for x in d-dec265 d-ffmpeg d-nofilters d-threads d-stream d-tiers d-confirm d-reject d-hash disagree ffsubset ffskip; do : > $W/$x; done
+  printf 'stream\tdec265\tffmpeg\tpictures\thash ok\thash none\thash bad\n' > "$REP/streams.tsv"
+  nde=0 nff=0 nhash=0 cmpn=0 cmpb=0 dedone=0 defail=0 ffdone=0 fffail=0
+  for f in $W/in/*; do
+    [ -f "$f" ] || continue
+    b=${f##*/}; s=${b%.*}; o=$W/o
+    rm -rf $W/one $o; mkdir -p $W/one $o; ln -s "$f" "$W/one/$b"
+    run hevc-oracle --threads 1 $W/one $o/rs1
+    run hevc-oracle $W/one $o/rsn
+    # G9: the streaming decoder (one access unit per push) gives the same files.
+    run hevc-oracle --threads 1 --stream $W/one $o/rss
+    run hevc-oracle --threads 1 --no-filters $W/one $o/rsnf
+    # G8: the lower SIMD tiers give the same files as the default (best) tier, avx512 on the CI
+    # hosts.
+    for t in scalar avx2; do
+      export HEVC_SIMD=$t; run hevc-oracle --threads 1 $W/one $o/rs-$t; unset HEVC_SIMD
+    done
+    # G5, G9, G8.
+    diff -rq $o/rs1 $o/rsn >> $W/d-threads
+    diff -rq $o/rs1 $o/rss >> $W/d-stream
+    { diff -rq $o/rs1 $o/rs-scalar; diff -rq $o/rs1 $o/rs-avx2; } >> $W/d-tiers
+
+    # libde265 and ffmpeg.
+    if dec265 -q -o $o/de.yuv "$f" > /dev/null 2>&1; then dedone=$((dedone + 1)); else rm -f $o/de.yuv; defail=$((defail + 1)); fi
+    dec265 -q --disable-deblocking --disable-sao -o $o/denf.yuv "$f" > /dev/null 2>&1 || rm -f $o/denf.yuv
+    pf=
+    if [ -f "$W/probe/$s.probe" ]; then
+      read -r w h c d dc _ < "$W/probe/$s.probe"
+      case "$(norm "$c")/$d" in
+        mono/8) pf=gray ;; mono/10) pf=gray10le ;; mono/12) pf=gray12le ;;
+        420/8) pf=yuv420p ;; 420/10) pf=yuv420p10le ;; 420/12) pf=yuv420p12le ;;
+        *) pf= ;;
+      esac
+      # ffmpeg has one depth per pix_fmt: luma and chroma depths must match.
+      [ -z "$pf" ] || [ "${dc:-$d}" = "$d" ] || pf=
+      [ -n "$pf" ] || echo "$s" >> $W/ffskip
+    fi
+    if [ -n "$pf" ]; then
+      if ffmpeg -nostdin -v error -flags unaligned -i "$f" -autoscale 0 -f rawvideo -fps_mode passthrough -pix_fmt "$pf" "$o/ff.yuv" > /dev/null 2>&1; then
+        ffdone=$((ffdone + 1))
+      else
+        rm -f $o/ff.yuv; fffail=$((fffail + 1))
+      fi
+    fi
+
+    # G3: pictures. G6 (diagnostic): reconstruction without the in-loop filters.
+    y=$o/rs1/$s.yuv
+    cmp1 $o/de.yuv dec265 "$y" hevc-rs $W/d-dec265 "$s"
+    [ $both = 1 ] && { cmpn=$((cmpn + 1)); cmpb=$((cmpb + $(wc -c < "$y"))); }
+    [ -z "$pf" ] || cmp1 $o/ff.yuv ffmpeg "$y" hevc-rs $W/d-ffmpeg "$s"
+    cmp1 $o/denf.yuv dec265-nofilters $o/rsnf/$s.yuv hevc-rs-nofilters $W/d-nofilters "$s"
+
+    # G2: every stream that hevc-rs decodes is confirmed: equal to dec265, or equal to ffmpeg, or
+    # every picture has a decoded picture hash SEI that matched. A stream with an oracle that
+    # differs while another check confirms hevc-rs is listed in disagreements.tsv (not a failure).
+    if [ -f "$y" ]; then
+      de=failed; [ -f "$o/de.yuv" ] && { cmp -s "$y" "$o/de.yuv" && de=equal || de=differs; }
+      ff=failed; grep -Fxq "$s" $W/ffskip && ff=skipped
+      [ -f "$o/ff.yuv" ] && { cmp -s "$y" "$o/ff.yuv" && ff=equal || ff=differs; }
+      # ffmpeg may drop pictures (C.5.2.2 allows NoOutputOfPriorPicsFlag = 1 at a size change):
+      # every picture it does write must equal the matching hevc-rs picture.
+      if [ $ff = differs ] && part=$(subseq "$y" "$o/rs1/$s.info" "$o/ff.yuv"); then
+        ff=equal
+        echo "$s: ffmpeg wrote $part of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
+      fi
+      pics=$(wc -l < "$o/rs1/$s.info"); ok=$(grep -cw ok "$o/rs1/$s.info"); none=$(grep -cw none "$o/rs1/$s.info")
+      hb=$((pics - ok - none))
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$de" "$ff" "$pics" "$ok" "$none" "$hb" >> "$REP/streams.tsv"
+      [ $de = equal ] && nde=$((nde + 1)); [ $ff = equal ] && nff=$((nff + 1))
+      full=no; [ "$pics" -gt 0 ] && [ "$ok" = "$pics" ] && { full=yes; nhash=$((nhash + 1)); }
+      if [ $de = equal ] || [ $ff = equal ] || [ $full = yes ]; then
+        [ $de = differs ] || [ $ff = differs ] && echo "$s: dec265 $de, ffmpeg $ff, hash ok $ok/$pics" >> $W/disagree
+      else
+        echo "$s: not confirmed (dec265 $de, ffmpeg $ff, hash ok $ok/$pics)" >> $W/d-confirm
+      fi
+    fi
+    # Report only: a stream dec265 or ffmpeg decodes that hevc-rs rejects with a token other than
+    # unsupported or limit (an inter bug can end as invalid with every other gate green).
+    if [ -f "$o/rs1/$s.err" ] && { [ -f "$o/de.yuv" ] || [ -f "$o/ff.yuv" ]; }; then
+      t=$(cat "$o/rs1/$s.err"); case $t in unsupported|limit) ;; *) echo "$s: $t" >> $W/d-reject ;; esac
+    fi
+    cp $o/rs1/$s.info $o/rs1/$s.err $W/rs1/ 2> /dev/null
+    rm -rf $o $W/one
   done
 
   # G1: probe vs ffprobe.
@@ -363,72 +414,21 @@ EOT
     fi
   done
 
-  # G2, G3: pictures.
-  cmpyuv $W/de dec265 $W/rs1 hevc-rs $W/d-dec265 $W/s-dec265
-  cmpyuv $W/ff ffmpeg $W/rs1 hevc-rs $W/d-ffmpeg $W/s-ffmpeg $W/ffnames
-  # G6 (diagnostic): reconstruction without the in-loop filters.
-  cmpyuv $W/denf dec265-nofilters $W/rsnf hevc-rs-nofilters $W/d-nofilters $W/s-nofilters
-  # G2: every stream that hevc-rs decodes is confirmed: equal to dec265, or equal to ffmpeg, or
-  # every picture has a decoded picture hash SEI that matched. A stream with an oracle that
-  # differs while another check confirms hevc-rs is listed in disagreements.tsv (not a failure).
-  : > $W/d-confirm; printf 'stream\tdec265\tffmpeg\tpictures\thash ok\thash none\thash bad\n' > "$REP/streams.tsv"
-  : > $W/disagree; : > $W/ffsubset; nde=0 nff=0 nhash=0
-  for y in $W/rs1/*.yuv; do
-    [ -f "$y" ] || continue
-    b=${y##*/}; s=${b%.yuv}
-    de=failed; [ -f "$W/de/$s.yuv" ] && { cmp -s "$y" "$W/de/$s.yuv" && de=equal || de=differs; }
-    ff=failed; grep -Fxq "$s" $W/ffskip && ff=skipped
-    [ -f "$W/ff/$s.yuv" ] && { cmp -s "$y" "$W/ff/$s.yuv" && ff=equal || ff=differs; }
-    # ffmpeg may drop pictures (C.5.2.2 allows NoOutputOfPriorPicsFlag = 1 at a size change):
-    # every picture it does write must equal the matching hevc-rs picture.
-    if [ $ff = differs ] && part=$(subseq "$y" "$W/rs1/$s.info" "$W/ff/$s.yuv"); then
-      ff=equal
-      echo "$s: ffmpeg wrote $part of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
-    fi
-    pics=$(wc -l < "$W/rs1/$s.info"); ok=$(grep -cw ok "$W/rs1/$s.info"); none=$(grep -cw none "$W/rs1/$s.info")
-    hb=$((pics - ok - none))
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$de" "$ff" "$pics" "$ok" "$none" "$hb" >> "$REP/streams.tsv"
-    [ $de = equal ] && nde=$((nde + 1)); [ $ff = equal ] && nff=$((nff + 1))
-    full=no; [ "$pics" -gt 0 ] && [ "$ok" = "$pics" ] && { full=yes; nhash=$((nhash + 1)); }
-    if [ $de = equal ] || [ $ff = equal ] || [ $full = yes ]; then
-      [ $de = differs ] || [ $ff = differs ] && echo "$s: dec265 $de, ffmpeg $ff, hash ok $ok/$pics" >> $W/disagree
-    else
-      echo "$s: not confirmed (dec265 $de, ffmpeg $ff, hash ok $ok/$pics)" >> $W/d-confirm
-    fi
-  done
   cat $W/ffsubset $W/probe-explained >> $W/disagree; cp $W/disagree "$REP/disagreements.txt"; mkdir -p "$REP/info" && cp $W/rs1/*.info "$REP/info/"
   # G4: decoded picture hash SEI.
   find $W/rs1 -type f -name '*.info' -exec grep -lw bad {} + 2> /dev/null | sed 's#.*/##; s#\.info$#: hash bad#' | sort > $W/d-hash
-  # G5: threads.
-  diff -rq $W/rs1 $W/rsn > $W/d-threads
-  # G9: streaming decoder.
-  diff -rq $W/rs1 $W/rss > $W/d-stream
-  # G8: SIMD tiers.
-  { diff -rq $W/rs1 $W/rs-scalar; diff -rq $W/rs1 $W/rs-avx2; } > $W/d-tiers
   # G7: HEIC, hevc-rs vs libheif; G7t: the same with the transforms applied.
   heic_part
   heic_xfrm_part
 
-  # Streams with P or B slices: the prefix holds fewer NAL units (start codes) than the stream.
-  # Approximate: a multi-layer intra stream also counts (intra_prefix drops nuh_layer_id > 0).
-  withinter=0
-  for f in $W/in/*; do
-    p=$W/prefix/$(basename "${f%.*}").bit
-    [ -f "$p" ] || continue
-    [ "$(grep -aoUP '\x00\x00\x01' "$p" | wc -l)" -lt "$(grep -aoUP '\x00\x00\x01' "$f" | wc -l)" ] && withinter=$((withinter + 1))
-  done
-
-  read -r cmpn cmpb < $W/s-dec265
   pics=$(find $W/rs1 -type f -name '*.info' -exec cat {} + | wc -l)
   {
     echo "## hevc-rs parity"; echo
     echo "| set | count |"; echo "|---|---|"
-    echo "| streams (corpus, fuzz-grown) | $n |"
-    echo "| prefixes (intra part, input of the C oracles) | $(count $W/prefix '*.bit') |"
-    echo "| streams with P or B slices (prefix shorter than the stream) | $withinter |"
-    echo "| hevc-rs: decoded / error | $(count $W/rs1 '*.yuv') / $(count $W/rs1 '*.err') |"
-    echo "| dec265: decoded / failed | $(count $W/de '*.yuv') / $(count $W/de '*.err') |"
-    echo "| ffmpeg: decoded / failed / skipped (pix_fmt) | $(count $W/ff '*.yuv') / $(count $W/ff '*.err') / $(wc -l < $W/ffskip) |"
+    echo "| streams (corpus, fuzz-grown), whole | $n |"
+    echo "| hevc-rs: decoded / error | $(count $W/rs1 '*.info') / $(count $W/rs1 '*.err') |"
+    echo "| dec265: decoded / failed | $dedone / $defail |"
+    echo "| ffmpeg: decoded / failed / skipped (pix_fmt) | $ffdone / $fffail / $(wc -l < $W/ffskip) |"
     echo "| pictures (hevc-rs .info lines) | $pics |"
     echo "| streams compared with dec265 | $cmpn |"
     echo "| bytes compared with dec265 | $cmpb |"
@@ -445,46 +445,14 @@ EOT
   gate "G8 HEVC_SIMD=scalar and avx2 vs the default tier" $W/d-tiers
   gate "G9 streaming decoder (--stream) vs decode_into" $W/d-stream
   echo "| G6 (report only) dec265 vs hevc-rs, deblocking and SAO off | $(wc -l < $W/d-nofilters) diff lines |" >> "$REP/summary.md"
-  # A3 and A3b (report only): the whole streams, P and B slices included, through the oracle built
-  # with --features unstable-inter, filters off, one run per stream. A3 looks at the error token (a
-  # syntax desync mostly ends in `invalid`); A3b compares the samples with dec265 run with
-  # --disable-deblocking --disable-sao. One stream at a time keeps the whole-stream .yuv files off
-  # the disk.
-  : > $W/inter-err; : > $W/inter-nf
-  if command -v hevc-oracle-inter > /dev/null; then
-    for f in $W/in/*; do
-      [ -f "$f" ] || continue
-      b=${f##*/}; s=${b%.*}
-      rm -rf $W/it-in $W/it-out; mkdir -p $W/it-in
-      ln -s "$f" "$W/it-in/$b"
-      if hevc-oracle-inter --threads 1 --no-filters $W/it-in $W/it-out > /dev/null 2>&1; then
-        [ -f "$W/it-out/$s.err" ] && echo "$s: $(cat "$W/it-out/$s.err")" >> $W/inter-err
-      else
-        echo "$s: $(cat "$W/it-out/$s.err" 2> /dev/null || echo oracle failed)" >> $W/inter-err
-      fi
-      if [ -f "$W/it-out/$s.err" ] || [ ! -f "$W/it-out/$s.yuv" ]; then
-        echo "$s: hevc-rs-error" >> $W/inter-nf
-      elif ! dec265 -q --disable-deblocking --disable-sao -o "$W/it-de.yuv" "$f" > /dev/null 2>&1; then
-        echo "$s: dec265-failed" >> $W/inter-nf
-      elif cmp -s "$W/it-de.yuv" "$W/it-out/$s.yuv"; then
-        echo "$s: equal" >> $W/inter-nf
-      else
-        echo "$s: differs ($(cmp "$W/it-de.yuv" "$W/it-out/$s.yuv" 2>&1 | head -n 1))" >> $W/inter-nf
-      fi
-    done
-    rm -rf $W/it-in $W/it-out $W/it-de.yuv
-  fi
-  echo "| A3 (report only) unstable-inter whole streams: streams with an error / invalid | $(wc -l < $W/inter-err) / $(grep -c ': invalid$' $W/inter-err) |" >> "$REP/summary.md"
-  echo "| A3b (report only) unstable-inter, filters off, vs dec265: equal / differs / hevc-rs error / dec265 failed | $(grep -c ': equal$' $W/inter-nf) / $(grep -c ': differs' $W/inter-nf) / $(grep -c ': hevc-rs-error$' $W/inter-nf) / $(grep -c ': dec265-failed$' $W/inter-nf) |" >> "$REP/summary.md"
-  cp $W/inter-err "$REP/inter-errors.txt"
-  cp $W/inter-nf "$REP/inter-nofilters.tsv"
+  echo "| (report only) streams a reference decodes that hevc-rs rejects as invalid | $(wc -l < $W/d-reject) |" >> "$REP/summary.md"
   gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
   gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm
   [ -s $W/ffprobe-failed ] && { echo; echo "ffprobe failed (G1 skips them), first 50:"; echo; head -n 50 $W/ffprobe-failed | sed 's/^/    /'; } >> "$REP/summary.md"
   cat $W/heic-summary.md >> "$REP/summary.md"
   # Streams hevc-rs rejects, with the error token (unsupported tools are expected; see docs/parity.md).
   for e in $W/probe/*.err $W/rs1/*.err; do [ -f "$e" ] && echo "${e#$W/}: $(cat "$e")"; done > "$REP/errors.txt"
-  for d in d-probe d-dec265 d-ffmpeg d-hash d-threads d-tiers d-nofilters d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done
+  for d in d-probe d-dec265 d-ffmpeg d-reject d-hash d-threads d-stream d-tiers d-nofilters d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done
   rm -rf $W
   return $bad
 }

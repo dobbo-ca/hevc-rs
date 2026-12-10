@@ -959,8 +959,8 @@ impl Ctx<'_> {
 /// is not exactly one picture, or tiles that differ in size (with [`Options::apply_transforms`]:
 /// after their own transforms, as libheif compares them) or format, do not cover the grid or
 /// decode to another size than their `ispe`, and (with [`Options::apply_transforms`]) a `clap` or
-/// `irot` that `isobmff::apply_transforms` rejects (`"malformed"`); the errors of [`decode_hvcc_into`] (including
-/// [`Error::InterSlice`] and [`Error::NoPicture`]); [`Error::WidthLimit`],
+/// `irot` that `isobmff::apply_transforms` rejects (`"malformed"`); the errors of [`decode_hvcc_into`]
+/// (including [`Error::NoPicture`]); [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::AllocLimit`],
 /// [`Error::OutOfMemory`] and [`Error::Cancelled`].
 pub fn decode_heic(

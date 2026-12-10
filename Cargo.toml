@@ -4,16 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
-description = "HEVC (H.265) intra-only decoder with strict resource limits, bit-exact. Written for dobbo-ca; not a port."
+description = "HEVC (H.265) decoder with strict resource limits, bit-exact. Written for dobbo-ca; not a port."
 publish = false
 exclude = ["tests/fuzz", "tests/parity"]
 
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "18ad8443e018bde0e2f4aacefe0349da49c94c84" }
-
-[features]
-# P and B slices pass the decoder gate before inter decoding is complete. CI only; not an API.
-unstable-inter = []
 
 # The tests decode whole streams; keep them fast enough under `cargo test`.
 [profile.dev]
