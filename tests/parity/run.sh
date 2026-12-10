@@ -405,6 +405,15 @@ EOT
   heic_part
   heic_xfrm_part
 
+  # Streams with P or B slices: the prefix holds fewer NAL units (start codes) than the stream.
+  # Approximate: a multi-layer intra stream also counts (intra_prefix drops nuh_layer_id > 0).
+  withinter=0
+  for f in $W/in/*; do
+    p=$W/prefix/$(basename "${f%.*}").bit
+    [ -f "$p" ] || continue
+    [ "$(grep -aoUP '\x00\x00\x01' "$p" | wc -l)" -lt "$(grep -aoUP '\x00\x00\x01' "$f" | wc -l)" ] && withinter=$((withinter + 1))
+  done
+
   read -r cmpn cmpb < $W/s-dec265
   pics=$(find $W/rs1 -type f -name '*.info' -exec cat {} + | wc -l)
   {
@@ -412,6 +421,7 @@ EOT
     echo "| set | count |"; echo "|---|---|"
     echo "| streams (corpus, fuzz-grown) | $n |"
     echo "| prefixes (intra part, input of the C oracles) | $(count $W/prefix '*.bit') |"
+    echo "| streams with P or B slices (prefix shorter than the stream) | $withinter |"
     echo "| hevc-rs: decoded / error | $(count $W/rs1 '*.yuv') / $(count $W/rs1 '*.err') |"
     echo "| dec265: decoded / failed | $(count $W/de '*.yuv') / $(count $W/de '*.err') |"
     echo "| ffmpeg: decoded / failed / skipped (pix_fmt) | $(count $W/ff '*.yuv') / $(count $W/ff '*.err') / $(wc -l < $W/ffskip) |"
