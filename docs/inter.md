@@ -534,7 +534,8 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
 - A5 (gate): G2 over the whole streams (each stream equal to dec265, or to ffmpeg, or every
   picture's hash ok), G4 no bad hash, G5 threads, G8 SIMD tiers. The prefix pass is dropped from
   `run.sh full` (the whole streams contain it); `ref` (x86_64), `arm` (aarch64) and the profile
-  job stay on the prefixes, so no aarch64 run decodes an inter picture; `intra_prefix` stays in the API and in the `annexb` fuzz
+  job stay on the prefixes, and `ref` and `arm` also decode the whole streams of `INTER_SET`
+  (P and B pictures, docs/parity.md, G8), so aarch64 decodes inter pictures; `intra_prefix` stays in the API and in the `annexb` fuzz
   target. `docs/parity.md` gets the new counts.
 
 ### Fuzz targets
@@ -683,8 +684,8 @@ slice. Constrained intra prediction is one extra condition in the `avail` closur
 the `InterSlice` check are gone; `Store::slice_header` returns `HIGH_PRECISION_OFFSETS` for a P or
 B slice of an SPS with `high_precision_offsets_enabled_flag`, and `intra_prefix` cuts at the first
 such picture as it cut at the first P or B picture. CI: `run.sh full` decodes the whole streams
-one stream at a time (G2, G2r, G4, G5, G8, G9); `ref`, `arm` and the profile job stay on the intra prefixes (whole
-streams would make the uploaded tree large), so aarch64 compares no inter picture. The counts of
+one stream at a time (G2, G2r, G4, G5, G8, G9); `ref`, `arm` and the profile job stay on the intra prefixes, plus
+the whole streams of `INTER_SET` (a few short conformance streams, so the uploaded tree stays small), so aarch64 compares inter pictures. The counts of
 the first green run go to docs/parity.md.
 
 ### Order with A0
@@ -956,7 +957,7 @@ safe-SIMD pattern of [safety.md](safety.md):
 - Tests `mc::tests::tiers_match_scalar` (all fractions, widths, depths 8/10/12, weights, edges),
   fuzz target `mc_tiers`, G8. AVX-512 is kept only if it beats AVX2 by more than 1% on the bench
   (`tests/parity/bench.sh`), as for every other family; NEON follows x86, and `parity-arm64`
-  then adds WP and MERGE streams to `ARM_SET`.
+  decodes the WP and MERGE streams of `INTER_SET` whole.
 
 ## Risks
 
