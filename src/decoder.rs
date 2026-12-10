@@ -231,11 +231,12 @@ impl Store {
     }
 
     /// Slice segment header (7.3.6.1) of a VCL NAL unit whose unescaped payload is `r`. A P or B
-    /// slice is `Error::InterSlice`, after its header has been parsed and checked.
+    /// slice is `Error::InterSlice` (without the `unstable-inter` feature), after its header has
+    /// been parsed and checked.
     fn slice_header(&mut self, r: &[u8], kind: u8) -> Result<SliceHeader> {
         let sh = slice::parse(r, kind, &self.sps, &self.pps, self.prev.as_ref())?;
         // The inter feature gate (A5 deletes it).
-        if sh.slice_type != 2 {
+        if cfg!(not(feature = "unstable-inter")) && sh.slice_type != 2 {
             return Err(Error::InterSlice);
         }
         if !sh.dependent {
@@ -285,6 +286,8 @@ struct Cur<'a> {
     /// PicOutputFlag.
     output: bool,
     pps_id: u32,
+    /// A slice of the picture is a P or B slice (the barrier of `submit` waits for it).
+    inter: bool,
     /// SliceAddrRs of the current slice (the address of its independent segment).
     slice_addr_rs: u32,
     /// The decoded picture hash of the suffix SEI that followed the VCL NAL units.
@@ -847,13 +850,15 @@ impl<'a, 'p> Run<'a, 'p> {
         let (held, r) = rbsp(nal.payload, self.ledger)?;
         // first_slice_segment_in_pic_flag is the first bit: the previous picture ends when the
         // next one starts. The header is parsed first (it does not depend on the picture): only
-        // a good header with room for one more picture lets the workers start, so a P slice
-        // after the intra prefix, or a one-picture call, spawns nothing. The errors come in the
-        // same order as before: the job of the previous picture, then the header.
+        // an intra slice header with room for one more picture lets the workers start, so a P
+        // slice (which the gate rejects, or which runs alone at the barrier), or a one-picture
+        // call, spawns nothing. The errors come in the same order as before: the job of the
+        // previous picture, then the header.
         let first = r.first().is_some_and(|b| b & 0x80 != 0);
         let sh = self.st.store.slice_header(&r, nal.kind);
         if first {
-            let more = sh.is_ok() && self.pictures < self.limits.max_pictures;
+            let more = sh.as_ref().is_ok_and(|h| h.slice_type == 2)
+                && self.pictures < self.limits.max_pictures;
             self.finish_picture(more).or_else(|e| self.fail(e))?;
         }
         let sh = sh.or_else(|e| self.fail(e))?;
@@ -1060,6 +1065,7 @@ impl<'a, 'p> Run<'a, 'p> {
             output: sh.pic_output,
             pps_id: sh.pps_id,
             slice_addr_rs: sh.segment_address,
+            inter: false,
             hash: None,
             sei,
             slices: Vec::new(),
@@ -1097,6 +1103,14 @@ impl<'a, 'p> Run<'a, 'p> {
         let before = cur.frame.charged;
         let idx = cur.frame.push_slice(params, ledger)?;
         cur.booked.n += cur.frame.charged - before;
+        if sh.slice_type != 2 {
+            // The first P or B slice books the per-CU prediction mode grid of the picture.
+            cur.inter = true;
+            let before = cur.frame.charged;
+            let r = cur.frame.book_inter(ledger);
+            cur.booked.n += cur.frame.charged - before;
+            r?;
+        }
         let idx = u16::try_from(idx).map_err(|_| Error::InvalidData("too many slice segments"))?;
         cur.booked.n += grow_one(&mut cur.slices, ledger)?;
         Ok(idx)
@@ -1180,6 +1194,14 @@ impl<'a, 'p> Run<'a, 'p> {
     /// A job that finds every worker busy starts one more, up to the cap. A job that ran here
     /// gives its picture back; one on a worker gives it to its DPB entry when it is done.
     fn submit(&mut self, job: Job<'a>, more: bool) -> Result<Option<Arc<RefPic>>> {
+        // docs/inter.md, Threading: a picture with a P or B slice reads finished references, so
+        // every job in flight is collected first and it runs here (no pool for it).
+        if job.cur.inter {
+            while self.pool.inflight > 0 {
+                self.collect(true);
+            }
+            return self.run_inline(job);
+        }
         if self.pool.tx.is_none() && more {
             self.init_pool(&job);
         }
@@ -2048,6 +2070,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(not(feature = "unstable-inter"))]
     fn p_slice_header_parses_and_is_gated() {
         let (f, bytes) = slice::tests::p_slice();
         let mut store = Store::new();
@@ -2060,6 +2083,18 @@ mod tests {
             Error::InterSlice
         );
         assert!(store.prev.is_none());
+    }
+
+    #[cfg(feature = "unstable-inter")]
+    #[test]
+    fn p_slice_header_passes_the_feature_gate() {
+        let (f, bytes) = slice::tests::p_slice();
+        let mut store = Store::new();
+        store.sps[0] = Some(Arc::new(f.sps));
+        store.pps[0] = Some(Arc::new(f.pps));
+        let sh = store.slice_header(&bytes, 1).unwrap();
+        assert_eq!(sh.slice_type, 1);
+        assert!(store.prev.is_some());
     }
 
     #[test]

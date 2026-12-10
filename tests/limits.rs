@@ -603,13 +603,23 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
     // The streaming decoder holds the DPB, not the stream: 200 pictures pushed and pulled one at
     // a time peak no higher than 4 (the same memory plus the allocator's slack), within
     // `max_alloc`; with pictures that keep the previous one as a reference too.
-    for trail in [false, true] {
+    #[cfg(not(feature = "unstable-inter"))]
+    let modes = [(false, None), (true, None)];
+    #[cfg(feature = "unstable-inter")]
+    let modes = [
+        (false, None),
+        (true, None),
+        (true, Some(common::Inter::Skip)),
+        (true, Some(common::Inter::Amvp)),
+    ];
+    for (trail, inter) in modes {
         let stream_peak = |n: usize| {
             let s = common::stream(&common::Spec {
                 width: 128,
                 height: 128,
                 pictures: n,
                 trail,
+                inter,
                 ..Default::default()
             });
             let aus = common::access_units(&s);
@@ -633,7 +643,7 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
         assert!(many <= 8 << 20, "peak {many} over max_alloc");
         assert!(
             many <= few + few / 8 + (16 << 10),
-            "the peak grows with the stream (trail {trail}): {few} for 4 pictures, {many} for 200"
+            "the peak grows with the stream (trail {trail}, {inter:?}): {few} for 4 pictures, {many} for 200"
         );
     }
 

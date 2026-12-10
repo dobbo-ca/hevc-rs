@@ -794,7 +794,7 @@ mod tests {
                         assert_eq!(data.first(), Some(&0xFF));
                         continue;
                     };
-                    let mut x1 = Contexts::init(20 + (round % 20) as i32);
+                    let mut x1 = Contexts::init(20 + (round % 20) as i32, 0);
                     let mut x2 = x1.clone();
                     let mut b1 = vec![0; 1 << (2 * log2)];
                     let mut b2 = vec![0; 1 << (2 * log2)];
@@ -923,7 +923,7 @@ mod tests {
                     let Ok(mut cabac) = Cabac::new(BitReader::new(&data)) else {
                         continue;
                     };
-                    let mut ctx = Contexts::init(26 + (round % 10));
+                    let mut ctx = Contexts::init(26 + (round % 10), 0);
                     let p = ResidualParams {
                         log2_size: log2,
                         c_idx: round as usize % 3,
@@ -945,7 +945,7 @@ mod tests {
     fn buffer_too_small_is_error() {
         let data = [0u8; 8];
         let mut cabac = Cabac::new(BitReader::new(&data)).unwrap();
-        let mut ctx = Contexts::init(26);
+        let mut ctx = Contexts::init(26, 0);
         let p = ResidualParams {
             log2_size: 3,
             c_idx: 0,

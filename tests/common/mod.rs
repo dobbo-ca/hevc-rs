@@ -3,8 +3,13 @@
 //! CUs (one per CTB) with pseudo-random luma and chroma modes, DC-only residuals of random level
 //! and sign, and random SAO parameters per CTB, so deblocking and SAO change real samples. The
 //! arithmetic coder is the informative encoder of H.265 9.3.5 (as in the `cabac` unit tests); the
-//! context init values are those of Tables 9-5 to 9-31 (initType 0), and the state tables are
-//! Tables 9-52 and 9-53.
+//! context init values are those of Tables 9-5 to 9-31 (the rows of the contexts the encoder
+//! uses, for initType 0, 1 and 2), and the state tables are Tables 9-52 and 9-53.
+//!
+//! With `Spec::inter` the pictures after the first are P (and B) pictures of 32x32 CUs: the
+//! syntax of 7.3.8.5 to 7.3.8.9 written from the spec, with random merge and AMVP prediction
+//! units, part modes (AMP), residuals and cu_skip_flag. The decoded samples of those pictures are
+//! not meaningful.
 
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
@@ -35,6 +40,23 @@ pub struct Spec {
     /// picture set names the previous picture (delta -1, used); the slice data is that of the IDR
     /// stream, so the samples are the same.
     pub trail: bool,
+    /// The pictures after the first are TRAIL_R P (and, in `Amvp`, B) pictures with POC i whose
+    /// reference picture set names the previous picture; `trail` is implied. `None` keeps the
+    /// pictures intra.
+    pub inter: Option<Inter>,
+}
+
+/// The inter picture modes of [`Spec::inter`]. The CUs are 32x32 (one per CTB) and the samples
+/// of the pictures are not meaningful: the streams test the syntax.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inter {
+    /// Every CU is skipped (cu_skip_flag 1) with a random merge_idx; P pictures only. Every
+    /// merge candidate has MV 0, so each picture is a copy of its reference.
+    Skip,
+    /// Skipped, intra and inter CUs of every part mode (AMP on, CB 16..32), merge and AMVP
+    /// prediction units with random reference indexes and MVDs, and residuals; P and B pictures
+    /// alternate.
+    Amvp,
 }
 
 /// SliceQpY of every slice.
@@ -200,16 +222,35 @@ impl Ctx {
 struct Ctxs {
     sao_merge: Ctx,
     sao_type: Ctx,
-    part_mode: Ctx,
+    /// split_cu_flag, ctxInc 0.
+    split_cu: Ctx,
+    /// cu_skip_flag, ctxInc 0 to 2.
+    cu_skip: [Ctx; 3],
+    pred_mode: Ctx,
+    /// part_mode, ctxInc 0 to 3.
+    part_mode: [Ctx; 4],
     prev_intra: Ctx,
     chroma_mode: Ctx,
-    /// cbf_luma, ctxInc 1 (trafoDepth 0).
-    cbf_luma: Ctx,
-    /// cbf_cb and cbf_cr share it, ctxInc 0 (trafoDepth 0).
-    cbf_chroma: Ctx,
-    /// last_sig_coeff_x_prefix and _y_prefix, bin 0: ctxInc 10 (32x32 luma) and 15 (chroma).
-    last_x: [Ctx; 2],
-    last_y: [Ctx; 2],
+    merge_flag: Ctx,
+    merge_idx: Ctx,
+    /// inter_pred_idc, ctxInc 0 (CtDepth 0) and 4.
+    inter_pred_idc: [Ctx; 2],
+    /// ref_idx_l0 and ref_idx_l1, bins 0 and 1.
+    ref_idx: [Ctx; 2],
+    /// mvp_l0_flag and mvp_l1_flag.
+    mvp: Ctx,
+    rqt_root_cbf: Ctx,
+    /// abs_mvd_greater0_flag and abs_mvd_greater1_flag.
+    mvd_greater0: Ctx,
+    mvd_greater1: Ctx,
+    /// cbf_luma, ctxInc 0 (trafoDepth 1) and 1 (trafoDepth 0).
+    cbf_luma: [Ctx; 2],
+    /// cbf_cb and cbf_cr share it, ctxInc = trafoDepth (0 and 1).
+    cbf_chroma: [Ctx; 2],
+    /// last_sig_coeff_x_prefix and _y_prefix, bin 0: ctxInc 10 (32x32 luma), 15 (chroma) and 6
+    /// (16x16 luma).
+    last_x: [Ctx; 3],
+    last_y: [Ctx; 3],
     /// coeff_abs_level_greater1_flag of the first coefficient: ctxInc 1 and 17.
     greater1: [Ctx; 2],
     /// coeff_abs_level_greater2_flag: ctxInc 0 and 4.
@@ -217,20 +258,38 @@ struct Ctxs {
 }
 
 impl Ctxs {
-    fn new(qp: i32) -> Self {
-        let c = |v| Ctx::new(v, qp);
+    /// The contexts of a slice with SliceQpY `qp` and initType `t` (0 I, 1 and 2 P and B).
+    /// Elements that initType 0 does not have are 154 there and never used.
+    fn new(qp: i32, t: usize) -> Self {
+        let c = |v: [u8; 3]| Ctx::new(v[t], qp);
         Self {
-            sao_merge: c(153),
-            sao_type: c(200),
-            part_mode: c(184),
-            prev_intra: c(184),
-            chroma_mode: c(63),
-            cbf_luma: c(141),
-            cbf_chroma: c(94),
-            last_x: [c(111), c(108)],
-            last_y: [c(111), c(108)],
-            greater1: [c(92), c(179)],
-            greater2: [c(138), c(152)],
+            sao_merge: c([153, 153, 153]),
+            sao_type: c([200, 185, 160]),
+            split_cu: c([139, 107, 107]),
+            cu_skip: [c([154, 197, 197]), c([154, 185, 185]), c([154, 201, 201])],
+            pred_mode: c([154, 149, 134]),
+            part_mode: [
+                c([184, 154, 154]),
+                c([154, 139, 139]),
+                c([154, 154, 154]),
+                c([154, 154, 154]),
+            ],
+            prev_intra: c([184, 154, 183]),
+            chroma_mode: c([63, 152, 152]),
+            merge_flag: c([154, 110, 154]),
+            merge_idx: c([154, 122, 137]),
+            inter_pred_idc: [c([154, 95, 95]), c([154, 31, 31])],
+            ref_idx: [c([154, 153, 153]), c([154, 153, 153])],
+            mvp: c([154, 168, 168]),
+            rqt_root_cbf: c([154, 79, 79]),
+            mvd_greater0: c([154, 140, 169]),
+            mvd_greater1: c([154, 198, 198]),
+            cbf_luma: [c([111, 153, 153]), c([141, 111, 111])],
+            cbf_chroma: [c([94, 149, 149]), c([138, 107, 92])],
+            last_x: [c([111, 110, 125]), c([108, 108, 108]), c([125, 125, 125])],
+            last_y: [c([111, 110, 125]), c([108, 108, 108]), c([125, 125, 125])],
+            greater1: [c([92, 196, 196]), c([179, 194, 208])],
+            greater2: [c([138, 107, 107]), c([152, 107, 107])],
         }
     }
 }
@@ -398,11 +457,12 @@ fn sao(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, rs: usize, w: usize) {
 
 /// residual_coding() (7.3.8.11) of a block whose one coefficient is the DC one, `level` 1..=6:
 /// last position (0, 0), greater1 and greater2 flags, sign, and coeff_abs_level_remaining
-/// (Rice parameter 0) for the levels above 3.
-fn dc(e: &mut Enc, c: &mut Ctxs, chroma: bool, level: u64, negative: bool) {
+/// (Rice parameter 0) for the levels above 3. `last` selects the contexts of the last position
+/// prefixes (0: 32x32 luma, 1: chroma, 2: 16x16 luma); the greater flags depend on `chroma`.
+fn dc(e: &mut Enc, c: &mut Ctxs, last: usize, chroma: bool, level: u64, negative: bool) {
     let k = usize::from(chroma);
-    e.decision(&mut c.last_x[k], false);
-    e.decision(&mut c.last_y[k], false);
+    e.decision(&mut c.last_x[last], false);
+    e.decision(&mut c.last_y[last], false);
     e.decision(&mut c.greater1[k], level > 1);
     if level > 1 {
         e.decision(&mut c.greater2[k], level > 2);
@@ -416,9 +476,18 @@ fn dc(e: &mut Enc, c: &mut Ctxs, chroma: bool, level: u64, negative: bool) {
     }
 }
 
-/// One 32x32 intra coding unit (7.3.8.5) with PART_2Nx2N and one transform unit.
-fn cu(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng) {
-    e.decision(&mut c.part_mode, true);
+/// A DC-only residual of a random level and sign.
+fn dc_random(e: &mut Enc, c: &mut Ctxs, last: usize, chroma: bool, rng: &mut Rng) {
+    let level = 1 + rng.below(6);
+    dc(e, c, last, chroma, level, rng.below(2) == 1);
+}
+
+/// One 32x32 intra coding unit (7.3.8.5) with PART_2Nx2N and one transform unit. `part_mode` is
+/// false when log2CbSize is above MinCbLog2SizeY, where an intra CU has no part_mode.
+fn cu(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, part_mode: bool) {
+    if part_mode {
+        e.decision(&mut c.part_mode[0], true);
+    }
     // prev_intra_luma_pred_flag, then mpm_idx (TR, bypass) or rem_intra_luma_pred_mode.
     let mpm = rng.below(2) == 0;
     e.decision(&mut c.prev_intra, mpm);
@@ -438,25 +507,29 @@ fn cu(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng) {
         e.bypass_bits(2, rng.below(4));
     }
     let cbf = [rng.below(4) != 0, rng.below(2) == 0, rng.below(2) == 0];
-    e.decision(&mut c.cbf_chroma, cbf[1]);
-    e.decision(&mut c.cbf_chroma, cbf[2]);
-    e.decision(&mut c.cbf_luma, cbf[0]);
+    e.decision(&mut c.cbf_chroma[0], cbf[1]);
+    e.decision(&mut c.cbf_chroma[0], cbf[2]);
+    e.decision(&mut c.cbf_luma[1], cbf[0]);
     for (comp, coded) in cbf.into_iter().enumerate() {
         if coded {
-            let level = 1 + rng.below(6);
-            dc(e, c, comp > 0, level, rng.below(2) == 1);
+            dc_random(e, c, usize::from(comp > 0), comp > 0, rng);
         }
     }
 }
 
 /// slice_segment_data() of a picture of `w` x `h` CTBs. With `bad_end` the last CTU is followed
-/// by end_of_slice_segment_flag 0.
-fn slice_data(w: usize, h: usize, rng: &mut Rng, bad_end: bool) -> Vec<u8> {
+/// by end_of_slice_segment_flag 0. With `split` the CB sizes are 16 to 32, so each CTB codes
+/// split_cu_flag (0) and an intra CU has no part_mode.
+fn slice_data(w: usize, h: usize, rng: &mut Rng, bad_end: bool, split: bool) -> Vec<u8> {
     let mut e = Enc::new();
-    let mut c = Ctxs::new(QP);
+    let mut c = Ctxs::new(QP, 0);
     for rs in 0..w * h {
         sao(&mut e, &mut c, rng, rs, w);
-        cu(&mut e, &mut c, rng);
+        if split {
+            // ctxInc 0: no CU has a CtDepth above 0.
+            e.decision(&mut c.split_cu, false);
+        }
+        cu(&mut e, &mut c, rng, !split);
         e.terminate(rs + 1 == w * h && !bad_end);
     }
     if bad_end {
@@ -465,9 +538,267 @@ fn slice_data(w: usize, h: usize, rng: &mut Rng, bad_end: bool) -> Vec<u8> {
     pack(&e.bits)
 }
 
-/// A Main profile SPS: 4:2:0 8 bit, CTB 32 = minimum CB, transform blocks 4 to 32 with no
+/// The fields of a P or B slice header after the SAO flags (7.3.6.1).
+#[derive(Clone, Copy)]
+struct InterHdr {
+    /// B slice (else P).
+    b: bool,
+    /// num_ref_idx_l0_active_minus1 and num_ref_idx_l1_active_minus1.
+    minus1: [u32; 2],
+    mvd_l1_zero: bool,
+    cabac_init: bool,
+    /// MaxNumMergeCand, 1..=5.
+    max_merge: u64,
+}
+
+impl InterHdr {
+    /// A random header for a P or B slice.
+    fn random(b: bool, rng: &mut Rng) -> Self {
+        Self {
+            b,
+            minus1: [rng.below(3) as u32, rng.below(3) as u32],
+            mvd_l1_zero: b && rng.below(2) == 0,
+            cabac_init: rng.below(2) == 0,
+            max_merge: 1 + rng.below(5),
+        }
+    }
+
+    /// initType (9-7): 1 for P and 2 for B, swapped by cabac_init_flag.
+    fn init_type(&self) -> usize {
+        match (self.b, self.cabac_init) {
+            (false, false) | (true, true) => 1,
+            (false, true) | (true, false) => 2,
+        }
+    }
+}
+
+/// merge_idx (TR, cMax = MaxNumMergeCand - 1; bin 0 context coded, the rest bypass) of a random
+/// value; absent for one candidate.
+fn merge_idx(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, max_merge: u64) {
+    if max_merge > 1 {
+        let v = rng.below(max_merge);
+        e.decision(&mut c.merge_idx, v > 0);
+        for i in 1..max_merge - 1 {
+            if v >= i {
+                e.bypass(v > i);
+            }
+        }
+    }
+}
+
+/// ref_idx_lX of a random value for `minus1` + 1 active references (TR, cMax = minus1; bins 0
+/// and 1 context coded, the rest bypass); absent for one reference.
+fn ref_idx(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, minus1: u32) {
+    let v = rng.below(u64::from(minus1) + 1);
+    for i in 0..u64::from(minus1) {
+        let bin = v > i;
+        match c.ref_idx.get_mut(i as usize) {
+            Some(ctx) => e.decision(ctx, bin),
+            None => e.bypass(bin),
+        }
+        if !bin {
+            break;
+        }
+    }
+}
+
+/// mvd_coding() (7.3.8.9) of a random vector.
+fn mvd_coding(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng) {
+    const MVD: [i64; 11] = [0, 1, -1, 2, -2, 3, -3, 300, -300, -32768, 32767];
+    let v = [
+        MVD[rng.below(MVD.len() as u64) as usize],
+        MVD[rng.below(MVD.len() as u64) as usize],
+    ];
+    let abs = v.map(i64::abs);
+    for a in abs {
+        e.decision(&mut c.mvd_greater0, a > 0);
+    }
+    for a in abs {
+        if a > 0 {
+            e.decision(&mut c.mvd_greater1, a > 1);
+        }
+    }
+    for (a, s) in abs.into_iter().zip(v) {
+        if a > 0 {
+            if a > 1 {
+                // abs_mvd_minus2: EG1 (9.3.3.5).
+                let (mut k, mut rest) = (1u32, a - 2);
+                while rest >= 1 << k {
+                    e.bypass(true);
+                    rest -= 1 << k;
+                    k += 1;
+                }
+                e.bypass(false);
+                e.bypass_bits(k, rest as u64);
+            }
+            e.bypass(s < 0);
+        }
+    }
+}
+
+/// prediction_unit() (7.3.8.6) of a PU of a 32x32 CU with random syntax; true when merge_flag is
+/// 1. `ct_depth` is 0 and nPbW + nPbH is never 12.
+fn prediction_unit(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, h: &InterHdr) -> bool {
+    let merge = rng.below(3) == 0;
+    e.decision(&mut c.merge_flag, merge);
+    if merge {
+        merge_idx(e, c, rng, h.max_merge);
+        return true;
+    }
+    // inter_pred_idc: 0 PRED_L0, 1 PRED_L1, 2 PRED_BI.
+    let idc = if h.b { rng.below(3) } else { 0 };
+    if h.b {
+        e.decision(&mut c.inter_pred_idc[0], idc == 2);
+        if idc != 2 {
+            e.decision(&mut c.inter_pred_idc[1], idc == 1);
+        }
+    }
+    if idc != 1 {
+        ref_idx(e, c, rng, h.minus1[0]);
+        mvd_coding(e, c, rng);
+        e.decision(&mut c.mvp, rng.below(2) == 1);
+    }
+    if idc != 0 {
+        ref_idx(e, c, rng, h.minus1[1]);
+        if !(h.mvd_l1_zero && idc == 2) {
+            mvd_coding(e, c, rng);
+        }
+        e.decision(&mut c.mvp, rng.below(2) == 1);
+    }
+    false
+}
+
+/// The bins of part_mode of an inter CU with log2CbSize 5 above MinCbLog2SizeY 4 and AMP on
+/// (Table 9-43): (ctxInc, bin), a ctxInc of 4 meaning bypass. `part` is 0 2Nx2N, 1 2NxN, 2 Nx2N,
+/// 3 2NxnU, 4 2NxnD, 5 nLx2N, 6 nRx2N.
+fn part_mode_bins(part: u64) -> &'static [(usize, bool)] {
+    match part {
+        0 => &[(0, true)],
+        1 => &[(0, false), (1, true), (3, true)],
+        2 => &[(0, false), (1, false), (3, true)],
+        3 => &[(0, false), (1, true), (3, false), (4, false)],
+        4 => &[(0, false), (1, true), (3, false), (4, true)],
+        5 => &[(0, false), (1, false), (3, false), (4, false)],
+        _ => &[(0, false), (1, false), (3, false), (4, true)],
+    }
+}
+
+/// The transform_tree() of an inter 32x32 CU with rqt_root_cbf 1 (7.3.8.8): the TB is 32x32 for
+/// PART_2Nx2N; else interSplitFlag (max_transform_hierarchy_depth_inter is 0) splits it into
+/// four 16x16 TBs. All residuals are DC only.
+fn inter_transform_tree(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, part: u64) {
+    let (cb, cr) = (rng.below(2) == 0, rng.below(2) == 0);
+    e.decision(&mut c.cbf_chroma[0], cb);
+    e.decision(&mut c.cbf_chroma[0], cr);
+    if part == 0 {
+        // cbf_luma is inferred 1 when neither chroma cbf is set (trafoDepth 0, inter).
+        let luma = if cb || cr {
+            let l = rng.below(4) != 0;
+            e.decision(&mut c.cbf_luma[1], l);
+            l
+        } else {
+            true
+        };
+        if luma {
+            dc_random(e, c, 0, false, rng);
+        }
+        for coded in [cb, cr] {
+            if coded {
+                dc_random(e, c, 1, true, rng);
+            }
+        }
+        return;
+    }
+    for _ in 0..4 {
+        // The chroma cbf flags of the 16x16 node exist when the parent's are set.
+        let mut chroma = [false; 2];
+        for (flag, parent) in chroma.iter_mut().zip([cb, cr]) {
+            if parent {
+                *flag = rng.below(2) == 0;
+                e.decision(&mut c.cbf_chroma[1], *flag);
+            }
+        }
+        let luma = rng.below(2) == 0;
+        e.decision(&mut c.cbf_luma[0], luma);
+        if luma {
+            dc_random(e, c, 2, false, rng);
+        }
+        for coded in chroma {
+            if coded {
+                dc_random(e, c, 1, true, rng);
+            }
+        }
+    }
+}
+
+/// An inter or intra CU of an Amvp picture that is not skipped (after cu_skip_flag 0).
+fn amvp_cu(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, h: &InterHdr) {
+    let intra = rng.below(8) == 0;
+    e.decision(&mut c.pred_mode, intra);
+    if intra {
+        cu(e, c, rng, false);
+        return;
+    }
+    let part = rng.below(7);
+    for &(inc, bin) in part_mode_bins(part) {
+        if inc == 4 {
+            e.bypass(bin);
+        } else {
+            e.decision(&mut c.part_mode[inc], bin);
+        }
+    }
+    let mut first_merge = false;
+    let n_pu = if part == 0 { 1 } else { 2 };
+    for k in 0..n_pu {
+        let merge = prediction_unit(e, c, rng, h);
+        if k == 0 {
+            first_merge = merge;
+        }
+    }
+    // rqt_root_cbf is absent (1) for PART_2Nx2N with merge_flag.
+    let root = if part == 0 && first_merge {
+        true
+    } else {
+        let r = rng.below(4) != 0;
+        e.decision(&mut c.rqt_root_cbf, r);
+        r
+    };
+    if root {
+        inter_transform_tree(e, c, rng, part);
+    }
+}
+
+/// slice_segment_data() of a P or B picture of `w` x `h` CTBs, one 32x32 CU each: skipped in
+/// `Skip` mode (merge_idx random), random in `Amvp` mode (CB sizes 16 to 32, so split_cu_flag 0
+/// is coded). cu_skip_flag has ctxInc 0 to 2 by the skipped left and above CTBs.
+fn inter_slice_data(mode: Inter, w: usize, h: usize, rng: &mut Rng, hdr: &InterHdr) -> Vec<u8> {
+    let mut e = Enc::new();
+    let mut c = Ctxs::new(QP, hdr.init_type());
+    let mut skipped = vec![false; w * h];
+    for rs in 0..w * h {
+        sao(&mut e, &mut c, rng, rs, w);
+        if mode == Inter::Amvp {
+            e.decision(&mut c.split_cu, false);
+        }
+        let skip = mode == Inter::Skip || rng.below(4) == 0;
+        skipped[rs] = skip;
+        let left = !rs.is_multiple_of(w) && skipped[rs - 1];
+        let above = rs >= w && skipped[rs - w];
+        e.decision(&mut c.cu_skip[usize::from(left) + usize::from(above)], skip);
+        if skip {
+            merge_idx(&mut e, &mut c, rng, hdr.max_merge);
+        } else {
+            amvp_cu(&mut e, &mut c, rng, hdr);
+        }
+        e.terminate(rs + 1 == w * h);
+    }
+    pack(&e.bits)
+}
+
+/// A Main profile SPS: 4:2:0 8 bit, CTB 32 = minimum CB (with `amvp`: CB 16 to 32 and AMP), transform
+/// blocks 4 to 32 with no
 /// split, SAO on, no PCM, no VUI.
-fn sps(width: u32, height: u32, big: bool) -> Vec<u8> {
+fn sps(width: u32, height: u32, big: bool, amvp: bool) -> Vec<u8> {
     let mut b = W::default();
     b.u(4, 0); // vps id
     b.u(3, 0); // max_sub_layers_minus1
@@ -490,10 +821,10 @@ fn sps(width: u32, height: u32, big: bool) -> Vec<u8> {
     for v in [15, 0, 0] {
         b.ue(v); // max_dec_pic_buffering_minus1, num_reorder, latency
     }
-    for v in [2, 0, 0, 3, 0, 0] {
-        b.ue(v); // CB 32..32, TB 4..32, transform hierarchy depth 0 and 0
+    for v in [if amvp { 1 } else { 2 }, u32::from(amvp), 0, 3, 0, 0] {
+        b.ue(v); // CB 32..32 (16..32), TB 4..32, transform hierarchy depth 0 and 0
     }
-    for f in [false, false, true, false] {
+    for f in [false, amvp, true, false] {
         b.flag(f); // scaling lists, amp, sao, pcm
     }
     if big {
@@ -527,7 +858,7 @@ fn sps(width: u32, height: u32, big: bool) -> Vec<u8> {
 
 /// A PPS: no tiles, no WPP, init_qp 24, sign data hiding, Cb / Cr QP offsets 1 and -1,
 /// deblocking on with default offsets.
-fn pps(output_flag_present: bool) -> Vec<u8> {
+fn pps(output_flag_present: bool, cabac_init_present: bool) -> Vec<u8> {
     let mut b = W::default();
     b.ue(0);
     b.ue(0);
@@ -535,7 +866,7 @@ fn pps(output_flag_present: bool) -> Vec<u8> {
     b.flag(output_flag_present);
     b.u(3, 0);
     b.flag(true); // sign data hiding
-    b.flag(false);
+    b.flag(cabac_init_present);
     b.ue(0);
     b.ue(0);
     b.se(-2); // init_qp 24
@@ -561,14 +892,24 @@ fn pps(output_flag_present: bool) -> Vec<u8> {
 /// has output_flag_present_flag. An IDR picture when `trail` is None; else a TRAIL_R picture
 /// with POC lsb `trail` whose reference picture set is the previous picture (`big`: the SPS has
 /// 64 sets and long-term pictures).
-fn slice_header(output: Option<bool>, trail: Option<u32>, big: bool) -> W {
+fn slice_header(
+    output: Option<bool>,
+    trail: Option<u32>,
+    big: bool,
+    inter: Option<&InterHdr>,
+) -> W {
     let mut b = W::default();
     b.flag(true); // first_slice_segment_in_pic_flag
     if trail.is_none() {
         b.flag(false); // no_output_of_prior_pics_flag
     }
     b.ue(0); // pps id
-    b.ue(2); // I
+    // slice_type: B 0, P 1, I 2.
+    b.ue(match inter {
+        None => 2,
+        Some(h) if h.b => 0,
+        Some(_) => 1,
+    });
     if let Some(o) = output {
         b.flag(o);
     }
@@ -590,6 +931,18 @@ fn slice_header(output: Option<bool>, trail: Option<u32>, big: bool) -> W {
     }
     b.flag(true); // slice_sao_luma_flag
     b.flag(true); // slice_sao_chroma_flag
+    if let Some(h) = inter {
+        b.flag(true); // num_ref_idx_active_override_flag
+        b.ue(h.minus1[0]);
+        if h.b {
+            b.ue(h.minus1[1]);
+            b.flag(h.mvd_l1_zero);
+        }
+        // No list modification (PPS flag 0).
+        b.flag(h.cabac_init); // cabac_init_present_flag is 1
+        // No slice_temporal_mvp_enabled_flag (SPS flag 0), no weighted prediction.
+        b.ue(5 - h.max_merge as u32); // five_minus_max_num_merge_cand
+    }
     b.se(QP - 24);
     b
 }
@@ -614,10 +967,11 @@ fn escape(p: &[u8]) -> Vec<u8> {
 /// each one slice.
 pub fn stream(s: &Spec) -> Vec<u8> {
     let flagged = s.hidden > 0;
+    let amvp = s.inter == Some(Inter::Amvp);
     let sets = [
         (32u8, vec![0x0C, 0xFF]),
-        (33, sps(s.width, s.height, s.big_sps)),
-        (34, pps(flagged)),
+        (33, sps(s.width, s.height, s.big_sps, amvp)),
+        (34, pps(flagged, s.inter.is_some())),
     ];
     let (w, h) = ((s.width / 32) as usize, (s.height / 32) as usize);
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
@@ -628,9 +982,17 @@ pub fn stream(s: &Spec) -> Vec<u8> {
         }
         let last = i + 1 == s.pictures;
         let output = flagged.then_some(i + s.hidden < s.pictures);
-        let trail = (i > 0 && s.trail).then_some(i as u32);
-        let mut p = slice_header(output, trail, s.big_sps).rbsp();
-        p.extend(slice_data(w, h, &mut rng, s.bad_last && last));
+        let trail = (i > 0 && (s.trail || s.inter.is_some())).then_some(i as u32);
+        // P pictures at odd i, B pictures (Amvp only) at even i.
+        let hdr = s
+            .inter
+            .filter(|_| i > 0)
+            .map(|m| InterHdr::random(m == Inter::Amvp && i.is_multiple_of(2), &mut rng));
+        let mut p = slice_header(output, trail, s.big_sps, hdr.as_ref()).rbsp();
+        match (s.inter, hdr) {
+            (Some(mode), Some(hdr)) => p.extend(inter_slice_data(mode, w, h, &mut rng, &hdr)),
+            _ => p.extend(slice_data(w, h, &mut rng, s.bad_last && last, amvp)),
+        }
         nals.push((if trail.is_some() { 1 } else { 19 }, p));
     }
     let mut out = Vec::new();

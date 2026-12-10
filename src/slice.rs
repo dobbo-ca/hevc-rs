@@ -744,6 +744,15 @@ pub(crate) mod tests {
         (f, bytes)
     }
 
+    /// The parsed header of `p_slice()`: a P slice, for the unit tests of the slice data to edit.
+    pub(crate) fn p_header() -> SliceHeader {
+        let f = fx();
+        let mut w = head(1);
+        w.flag(false);
+        w.ue(0);
+        f.ok(w)
+    }
+
     #[test]
     fn ceil_log2_values() {
         assert_eq!(ceil_log2(0), 0);
