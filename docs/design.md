@@ -613,8 +613,8 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   where hash is ok/bad/none), or `<name>.err` (token). `oracle probe <in> <out>` writes
   `<name>.probe` (Info fields). `oracle prefix <in> <out>` writes, per stream, the Annex B
   prefix that holds every NAL unit before the first picture with a P or B slice (parameter
-  sets included, nuh_layer_id > 0 dropped): the input of the parity-ref and parity-arm64 jobs
-  (no NEON inter kernels yet); the other gates decode the whole streams.
+  sets included, nuh_layer_id > 0 dropped): with the whole `INTER_SET` streams, the input of the
+  parity-ref and parity-arm64 jobs (`tests/parity/run.sh`); the other gates decode the whole streams.
 - libde265 v1.0.15 `dec265` (built from the tag in CI) and Debian bookworm ffmpeg
   (`-f rawvideo`, native pix_fmt, `-fps_mode passthrough`) decode the same whole streams.
 - Gates (`tests/parity/run.sh`, see `docs/parity.md`): G1 `probe` vs `ffprobe`; G2 every stream

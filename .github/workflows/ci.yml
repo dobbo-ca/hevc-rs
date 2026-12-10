@@ -168,7 +168,7 @@ jobs:
           if-no-files-found: ignore
       - run: exit "$(cat parity-out/status)"
 
-  # The x86_64 reference tree of the oracle on the prefix streams (tests/parity/run.sh ref), for
+  # The x86_64 reference tree of the oracle on the prefix and whole streams (tests/parity/run.sh ref), for
   # parity-arm64.
   parity-ref:
     if: github.event_name != 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -207,7 +207,7 @@ jobs:
           retention-days: 1
 
   # The oracle built natively on an aarch64 runner, run on the parity-arm64 subset of the corpus
-  # (tests/parity/run.sh, ARM_SET; both HEVC_SIMD tiers), compared with the x86_64 tree of
+  # (tests/parity/run.sh, ARM_SET prefixes and INTER_SET whole streams; both HEVC_SIMD tiers), compared with the x86_64 tree of
   # parity-ref.
   parity-arm64:
     if: github.event_name != 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)

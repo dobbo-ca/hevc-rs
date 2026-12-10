@@ -153,8 +153,8 @@ RUN --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked \
 
 # The reference tree of hevc-rs on the first 20 corpus streams and the streams of ARM_SET
 # (tests/parity/run.sh: 10 and 12 bits, 4:0:0, PCM, transform skip, scaling lists, lossless,
-# deblocking overrides, tiles, SAO), one thread, x86_64: the prefix
-# streams and what the aarch64 oracle must reproduce byte for byte.
+# deblocking overrides, tiles, SAO) and the whole streams of INTER_SET (P and B pictures), one thread, x86_64: the
+# prefix streams, the whole streams and what the aarch64 oracle must reproduce byte for byte.
 FROM src AS x86-ref
 COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=hevc-rs-target-parity,sharing=locked,target=/src/target \
@@ -190,11 +190,11 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
 FROM scratch AS parity-report
 COPY --from=parity /report /
 
-# The x86_64 reference tree as a build output (job parity-ref uploads it for parity-arm64).
+# The x86_64 reference tree (prefix and whole streams) as a build output (job parity-ref uploads it for parity-arm64).
 FROM scratch AS x86-ref-out
 COPY --from=x86-ref /ref /
 
-# The oracle built natively for aarch64, run on the prefix streams of the x86-ref tree, both
+# The oracle built natively for aarch64, run on the prefix and whole streams of the x86-ref tree, both
 # HEVC_SIMD tiers, compared with the x86_64 output. The workflow passes the tree of `x86-ref-out`
 # as the named build context `x86ref`.
 FROM native-arm64 AS parity-arm64

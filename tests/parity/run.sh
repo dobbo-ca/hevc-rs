@@ -3,8 +3,8 @@
 # .github/ci/Dockerfile; needs the oracle binaries on PATH.
 #   run.sh full <report-dir>   the gates on the whole streams of /data/x + tests/data/fuzz-grown (one
 #                              stream at a time), and G7 and G7t on /heic/x
-#   run.sh ref <out-dir>       hevc-oracle on the first 20 corpus streams and ARM_SET, one thread
-#   run.sh arm <ref-dir>       the aarch64 oracle (native arm64) on the same prefixes vs <ref-dir>
+#   run.sh ref <out-dir>       hevc-oracle on the intra prefixes of the first 20 corpus streams and ARM_SET, and on the whole streams of INTER_SET, one thread
+#   run.sh arm <ref-dir>       the aarch64 oracle (native arm64) on the same inputs vs <ref-dir>
 # Binaries: hevc-oracle (examples/oracle), hevc-heic (examples/heic), dec265 (libde265),
 # heic-oracle (libheif), ffmpeg, ffprobe, and for `arm` hevc-oracle-arm64. Exit status 0 only when every gate is an empty diff.
 # PARITY_DECODE=1 turns the picture gates (dec265, ffmpeg, hash) on; otherwise they only report.
@@ -458,7 +458,7 @@ EOT
 }
 
 # The tree every aarch64 run is compared with: the prefixes of the first 20 corpus streams plus
-# the streams of ARM_SET, and what hevc-oracle makes of them with one thread. Of the first 20, 18
+# the streams of ARM_SET (and the whole streams of INTER_SET, below), and what hevc-oracle makes of them with one thread. Of the first 20, 18
 # give a prefix, all 8-bit 4:2:0; ARM_SET (name prefixes) adds the paths they never reach: 10 and
 # 12 bits and unequal luma/chroma depths (the deblocking batches in 16-bit lanes), 4:0:0, PCM,
 # transform skip, scaling lists (the dequantisation with a matrix), lossless
@@ -467,8 +467,15 @@ EOT
 # renamed or rejected stream cannot drop out of the set unseen. The prefixes are grep patterns
 # with no glob characters (they are word-split unquoted).
 ARM_SET='WPP_._ericsson_MAIN10_ DBLK_A_MAIN10_ TSUNEQBD_A_MAIN10_ INITQP_B_Main10_ WP_A_MAIN10_ WP_MAIN10_B_ GENERAL_ ipcm_ TSKIP_A_ SLIST_ DBLK_._ TILES_ LS_ SAO_'
+# INTER_SET: whole streams (conformance streams with P and B slices), decoded in full beside the
+# prefixes so that an aarch64 run decodes inter pictures: merge and parallel merge (MERGE_A/C,
+# PMERGE_A), MV clipping and picture-edge references (MVCLIP_A, MVEDGE_A), TMVP (TMVP_A), RPS
+# and reference lists (RPS_A), weighted prediction (WP_A/WP_B_Toshiba). Same rules as ARM_SET: each prefix must
+# match a stream and every stream it matches must decode, so none can drop out unseen. None may be
+# among the first 20 (its output would share a name with its prefix's).
+INTER_SET='MERGE_A_TI_ MERGE_C_TI_ PMERGE_A_TI_ MVCLIP_A_ MVEDGE_A_ TMVP_A_MS_ RPS_A_docomo_ WP_A_Toshiba_ WP_B_Toshiba_'
 ref() {
-  rm -rf $W; mkdir -p $W/all $W/in "$1/prefix" "$1/out"
+  rm -rf $W; mkdir -p $W/all $W/in "$1/prefix" "$1/whole" "$1/out"
   gather $W/all
   { ls $W/all | head -n 20; for p in $ARM_SET; do ls $W/all | grep "^$p"; done; } | sort -u | while IFS= read -r f; do cp "$W/all/$f" "$W/in/$f"; done
   [ "$(ls $W/in | wc -l)" -gt 0 ] || { echo "corpus is empty" >&2; bad=1; }
@@ -480,8 +487,29 @@ ref() {
     [ -f "$1/prefix/${f%.*}.bit" ] || echo "$f"
   done)
   [ -z "$missing" ] || { echo "parity-arm64: no intra prefix of" $missing >&2; bad=1; }
-  echo "parity-arm64 set: $(ls "$1/prefix" | wc -l) prefixes"
+  for p in $INTER_SET; do
+    m=$(ls $W/all | grep "^$p")
+    [ -n "$m" ] || { echo "parity-arm64: no stream named $p*" >&2; bad=1; continue; }
+    for f in $m; do cp "$W/all/$f" "$1/whole/$f"; done
+  done
+  echo "parity-arm64 set: $(ls "$1/prefix" | wc -l) prefixes, $(ls "$1/whole" | wc -l) whole streams"
   run hevc-oracle --threads 1 "$1/prefix" "$1/out"
+  run hevc-oracle --threads 1 "$1/whole" "$1/out"
+  # A whole stream must decode (a .yuv) and must not share its name with a prefix.
+  notdec=$(ls "$1/whole" | while IFS= read -r f; do
+    [ -f "$1/out/${f%.*}.yuv" ] && [ ! -f "$1/prefix/${f%.*}.bit" ] || echo "$f"
+  done)
+  [ -z "$notdec" ] || { echo "parity-arm64: whole stream not decoded or also a prefix:" $notdec >&2; bad=1; }
+  # A whole stream must hold a P or B picture: its intra prefix decodes to fewer pictures.
+  mkdir -p $W/wp $W/wpo
+  run hevc-oracle prefix "$1/whole" $W/wp
+  [ -z "$(ls $W/wp)" ] || run hevc-oracle --threads 1 $W/wp $W/wpo
+  intra=$(ls "$1/whole" | while IFS= read -r f; do
+    s=${f%.*}; w=$(wc -l < "$1/out/$s.info" 2> /dev/null || echo 0); p=0
+    [ -f "$W/wpo/$s.info" ] && p=$(wc -l < "$W/wpo/$s.info")
+    [ "$p" -lt "$w" ] || echo "$f"
+  done)
+  [ -z "$intra" ] || { echo "parity-arm64: whole stream with no P or B picture:" $intra >&2; bad=1; }
   rm -rf $W
   return "${bad:-0}"
 }
@@ -490,10 +518,14 @@ arm() {
   REP=$1 bad=0
   rm -rf $W
   [ "$(ls "$REP/prefix" | wc -l)" -gt 0 ] || { echo "no prefix streams in $REP" >&2; bad=1; }
+  for p in $INTER_SET; do
+    ls "$REP/whole" | grep -q "^$p" || { echo "parity-arm64: no whole stream named $p* in $REP" >&2; bad=1; }
+  done
   for simd in default scalar; do
     if [ $simd = scalar ]; then export HEVC_SIMD=scalar; else unset HEVC_SIMD; fi
     mkdir -p $W/out
     run /usr/local/bin/hevc-oracle-arm64 --threads 1 "$REP/prefix" $W/out
+    run /usr/local/bin/hevc-oracle-arm64 --threads 1 "$REP/whole" $W/out
     if diff -rq "$REP/out" $W/out > $W/d; then echo "aarch64 $simd: identical to x86_64"
     else echo "aarch64 $simd: DIFF"; head -n 50 $W/d; bad=1; fi
     rm -rf $W/out
