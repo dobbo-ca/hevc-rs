@@ -13,7 +13,9 @@
 
 use crate::error::{Error, Result};
 use crate::ledger::{Ledger, filled, grow_one};
+use crate::mv::PuMv;
 use crate::ps::Active;
+use crate::refs::{ColMv, SliceRefs};
 use std::mem::size_of;
 use std::sync::{Mutex, PoisonError};
 use std::thread;
@@ -112,6 +114,16 @@ pub(crate) struct Frame {
     /// [`PRED_SKIP`] | [`PRED_INTER`] per 4x4 cell. Empty until the first P or B slice of the
     /// picture books it ([`Frame::book_inter`]); an intra picture never has it.
     pub pred: Vec<u8>,
+    /// The motion of each 4x4 cell, set for every prediction unit of an inter CU. Empty until
+    /// [`Frame::book_inter`]; read through `pred` bit 1 (a cell of an intra CU keeps NONE).
+    pub mv: Vec<PuMv>,
+    /// RefPicList0 and RefPicList1 of every slice segment, indexed like `slices` (a segment
+    /// before the first P or B slice of the picture, and an I slice, have the default).
+    pub slice_refs: Vec<SliceRefs>,
+    /// The motion field compressed to 16x16 blocks ([`crate::mv::compress`]), set when the
+    /// slice data is decoded and moved into the `RefPic`; empty for a picture without P or B
+    /// slices.
+    pub col: Vec<ColMv>,
     /// Per CTB: index into `slices`, or [`NO_SLICE`] while the CTB has not been started. This is
     /// also the "decoded" marker for the availability process: the decoder calls
     /// [`Frame::start_ctb`] before it parses a CTB, so a block of the current CTB at an earlier
@@ -191,6 +203,7 @@ grid_accessors!(
     (edge_h, u8, edge_h_at, fill_edge_h),
     (ct_depth, u8, ct_depth_at, fill_ct_depth),
     (pred, u8, pred_at, fill_pred),
+    (mv, PuMv, mv_at, fill_mv),
 );
 
 impl Frame {
@@ -276,6 +289,9 @@ impl Frame {
             edge_h: filled(cells, 0)?,
             ct_depth: filled(cells, 0)?,
             pred: Vec::new(),
+            mv: Vec::new(),
+            slice_refs: Vec::new(),
+            col: Vec::new(),
             slice_idx: filled(ctbs, NO_SLICE)?,
             sao: filled(ctbs, SaoParams::default())?,
             slices: Vec::new(),
@@ -283,8 +299,9 @@ impl Frame {
         })
     }
 
-    /// Allocates `pred` (all zero) at the first P or B slice of the picture and books it in the
-    /// ledger (added to `charged`); does nothing when it is there.
+    /// Allocates `pred` (all zero) and `mv` (all [`PuMv::NONE`]) at the first P or B slice of
+    /// the picture and books them in the ledger (added to `charged`); does nothing when they are
+    /// there.
     pub(crate) fn book_inter(&mut self, ledger: &Ledger) -> Result<()> {
         if !self.pred.is_empty() {
             return Ok(());
@@ -293,9 +310,29 @@ impl Frame {
             .grid_w
             .checked_mul(self.grid_h)
             .ok_or(Error::AllocLimit)?;
-        ledger.reserve(cells)?;
-        self.pred = filled(cells, 0).inspect_err(|_| ledger.release(cells))?;
-        self.charged += cells;
+        let n = cells
+            .checked_mul(1 + size_of::<PuMv>())
+            .ok_or(Error::AllocLimit)?;
+        ledger.reserve(n)?;
+        let pred = filled(cells, 0).inspect_err(|_| ledger.release(n))?;
+        let mv = filled(cells, PuMv::NONE).inspect_err(|_| ledger.release(n))?;
+        (self.pred, self.mv) = (pred, mv);
+        self.charged += n;
+        Ok(())
+    }
+
+    /// Sets the reference lists of slice segment `idx` (padding the earlier segments with the
+    /// default) and books the growth of `slice_refs` (added to `charged`).
+    pub(crate) fn set_slice_refs(&mut self, idx: u32, r: SliceRefs, ledger: &Ledger) -> Result<()> {
+        let idx = usize::try_from(idx).map_err(|_| Error::AllocLimit)?;
+        while self.slice_refs.len() <= idx {
+            self.charged += grow_one(&mut self.slice_refs, ledger)?;
+            self.slice_refs.push(SliceRefs::default());
+        }
+        *self
+            .slice_refs
+            .get_mut(idx)
+            .ok_or(Error::InvalidData("slice index"))? = r;
         Ok(())
     }
 
@@ -640,22 +677,61 @@ mod tests {
     }
 
     #[test]
-    fn book_inter_books_the_pred_grid_once() {
+    fn book_inter_books_the_pred_and_mv_grids_once() {
         let l = ledger();
         let act = active(128, 64, 1, &l);
         let mut f = Frame::new(&act, &l).unwrap();
-        assert_eq!(f.pred_at(0, 0), None);
+        assert_eq!((f.pred_at(0, 0), f.mv_at(0, 0)), (None, None));
         let (left, charged) = (l.left(), f.charged);
         f.book_inter(&l).unwrap();
-        let cells = f.grid_w * f.grid_h;
-        assert_eq!((left - l.left(), f.charged - charged), (cells, cells));
+        // One byte of `pred` and a `PuMv` (10 bytes) per cell.
+        let n = f.grid_w * f.grid_h * (1 + 10);
+        assert_eq!(size_of::<PuMv>(), 10);
+        assert_eq!((left - l.left(), f.charged - charged), (n, n));
+        assert_eq!(f.mv_at(5, 5), Some(PuMv::NONE));
         f.fill_pred(8, 8, 8, 8, PRED_INTER | PRED_SKIP).unwrap();
         assert_eq!(f.pred_at(12, 12), Some(PRED_INTER | PRED_SKIP));
         assert_eq!(f.pred_at(16, 8), Some(0));
+        let m = PuMv {
+            mv: [[3, -4], [0, 0]],
+            ref_idx: [1, -1],
+        };
+        f.fill_mv(8, 8, 8, 8, m).unwrap();
+        assert_eq!(
+            (f.mv_at(15, 15), f.mv_at(16, 8)),
+            (Some(m), Some(PuMv::NONE))
+        );
         // A second call books nothing and keeps the contents.
         f.book_inter(&l).unwrap();
-        assert_eq!((left - l.left(), f.charged - charged), (cells, cells));
+        assert_eq!((left - l.left(), f.charged - charged), (n, n));
         assert_eq!(f.pred_at(12, 12), Some(PRED_INTER | PRED_SKIP));
+    }
+
+    #[test]
+    fn set_slice_refs_pads_and_books_the_growth() {
+        let l = ledger();
+        let act = active(128, 64, 1, &l);
+        let mut f = Frame::new(&act, &l).unwrap();
+        let r = SliceRefs {
+            len: [2, 0],
+            ..SliceRefs::default()
+        };
+        let (left, charged) = (l.left(), f.charged);
+        f.set_slice_refs(2, r, &l).unwrap();
+        assert_eq!(f.slice_refs.len(), 3);
+        assert_eq!(
+            f.slice_refs,
+            [SliceRefs::default(), SliceRefs::default(), r]
+        );
+        let booked = f.charged - charged;
+        assert!(booked >= 3 * size_of::<SliceRefs>());
+        assert_eq!(left - l.left(), booked);
+        // Replacing an entry books nothing.
+        f.set_slice_refs(0, r, &l).unwrap();
+        assert_eq!(
+            (f.slice_refs.first(), f.charged - charged),
+            (Some(&r), booked)
+        );
     }
 
     #[test]

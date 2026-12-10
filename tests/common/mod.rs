@@ -47,10 +47,15 @@ pub struct Spec {
     /// With `inter`, the pictures at these indexes (after the first) are TRAIL_R I pictures
     /// instead, so the stream mixes I, P and B pictures.
     pub intra_at: &'static [usize],
+    /// With `inter`, the SPS enables temporal motion vector prediction and every picture after
+    /// the first sets slice_temporal_mvp_enabled_flag (ColPic is RefPicList0[0], the previous
+    /// picture).
+    pub tmvp: bool,
 }
 
-/// The inter picture modes of [`Spec::inter`]. The CUs are 32x32 (one per CTB) and the samples
-/// of the pictures are not meaningful: the streams test the syntax.
+/// The inter picture modes of [`Spec::inter`]. The CUs are 32x32 (one per CTB). The samples of
+/// `Skip` (a copy of the reference) and `Shift` (see below) are known; those of `Amvp` are not
+/// meaningful: it tests the syntax.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Inter {
     /// Every CU is skipped (cu_skip_flag 1) with a random merge_idx; P pictures only. Every
@@ -60,7 +65,25 @@ pub enum Inter {
     /// prediction units with random reference indexes and MVDs, and residuals; P and B pictures
     /// alternate.
     Amvp,
+    /// One 32x32 CU per CTB with AMVP prediction (no residual): the MVD is [`SHIFT_MVS`] on the
+    /// first CTB and 0 on the others, so every CU has the vector of the first one (the first CTB
+    /// has no neighbour and the others predict from the CU before them). P pictures at odd
+    /// indexes (list 0), B pictures at even ones (both lists, the same previous picture). The
+    /// vectors are multiples of 8 quarter samples, so the luma and the chroma vectors are whole
+    /// samples and each picture is a clamped shift of the previous one (the average of two for B).
+    Shift,
 }
+
+/// The vectors of [`Inter::Shift`] by picture index: [list 0, list 1], each (x, y) in quarter
+/// luma samples (list 1 is unused by P pictures). The pictures far outside the picture test the
+/// clamping of the reference fetch.
+pub const SHIFT_MVS: [[[i32; 2]; 2]; 5] = [
+    [[0, 0], [0, 0]],
+    [[8, -16], [0, 0]],
+    [[-24, 8], [16, 32]],
+    [[-800, 600], [0, 0]],
+    [[560, 0], [0, -720]],
+];
 
 /// SliceQpY of every slice.
 const QP: i32 = 32;
@@ -555,6 +578,17 @@ struct InterHdr {
 }
 
 impl InterHdr {
+    /// The header of a [`Inter::Shift`] picture: one reference per list, no MVD zeroing.
+    fn shift(b: bool) -> Self {
+        Self {
+            b,
+            minus1: [0, 0],
+            mvd_l1_zero: false,
+            cabac_init: false,
+            max_merge: 5,
+        }
+    }
+
     /// A random header for a P or B slice.
     fn random(b: bool, rng: &mut Rng) -> Self {
         Self {
@@ -612,6 +646,11 @@ fn mvd_coding(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng) {
         MVD[rng.below(MVD.len() as u64) as usize],
         MVD[rng.below(MVD.len() as u64) as usize],
     ];
+    mvd_value(e, c, v);
+}
+
+/// mvd_coding() (7.3.8.9) of the vector `v`.
+fn mvd_value(e: &mut Enc, c: &mut Ctxs, v: [i64; 2]) {
     let abs = v.map(i64::abs);
     for a in abs {
         e.decision(&mut c.mvd_greater0, a > 0);
@@ -771,15 +810,46 @@ fn amvp_cu(e: &mut Enc, c: &mut Ctxs, rng: &mut Rng, h: &InterHdr) {
     }
 }
 
+/// A 32x32 inter CU of [`Inter::Shift`] after sao() (7.3.8.5): not skipped, 2Nx2N, AMVP with one
+/// reference per list (so no ref_idx), the MVD `mvd` of list 0 and (B) of list 1 (inter_pred_idc
+/// PRED_BI, nPbW + nPbH is 64), both mvp flags 0 and no residual (rqt_root_cbf 0).
+fn shift_cu(e: &mut Enc, c: &mut Ctxs, h: &InterHdr, mvd: [[i32; 2]; 2]) {
+    e.decision(&mut c.cu_skip[0], false);
+    e.decision(&mut c.pred_mode, false);
+    e.decision(&mut c.part_mode[0], true);
+    e.decision(&mut c.merge_flag, false);
+    if h.b {
+        e.decision(&mut c.inter_pred_idc[0], true);
+    }
+    for &m in mvd.iter().take(if h.b { 2 } else { 1 }) {
+        mvd_value(e, c, m.map(i64::from));
+        e.decision(&mut c.mvp, false);
+    }
+    e.decision(&mut c.rqt_root_cbf, false);
+}
+
 /// slice_segment_data() of a P or B picture of `w` x `h` CTBs, one 32x32 CU each: skipped in
 /// `Skip` mode (merge_idx random), random in `Amvp` mode (CB sizes 16 to 32, so split_cu_flag 0
-/// is coded). cu_skip_flag has ctxInc 0 to 2 by the skipped left and above CTBs.
-fn inter_slice_data(mode: Inter, w: usize, h: usize, rng: &mut Rng, hdr: &InterHdr) -> Vec<u8> {
+/// is coded), `shift_cu` in `Shift` mode (the MVD is `mvd` on the first CTB and 0 on the
+/// others). cu_skip_flag has ctxInc 0 to 2 by the skipped left and above CTBs.
+fn inter_slice_data(
+    mode: Inter,
+    w: usize,
+    h: usize,
+    rng: &mut Rng,
+    hdr: &InterHdr,
+    mvd: [[i32; 2]; 2],
+) -> Vec<u8> {
     let mut e = Enc::new();
     let mut c = Ctxs::new(QP, hdr.init_type());
     let mut skipped = vec![false; w * h];
     for rs in 0..w * h {
         sao(&mut e, &mut c, rng, rs, w);
+        if mode == Inter::Shift {
+            shift_cu(&mut e, &mut c, hdr, if rs == 0 { mvd } else { [[0; 2]; 2] });
+            e.terminate(rs + 1 == w * h);
+            continue;
+        }
         if mode == Inter::Amvp {
             e.decision(&mut c.split_cu, false);
         }
@@ -801,7 +871,7 @@ fn inter_slice_data(mode: Inter, w: usize, h: usize, rng: &mut Rng, hdr: &InterH
 /// A Main profile SPS: 4:2:0 8 bit, CTB 32 = minimum CB (with `amvp`: CB 16 to 32 and AMP), transform
 /// blocks 4 to 32 with no
 /// split, SAO on, no PCM, no VUI.
-fn sps(width: u32, height: u32, big: bool, amvp: bool) -> Vec<u8> {
+fn sps(width: u32, height: u32, big: bool, amvp: bool, tmvp: bool) -> Vec<u8> {
     let mut b = W::default();
     b.u(4, 0); // vps id
     b.u(3, 0); // max_sub_layers_minus1
@@ -853,7 +923,7 @@ fn sps(width: u32, height: u32, big: bool, amvp: bool) -> Vec<u8> {
         b.ue(0);
         b.flag(false);
     }
-    for f in [false, true, false, false] {
+    for f in [tmvp, true, false, false] {
         b.flag(f); // temporal mvp, strong intra smoothing, vui, extension
     }
     b.rbsp()
@@ -900,6 +970,7 @@ fn slice_header(
     trail: Option<u32>,
     big: bool,
     inter: Option<&InterHdr>,
+    tmvp: bool,
 ) -> W {
     let mut b = W::default();
     b.flag(true); // first_slice_segment_in_pic_flag
@@ -931,6 +1002,9 @@ fn slice_header(
             b.ue(0); // num_long_term_sps
             b.ue(0); // num_long_term_pics
         }
+        if tmvp {
+            b.flag(true); // slice_temporal_mvp_enabled_flag
+        }
     }
     b.flag(true); // slice_sao_luma_flag
     b.flag(true); // slice_sao_chroma_flag
@@ -943,7 +1017,15 @@ fn slice_header(
         }
         // No list modification (PPS flag 0).
         b.flag(h.cabac_init); // cabac_init_present_flag is 1
-        // No slice_temporal_mvp_enabled_flag (SPS flag 0), no weighted prediction.
+        if tmvp {
+            if h.b {
+                b.flag(true); // collocated_from_l0_flag
+            }
+            if h.minus1[0] > 0 {
+                b.ue(0); // collocated_ref_idx
+            }
+        }
+        // No weighted prediction.
         b.ue(5 - h.max_merge as u32); // five_minus_max_num_merge_cand
     }
     b.se(QP - 24);
@@ -971,9 +1053,10 @@ fn escape(p: &[u8]) -> Vec<u8> {
 pub fn stream(s: &Spec) -> Vec<u8> {
     let flagged = s.hidden > 0;
     let amvp = s.inter == Some(Inter::Amvp);
+    let tmvp = s.tmvp && s.inter.is_some();
     let sets = [
         (32u8, vec![0x0C, 0xFF]),
-        (33, sps(s.width, s.height, s.big_sps, amvp)),
+        (33, sps(s.width, s.height, s.big_sps, amvp, tmvp)),
         (34, pps(flagged, s.inter.is_some())),
     ];
     let (w, h) = ((s.width / 32) as usize, (s.height / 32) as usize);
@@ -986,14 +1069,20 @@ pub fn stream(s: &Spec) -> Vec<u8> {
         let last = i + 1 == s.pictures;
         let output = flagged.then_some(i + s.hidden < s.pictures);
         let trail = (i > 0 && (s.trail || s.inter.is_some())).then_some(i as u32);
-        // P pictures at odd i, B pictures (Amvp only) at even i.
+        // P pictures at odd i, B pictures (Amvp and Shift only) at even i.
         let hdr = s
             .inter
             .filter(|_| i > 0 && !s.intra_at.contains(&i))
-            .map(|m| InterHdr::random(m == Inter::Amvp && i.is_multiple_of(2), &mut rng));
-        let mut p = slice_header(output, trail, s.big_sps, hdr.as_ref()).rbsp();
+            .map(|m| match m {
+                Inter::Shift => InterHdr::shift(i.is_multiple_of(2)),
+                _ => InterHdr::random(m == Inter::Amvp && i.is_multiple_of(2), &mut rng),
+            });
+        let mut p = slice_header(output, trail, s.big_sps, hdr.as_ref(), tmvp).rbsp();
+        let mvd = SHIFT_MVS.get(i).copied().unwrap_or_default();
         match (s.inter, hdr) {
-            (Some(mode), Some(hdr)) => p.extend(inter_slice_data(mode, w, h, &mut rng, &hdr)),
+            (Some(mode), Some(hdr)) => {
+                p.extend(inter_slice_data(mode, w, h, &mut rng, &hdr, mvd));
+            }
             _ => p.extend(slice_data(w, h, &mut rng, s.bad_last && last, amvp)),
         }
         nals.push((if trail.is_some() { 1 } else { 19 }, p));

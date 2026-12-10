@@ -6,9 +6,10 @@ use crate::error::{Error, Result};
 use crate::frame::{Frame, NO_SLICE, SliceParams};
 use crate::ledger::{Held, Ledger, grow_one};
 use crate::limits::Limits;
+use crate::mv;
 use crate::nal::{self, Nal};
 use crate::ps::{self, Active, Pps, Sps, SubLayerOrdering};
-use crate::refs::{self, DpbEntry, Marking, RefPic};
+use crate::refs::{self, ColMv, DpbEntry, Marking, RefPic, SliceRefs};
 use crate::sei::{self, PictureHash};
 use crate::slice::{self, SliceHeader};
 use crate::{ChromaFormat, Info, Options, Picture, Plane, SeiMessage, crop, deblock, sao};
@@ -288,6 +289,14 @@ struct Cur<'a> {
     pps_id: u32,
     /// A slice of the picture is a P or B slice (the barrier of `submit` waits for it).
     inter: bool,
+    /// The Curr sets of the picture's RPS (8.3.2), the source of the reference lists.
+    curr: refs::Curr,
+    /// The distinct reference pictures of the slices, as DPB tickets; `nrefs` are set. The
+    /// `slot` of a `SliceRefs` indexes this and `refs`.
+    ref_tickets: [usize; 16],
+    nrefs: u8,
+    /// The pictures of `ref_tickets`, resolved at the barrier (`resolve_refs`).
+    refs: [Option<Arc<RefPic>>; 16],
     /// SliceAddrRs of the current slice (the address of its independent segment).
     slice_addr_rs: u32,
     /// The decoded picture hash of the suffix SEI that followed the VCL NAL units.
@@ -483,8 +492,9 @@ type Finished<'a> = (usize, Done, Box<Cur<'a>>);
 /// Decodes the slice segments received so far into the frame of `cur`. The segments stay in
 /// `cur` (and booked) until it drops.
 fn decode_slices(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool) -> Result<()> {
-    // Scratch of the CTU loop (about 14 KiB of block buffers): on the stack of the thread that
-    // decodes, so it never travels with the picture.
+    // Scratch of the CTU loop (about 14 KiB of block buffers, 35 KiB more for motion
+    // compensation): on the stack of the thread that decodes, so it never travels with the
+    // picture.
     let mut st = SliceState::default();
     for p in &cur.slices {
         ctu::decode_slice_segment(
@@ -496,9 +506,40 @@ fn decode_slices(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool) -> Resu
             &mut st,
             opts,
             cancel,
+            &cur.refs,
+            cur.poc,
         )?;
     }
     Ok(())
+}
+
+/// Fills `cur.refs` from `cur.ref_tickets` with the pictures of the DPB entries. An entry
+/// without a picture (its job failed or was dropped) is a missing reference picture.
+fn resolve_refs(dpb: &[DpbEntry], cur: &mut Cur<'_>) -> Result<()> {
+    let n = usize::from(cur.nrefs);
+    for (slot, &t) in cur.refs.iter_mut().zip(&cur.ref_tickets).take(n) {
+        let pic = dpb
+            .iter()
+            .find(|e| e.ticket == t)
+            .and_then(|e| e.pic.clone())
+            .ok_or(Error::InvalidData("missing reference picture"))?;
+        *slot = Some(pic);
+    }
+    Ok(())
+}
+
+/// The slot of the reference picture `ticket` in `tickets[..n]`, appended when it is not there.
+fn slot_of(tickets: &mut [usize; 16], n: &mut u8, ticket: usize) -> Result<u8> {
+    let used = usize::from(*n);
+    if let Some(i) = tickets.iter().take(used).position(|&t| t == ticket) {
+        return u8::try_from(i).map_err(|_| Error::InvalidData("reference picture slot"));
+    }
+    let s = tickets
+        .get_mut(used)
+        .ok_or(Error::InvalidData("too many reference pictures"))?;
+    *s = ticket;
+    *n += 1;
+    Ok(*n - 1)
 }
 
 /// The second half of a picture, run on any thread: slice data, coverage check, filters, hash
@@ -510,6 +551,15 @@ fn decode_picture(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool, worker
         return Err(Error::InvalidData(
             "picture is not fully covered by slice segments",
         ));
+    }
+    if cur.inter {
+        // The motion field at 16x16 granularity goes to the `RefPic` (8.5.3.2.8): booked first.
+        let n = mv::col_len(&cur.act)
+            .and_then(|n| n.checked_mul(size_of::<ColMv>()))
+            .ok_or(Error::AllocLimit)?;
+        cur.ledger.reserve(n)?;
+        cur.booked.n += n;
+        cur.frame.col = mv::compress(&cur.frame, &cur.act)?;
     }
     let sps = Arc::clone(&cur.act.sps);
     if opts.deblocking {
@@ -549,12 +599,15 @@ fn decode_picture(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool, worker
 /// the planes keep the lengths `Frame::new` booked (the filters take them and give them back).
 fn make_ref(cur: &mut Cur<'_>, ledger: &Arc<Ledger>) -> Arc<RefPic> {
     let planes = std::mem::take(&mut cur.frame.planes);
+    let col = std::mem::take(&mut cur.frame.col);
     let n = planes.iter().fold(REF_BOX, |a, p| {
         a.saturating_add(p.len().saturating_mul(size_of::<u16>()))
     });
+    let n = n.saturating_add(col.len().saturating_mul(size_of::<ColMv>()));
     cur.booked.n = cur.booked.n.saturating_sub(n);
     RefPic::new(
         planes,
+        col,
         cur.frame.width,
         cur.frame.height,
         cur.frame.stride,
@@ -1018,7 +1071,7 @@ impl<'a, 'p> Run<'a, 'p> {
         };
         // 8.3.2: the pictures of the DPB that no set names are unused for reference now.
         let lt = sh.lt.get(..usize::from(sh.num_lt)).unwrap_or(&[]);
-        refs::apply_rps(
+        let curr = refs::apply_rps(
             &sh.rps,
             lt,
             poc,
@@ -1066,6 +1119,10 @@ impl<'a, 'p> Run<'a, 'p> {
             pps_id: sh.pps_id,
             slice_addr_rs: sh.segment_address,
             inter: false,
+            curr,
+            ref_tickets: [0; 16],
+            nrefs: 0,
+            refs: Default::default(),
             hash: None,
             sei,
             slices: Vec::new(),
@@ -1113,6 +1170,23 @@ impl<'a, 'p> Run<'a, 'p> {
         }
         let idx = u16::try_from(idx).map_err(|_| Error::InvalidData("too many slice segments"))?;
         cur.booked.n += grow_one(&mut cur.slices, ledger)?;
+        if cur.inter {
+            // 8.3.4: the lists of a slice (a dependent segment has those of its slice). The
+            // pictures themselves are taken at the barrier (`resolve_refs`).
+            let refs = if sh.slice_type == 2 {
+                SliceRefs::default()
+            } else if sh.dependent {
+                cur.frame.slice_refs.last().copied().unwrap_or_default()
+            } else {
+                let lists = refs::ref_lists(&cur.curr, sh.num_ref_idx, &sh.list_entry, cur.poc)?;
+                let (tickets, n) = (&mut cur.ref_tickets, &mut cur.nrefs);
+                SliceRefs::new(&lists, |t| slot_of(tickets, n, t))?
+            };
+            let before = cur.frame.charged;
+            let r = cur.frame.set_slice_refs(u32::from(idx), refs, ledger);
+            cur.booked.n += cur.frame.charged - before;
+            r?;
+        }
         Ok(idx)
     }
 
@@ -1200,7 +1274,14 @@ impl<'a, 'p> Run<'a, 'p> {
             while self.pool.inflight > 0 {
                 self.collect(true);
             }
-            return self.run_inline(job);
+            let Job { ticket, mut cur } = job;
+            // The references come back with the results just collected. A job that failed
+            // left its entry without a picture; `replay` is set then, and the serial run decides.
+            if let Err(e) = resolve_refs(&self.st.dpb, &mut cur) {
+                self.retire(ticket, cur);
+                return Err(e);
+            }
+            return self.run_inline(Job { ticket, cur });
         }
         if self.pool.tx.is_none() && more {
             self.init_pool(&job);
@@ -1513,7 +1594,9 @@ impl<'a, 'p> Run<'a, 'p> {
         if let Some(mut cur) = self.cur.take()
             && *e != Error::Cancelled
         {
-            over = decode_slices(&mut cur, self.opts, self.cancel).err();
+            over = resolve_refs(&self.st.dpb, &mut cur)
+                .and_then(|()| decode_slices(&mut cur, self.opts, self.cancel))
+                .err();
         }
         if self.out.is_some() {
             // Out of memory while flushing leaves the rest of the DPB behind.
@@ -2347,6 +2430,7 @@ mod tests {
         ledger.reserve(214).unwrap();
         d.st.dpb[0].pic = Some(RefPic::new(
             Vec::new(),
+            Vec::new(),
             [0; 3],
             [0; 3],
             [0; 3],
@@ -2512,7 +2596,15 @@ mod tests {
         let before = ledger.left();
         let ref_pic = |n: usize| {
             ledger.reserve(n).unwrap();
-            RefPic::new(Vec::new(), [0; 3], [0; 3], [0; 3], Arc::clone(&ledger), n)
+            RefPic::new(
+                Vec::new(),
+                Vec::new(),
+                [0; 3],
+                [0; 3],
+                [0; 3],
+                Arc::clone(&ledger),
+                n,
+            )
         };
         // Jobs 0 and 1 are submitted and not retired.
         d.st.next_ticket = 2;
@@ -2676,5 +2768,26 @@ mod tests {
         assert_eq!(workers(4096, 64, 8), 2);
         assert_eq!(workers(1024, 1024, 3), 3);
         assert_eq!(workers(4096, 4096, usize::MAX), 64);
+    }
+
+    #[test]
+    fn reference_tickets_map_to_slots() {
+        let mut lists = refs::RefLists::default();
+        lists.lists[0].len = 3;
+        lists.lists[0].ticket[..3].copy_from_slice(&[7, 3, 7]);
+        lists.lists[1].len = 1;
+        lists.lists[1].ticket[0] = 3;
+        let (mut tickets, mut n) = ([0usize; 16], 0u8);
+        let s = SliceRefs::new(&lists, |t| slot_of(&mut tickets, &mut n, t)).unwrap();
+        assert_eq!(s.slot[0][..3], [0, 1, 0]);
+        assert_eq!(s.slot[1][0], 1);
+        assert_eq!((s.len, n, tickets[..2].to_vec()), ([3, 1], 2, vec![7, 3]));
+        // A seventeenth distinct picture does not fit.
+        let (mut tickets, mut n) = ([0usize; 16], 0u8);
+        for t in 0..16 {
+            assert_eq!(slot_of(&mut tickets, &mut n, t), Ok(t as u8));
+        }
+        assert!(slot_of(&mut tickets, &mut n, 99).is_err());
+        assert_eq!(slot_of(&mut tickets, &mut n, 5), Ok(5));
     }
 }

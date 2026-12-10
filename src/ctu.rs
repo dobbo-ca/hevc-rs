@@ -15,10 +15,14 @@ use crate::frame::{
     Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_INTER, PRED_SKIP, SaoParams, SliceParams,
 };
 use crate::intra::{Scratch, predict};
+use crate::mc::{Blk, McScratch, RefPlane, Wp};
+use crate::mv::{self, Col, MvCtx, Pb, PuMv};
 use crate::ps::Active;
+use crate::refs::{RefPic, SliceRefs};
 use crate::residual::{ResidualParams, residual_coding, scan_idx};
 use crate::slice::SliceHeader;
 use crate::transform::{TuParams, reconstruct};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// State that outlives one slice segment of a picture.
@@ -38,6 +42,8 @@ pub(crate) struct SliceState {
     res: [i32; 1024],
     /// Block buffers of intra prediction.
     intra: Scratch,
+    /// Block buffers of motion compensation (about 35 KiB).
+    mc: McScratch,
 }
 
 impl Default for SliceState {
@@ -49,19 +55,20 @@ impl Default for SliceState {
             coeffs: [0; 1024],
             res: [0; 1024],
             intra: Scratch::default(),
+            mc: McScratch::default(),
         }
     }
 }
 
 /// PartMode values (Table 7-10).
-const PART_2NX2N: u8 = 0;
-const PART_2NXN: u8 = 1;
-const PART_NX2N: u8 = 2;
-const PART_NXN: u8 = 3;
-const PART_2NXNU: u8 = 4;
-const PART_2NXND: u8 = 5;
-const PART_NLX2N: u8 = 6;
-const PART_NRX2N: u8 = 7;
+pub(crate) const PART_2NX2N: u8 = 0;
+pub(crate) const PART_2NXN: u8 = 1;
+pub(crate) const PART_NX2N: u8 = 2;
+pub(crate) const PART_NXN: u8 = 3;
+pub(crate) const PART_2NXNU: u8 = 4;
+pub(crate) const PART_2NXND: u8 = 5;
+pub(crate) const PART_NLX2N: u8 = 6;
+pub(crate) const PART_NRX2N: u8 = 7;
 
 /// inter_pred_idc values (Table 7-11).
 const PRED_L0: u8 = 0;
@@ -70,7 +77,6 @@ const PRED_BI: u8 = 2;
 
 /// The motion syntax of one prediction unit (7.3.8.6), kept per CU for the motion derivation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[allow(dead_code, reason = "the motion derivation of the next step reads it")]
 struct PuSyntax {
     merge: bool,
     merge_idx: u8,
@@ -106,7 +112,6 @@ struct Cu {
     /// PartMode.
     part: u8,
     /// The syntax of each prediction unit of an inter CU, in order.
-    #[allow(dead_code, reason = "the motion derivation of the next step reads it")]
     pus: [PuSyntax; 4],
     max_depth: u32,
     /// IntraPredModeC (ChromaArrayType 1).
@@ -125,6 +130,14 @@ struct Dec<'a, 'b> {
     cabac: Cabac<'b>,
     ctx: Contexts,
     sh: &'a SliceHeader,
+    /// The pictures of `srefs` (indexed by its slots): the references of the picture.
+    refs: &'a [Option<Arc<RefPic>>],
+    /// RefPicList0 and RefPicList1 of the slice.
+    srefs: SliceRefs,
+    /// PicOrderCntVal of the current picture.
+    poc: i32,
+    /// ColPic of the slice (None without temporal motion vector prediction).
+    col: Option<Col<'a>>,
     /// initType of the slice (eq. 9-7).
     init_type: u8,
     sp: SliceParams,
@@ -360,9 +373,35 @@ fn prediction_unit(
     Ok(pu)
 }
 
+/// ColPic of a slice (8.3.5) as `Col` for 8.5.3.2.8: None without temporal motion vector
+/// prediction, when ColPic is missing, or when it has no inter block (every collocated block is
+/// then intra).
+fn collocated_picture<'a>(
+    sh: &SliceHeader,
+    srefs: &SliceRefs,
+    refs: &'a [Option<Arc<RefPic>>],
+) -> Option<Col<'a>> {
+    if !sh.temporal_mvp {
+        return None;
+    }
+    let l = usize::from(sh.slice_type == 0 && !sh.collocated_from_l0);
+    let i = i8::try_from(sh.collocated_ref_idx).ok()?;
+    let pic = refs.get(srefs.slot_of(l, i)?)?.as_deref()?;
+    if pic.col.is_empty() {
+        return None;
+    }
+    Some(Col {
+        mvs: &pic.col,
+        stride: pic.width[0].div_ceil(16),
+        poc: srefs.poc_of(l, i)?,
+        from_l0: sh.collocated_from_l0,
+    })
+}
+
 /// 7.3.8.1 slice_segment_data for the slice segment whose record is `frame.slices[slice_idx]`.
 /// `rbsp` is the unescaped slice segment NAL payload (the header is `hdr`, data starts at
-/// `hdr.data_offset`).
+/// `hdr.data_offset`). `refs` are the pictures of the picture's reference lists (`Cur::refs`,
+/// indexed by the slots of `frame.slice_refs`) and `poc` is PicOrderCntVal of the picture.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_slice_segment(
     frame: &mut Frame,
@@ -373,12 +412,20 @@ pub(crate) fn decode_slice_segment(
     st: &mut SliceState,
     opts: &Options,
     cancel: &AtomicBool,
+    refs: &[Option<Arc<RefPic>>],
+    poc: i32,
 ) -> Result<()> {
     let pps = &act.pps;
     let sp = *frame
         .slices
         .get(usize::from(slice_idx))
         .ok_or(Error::InvalidData("slice index"))?;
+    let srefs = frame
+        .slice_refs
+        .get(usize::from(slice_idx))
+        .copied()
+        .unwrap_or_default();
+    let col = collocated_picture(hdr, &srefs, refs);
     let data = rbsp
         .get(hdr.data_offset..)
         .ok_or(Error::InvalidData("slice data offset"))?;
@@ -395,6 +442,10 @@ pub(crate) fn decode_slice_segment(
         cabac,
         ctx: Contexts::init(sp.qp_y, init_type),
         sh: hdr,
+        refs,
+        srefs,
+        poc,
+        col,
         init_type,
         sp,
         slice_idx: u32::from(slice_idx),
@@ -866,16 +917,34 @@ impl Dec<'_, '_> {
         Ok(())
     }
 
-    /// The rest of an inter coding_unit (7.3.8.5) after part_mode: the prediction units, then
-    /// rqt_root_cbf and the transform tree. The samples stay as they are (mid-grey) until the
-    /// motion compensation is wired in.
+    /// The rest of an inter coding_unit (7.3.8.5) after part_mode: the prediction units (parsed,
+    /// then their motion derived and their samples predicted one after the other, each PU reads
+    /// the motion of the ones before it), then rqt_root_cbf and the transform tree, whose
+    /// residual is added to the prediction.
     fn inter_cu(&mut self, x0: usize, y0: usize, log2: u32, depth: u32, skip: bool) -> Result<()> {
-        let (rects, count) = pu_rects(self.cu.part, 1usize << log2);
+        let n = 1usize << log2;
+        let (rects, count) = pu_rects(self.cu.part, n);
         let mut pus = [PuSyntax::default(); 4];
         for (pu, &(_, _, w, h)) in pus.iter_mut().zip(&rects).take(count) {
             *pu = prediction_unit(&mut self.cabac, &mut self.ctx, self.sh, w + h, depth, skip)?;
         }
         self.cu.pus = pus;
+        for (k, (&(dx, dy, w, h), pu)) in rects.iter().zip(&pus).enumerate().take(count) {
+            let pb = Pb {
+                xcb: x0,
+                ycb: y0,
+                ncbs: n,
+                x: x0 + dx,
+                y: y0 + dy,
+                w,
+                h,
+                part: self.cu.part,
+                part_idx: k as u8,
+            };
+            let m = self.pu_motion(pb, pu)?;
+            self.frame.fill_mv(pb.x, pb.y, w, h, m)?;
+            self.predict(&pb, &m)?;
+        }
         let [first, ..] = pus;
         // rqt_root_cbf is inferred 1 for 2Nx2N with merge_flag; a skipped CU has no residual.
         let root = if skip {
@@ -898,6 +967,129 @@ impl Dec<'_, '_> {
                 },
                 (false, false),
             )?;
+        }
+        Ok(())
+    }
+
+    /// 8.5.3.2.1: the luma motion of a prediction unit, from merge mode or from AMVP and the
+    /// motion vector difference.
+    fn pu_motion(&self, pb: Pb, pu: &PuSyntax) -> Result<PuMv> {
+        let c = MvCtx {
+            frame: &*self.frame,
+            act: self.act,
+            refs: &self.srefs,
+            poc: self.poc,
+            b: self.sh.slice_type == 0,
+            max_merge: self.sh.max_num_merge_cand,
+            col: self.col,
+        };
+        if pu.merge {
+            return mv::merge(&c, pb, pu.merge_idx);
+        }
+        let mut m = PuMv::NONE;
+        for x in 0..2usize {
+            if pu.inter_pred_idc != PRED_BI && usize::from(pu.inter_pred_idc) != x {
+                continue;
+            }
+            let (Some(&r), Some(&mvp), Some(&mvd)) =
+                (pu.ref_idx.get(x), pu.mvp.get(x), pu.mvd.get(x))
+            else {
+                continue;
+            };
+            let (Some(out), Some(idx)) = (m.mv.get_mut(x), m.ref_idx.get_mut(x)) else {
+                continue;
+            };
+            *out = mv::add_mvd(mv::amvp(&c, pb, x, r, mvp), mvd);
+            *idx = i8::try_from(r).map_err(|_| Error::InvalidData("ref_idx"))?;
+        }
+        Ok(m)
+    }
+
+    /// 8.5.3.3: the inter prediction samples of a prediction unit, luma and both chroma blocks
+    /// (the chroma vector of 4:2:0 is the luma vector in 1/8 sample units, 8.5.3.2.10), into the
+    /// frame.
+    fn predict(&mut self, pb: &Pb, m: &PuMv) -> Result<()> {
+        let missing = || Error::InvalidData("missing reference picture");
+        let refs = self.refs;
+        let mut pics: [Option<&RefPic>; 2] = [None; 2];
+        for (l, (slot, &r)) in pics.iter_mut().zip(&m.ref_idx).enumerate() {
+            if r < 0 {
+                continue;
+            }
+            let k = self.srefs.slot_of(l, r).ok_or_else(missing)?;
+            *slot = Some(refs.get(k).and_then(|p| p.as_deref()).ok_or_else(missing)?);
+        }
+        let sps = &self.act.sps;
+        let (depth_luma, depth_chroma) = (sps.bit_depth_luma, sps.bit_depth_chroma);
+        let planes = if self.chroma { 3 } else { 1 };
+        for c in 0..planes {
+            let s = usize::from(c > 0);
+            let (x, y, w, h) = (pb.x >> s, pb.y >> s, pb.w >> s, pb.h >> s);
+            let b = Blk {
+                w,
+                h,
+                bit_depth: if c == 0 { depth_luma } else { depth_chroma },
+            };
+            let pos = [
+                i32::try_from(x).map_err(|_| missing())?,
+                i32::try_from(y).map_err(|_| missing())?,
+            ];
+            for (l, pic) in pics.iter().enumerate() {
+                let Some(pic) = pic else {
+                    continue;
+                };
+                let rp = RefPlane {
+                    data: pic.planes.get(c).ok_or_else(missing)?,
+                    width: *pic.width.get(c).ok_or_else(missing)?,
+                    height: *pic.height.get(c).ok_or_else(missing)?,
+                    stride: *pic.stride.get(c).ok_or_else(missing)?,
+                };
+                let mvl = *m.mv.get(l).ok_or_else(missing)?;
+                if c == 0 {
+                    self.st.mc.luma(l, &rp, pos, mvl, b)?;
+                } else {
+                    self.st.mc.chroma(l, &rp, pos, mvl, b)?;
+                }
+            }
+            let stride = *self.frame.stride.get(c).ok_or_else(missing)?;
+            let (pw, ph) = (self.frame.width.get(c), self.frame.height.get(c));
+            if pw.is_none_or(|&pw| x + w > pw) || ph.is_none_or(|&ph| y + h > ph) {
+                return Err(Error::InvalidData("block outside the picture"));
+            }
+            let start = y
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(x))
+                .ok_or_else(missing)?;
+            let dst = self
+                .frame
+                .planes
+                .get_mut(c)
+                .and_then(|p| p.get_mut(start..))
+                .ok_or_else(missing)?;
+            // weightedPredFlag is weighted_pred_flag (P) or weighted_bipred_flag (B): the slice
+            // header holds the table exactly then (8.5.3.3.4.1).
+            let weights = |l: usize| -> Result<Option<Wp>> {
+                let (Some(t), Some(&r)) = (self.sh.pred_weights.as_ref(), m.ref_idx.get(l)) else {
+                    return Ok(None);
+                };
+                let r = usize::try_from(r).map_err(|_| missing())?;
+                Ok(Some(Wp::resolve(t, l, r, c)?))
+            };
+            let mc = &self.st.mc;
+            match (pics[0].is_some(), pics[1].is_some()) {
+                (true, true) => match (weights(0)?, weights(1)?) {
+                    (Some(w0), Some(w1)) => mc.bi_weighted([w0, w1], b, dst, stride)?,
+                    _ => mc.bi(b, dst, stride)?,
+                },
+                (false, false) => return Err(missing()),
+                (_, second) => {
+                    let l = usize::from(second);
+                    match weights(l)? {
+                        Some(wp) => mc.uni_weighted(l, wp, b, dst, stride)?,
+                        None => mc.uni(l, b, dst, stride)?,
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -1764,10 +1956,9 @@ mod tests {
         use crate::limits::Limits;
         use crate::ps::tests::{ledger, pps_bits, sps_bits};
         use crate::ps::{activate, parse_pps, parse_sps};
-        use std::sync::Arc;
 
         let (data, nbits, want) = encode(1, enc);
-        let l = ledger();
+        let l = Arc::new(ledger());
         let mut sps = parse_sps(&sps_bits(64, 64)).unwrap();
         sps.max_transform_hierarchy_depth_inter = depth_inter;
         let pps = parse_pps(&pps_bits(tiles)).unwrap();
@@ -1785,6 +1976,16 @@ mod tests {
         sh.num_ref_idx = [1, 0];
         sh.max_num_merge_cand = 5;
         let mut st = SliceState::default();
+        // One reference picture (list 0, entry 0) of mid-grey samples.
+        let refs = [Some(RefPic::new(
+            vec![vec![128; 64 * 64], vec![128; 32 * 32], vec![128; 32 * 32]],
+            Vec::new(),
+            [64, 32, 32],
+            [64, 32, 32],
+            [64, 32, 32],
+            Arc::clone(&l),
+            0,
+        ))];
         let mut d = Dec {
             frame: &mut frame,
             act: &act,
@@ -1792,6 +1993,13 @@ mod tests {
             cabac: Cabac::new(BitReader::new(&data)).unwrap(),
             ctx: Contexts::init(Q, 1),
             sh: &sh,
+            refs: &refs,
+            srefs: SliceRefs {
+                len: [1, 0],
+                ..SliceRefs::default()
+            },
+            poc: 4,
+            col: None,
             init_type: 1,
             sp: slice_params(0),
             slice_idx: 0,

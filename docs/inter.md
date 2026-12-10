@@ -69,10 +69,10 @@ pub(crate) struct RefPic {
     pub planes: Vec<Vec<u16>>,         // moved out of the Frame, uncropped, coded size
     pub width: [usize; 3], pub height: [usize; 3], pub stride: [usize; 3],
     pub bit_depth: [u32; 2],           // luma, chroma (not in A2)
-    /// One entry per 16x16 luma block, row-major, ceil(W/16) x ceil(H/16); None when the picture
-    /// has no inter CU (every collocated block is then intra, so TMVP is unavailable).
-    pub col: Option<Vec<ColMv>>,
-    pub col_stride: usize,
+    /// One entry per 16x16 luma block, row-major, ceil(W/16) x ceil(H/16); empty when the picture
+    /// has no inter CU (every collocated block is then intra, so TMVP is unavailable). The row
+    /// stride is ceil(width[0] / 16).
+    pub col: Vec<ColMv>,
     booked: RefBooked,                 // last field: released after the buffers are freed
 }
 
@@ -173,8 +173,8 @@ pub(crate) struct SliceRefs {
 }
 ```
 
-`Cur` gains `ref_tickets: Vec<usize>` and `refs: Vec<Arc<RefPic>>` (same order, at most 16; a
-`slot` indexes both): the distinct pictures the slices of this picture reference. The front end
+`Cur` gains `ref_tickets: [usize; 16]`, `nrefs: u8` and `refs: [Option<Arc<RefPic>>; 16]` (same
+order, the first `nrefs` set; a `slot` indexes both): the distinct pictures the slices of this picture reference. The front end
 records only the DPB entry's ticket when it books a slice; `refs` is resolved at the barrier
 (Threading), after the jobs in flight have returned their `RefPic`s. `IntraPredModeY` of an
 inter CU is written as 1 (INTRA_DC), which is what 8.4.2 reads for a neighbour that is not intra.
@@ -628,8 +628,17 @@ Contains: `refs::ref_lists` as its first caller at each P or B slice (`book`), `
 error; `src/mv.rs` (merge candidates, AMVP, TMVP and the 8x4 bi-prediction restriction), with the
 unit tests listed under "Unit tests" for `mv.rs`; `Frame::mv` and `slice_refs`; compression of
 the motion field into `RefPic::col`; `McScratch` into `SliceState` and the wiring of `mc.rs` to
-the PU decode once A4 has landed it (until then the placeholder stays). It reads the
-`PuSyntax` that A3a stores per CU.
+the PU decode (A4 has landed it). It reads the `PuSyntax` that A3a stores per CU.
+
+Status: in. Clause numbers follow the 2023 edition (the MVD wrap is eq. 8-94 to 8-97; the
+reference picture list construction is 8.3.5). `RefPic::col` is a plain `Vec<ColMv>` (one entry per
+16x16 block: the motion of its top-left 4x4 block, with the POC and the long-term flag of each used
+list resolved through the slice that coded the block). `Cur::refs` is resolved at the barrier, after
+every job in flight is collected; a ticket whose picture is gone is the "missing reference picture"
+error. The placeholder is gone: every inter PU is predicted with `mc.rs` (uni, bi, explicit
+weights). CI: A3b is a report only, whole streams with `--no-filters` against dec265 with
+deblocking and SAO disabled (`inter-nofilters.tsv`; the gate follows with A5, when the bS rules
+for inter edges land).
 
 ### A4: motion compensation and weighted prediction (scalar)
 
@@ -643,8 +652,7 @@ stack, like the existing 14 KiB. Tests: A4 unit tests; the AMVP test encoder mod
 no-filter comparison against dec265 on whole streams.
 
 Status: `src/mc.rs` is in (scalar, 8 to 12 bits, `McScratch` holding the blocks, `Wp::resolve` for the
-weights of `PredWeightTable`). Nothing calls it yet: the module declaration carries
-`allow(dead_code)` outside tests, and A3b wires it to the PU decode (and moves `McScratch` into
+weights of `PredWeightTable`). A3b calls it from the PU decode (`McScratch` is in
 `SliceState`). Its unit tests compare every luma and chroma fraction, the edge clamping, block
 shapes and the weighted stages with naive per-sample evaluations of the equations.
 

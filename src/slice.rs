@@ -51,10 +51,6 @@ pub(crate) struct LtEntry {
 /// (delta_luma_weight, luma_offset), `chroma` is (delta_chroma_weight, delta_chroma_offset) for
 /// Cb and Cr; `None` when the flag is 0.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "read by the weighted prediction code of a later step"
-)]
 pub(crate) struct WeightEntry {
     pub luma: Option<(i8, i16)>,
     pub chroma: Option<[(i8, i16); 2]>,
@@ -62,10 +58,6 @@ pub(crate) struct WeightEntry {
 
 /// pred_weight_table() as coded; resolved into weights and offsets when the lists are built.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "read by the weighted prediction code of a later step"
-)]
 pub(crate) struct PredWeightTable {
     pub luma_log2_denom: u8,
     /// ChromaLog2WeightDenom, 0 for 4:0:0.

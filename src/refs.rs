@@ -27,14 +27,26 @@ impl Drop for RefBooked {
     }
 }
 
-/// The planes of a finished picture (after deblocking and SAO), uncropped, shared through `Arc`.
-/// Its bytes stay booked until the last holder drops it.
-#[cfg_attr(
-    not(test),
-    allow(dead_code, reason = "inter prediction (A3b) reads the planes")
-)]
+/// The motion of the 4x4 block at the top-left of a 16x16 block (8.5.3.2.8 reads
+/// ((x >> 4) << 4, (y >> 4) << 4)) with the references resolved when its picture finished.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ColMv {
+    /// MvL0 and MvL1 (0 for a list that is not used).
+    pub mv: [[i16; 2]; 2],
+    /// PicOrderCntVal of RefPicListX[refIdxLX] of the slice that holds the block.
+    pub ref_poc: [i32; 2],
+    /// Bit 0 and 1: predFlagL0 and predFlagL1; bit 2 and 3: that reference was long-term. 0 is
+    /// an intra block.
+    pub flags: u8,
+}
+
+/// The planes of a finished picture (after deblocking and SAO), uncropped, and its compressed
+/// motion field, shared through `Arc`. Its bytes stay booked until the last holder drops it.
 pub(crate) struct RefPic {
     pub planes: Vec<Vec<u16>>,
+    /// One entry per 16x16 luma block, row-major, ceil(width / 16) per row; empty when the
+    /// picture has no P or B slice (every collocated block is then intra).
+    pub col: Vec<ColMv>,
     pub width: [usize; 3],
     pub height: [usize; 3],
     pub stride: [usize; 3],
@@ -46,6 +58,7 @@ impl RefPic {
     /// A picture whose `n` bytes are already booked in `ledger`.
     pub(crate) fn new(
         planes: Vec<Vec<u16>>,
+        col: Vec<ColMv>,
         width: [usize; 3],
         height: [usize; 3],
         stride: [usize; 3],
@@ -54,6 +67,7 @@ impl RefPic {
     ) -> Arc<RefPic> {
         Arc::new(RefPic {
             planes,
+            col,
             width,
             height,
             stride,
@@ -206,7 +220,6 @@ fn bit(i: usize) -> u64 {
 
 /// RefPicList0 or RefPicList1 of a slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "A3b reads the lists"))]
 pub(crate) struct RefList {
     pub len: u8,
     pub ticket: [usize; 16],
@@ -217,18 +230,88 @@ pub(crate) struct RefList {
 
 /// The reference picture lists of one slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "A3b reads the lists"))]
 pub(crate) struct RefLists {
     pub lists: [RefList; 2],
-    /// NoBackwardPredFlag (8.6.1): no picture of either list follows the current one.
+    /// NoBackwardPredFlag (8.3.5): no picture of either list follows the current one.
     pub no_backward_pred: bool,
+}
+
+/// RefPicList0 and RefPicList1 of one slice with the tickets mapped to slots of `Cur::refs`
+/// (two entries with the same slot are the same picture).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SliceRefs {
+    /// Active entries of each list, 0 for a list the slice does not use.
+    pub len: [u8; 2],
+    pub slot: [[u8; 16]; 2],
+    pub poc: [[i32; 16]; 2],
+    /// Bit i: entry i is a long-term picture.
+    pub long_term: [u16; 2],
+    pub no_backward_pred: bool,
+}
+
+impl SliceRefs {
+    /// The lists `l` with every ticket mapped through `slot_of`.
+    pub(crate) fn new(l: &RefLists, mut slot_of: impl FnMut(usize) -> Result<u8>) -> Result<Self> {
+        let mut out = Self {
+            no_backward_pred: l.no_backward_pred,
+            ..Self::default()
+        };
+        let dst = out
+            .len
+            .iter_mut()
+            .zip(&mut out.poc)
+            .zip(&mut out.long_term)
+            .zip(&mut out.slot);
+        for (list, (((len, poc), lt), slots)) in l.lists.iter().zip(dst) {
+            *len = list.len;
+            *poc = list.poc;
+            *lt = list.long_term;
+            for (s, &t) in slots
+                .iter_mut()
+                .zip(&list.ticket)
+                .take(usize::from(list.len))
+            {
+                *s = slot_of(t)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// The index of entry `i` of list `l` when it is an active entry.
+    fn entry(&self, l: usize, i: i8) -> Option<usize> {
+        let i = usize::try_from(i).ok()?;
+        (i < usize::from(*self.len.get(l)?)).then_some(i)
+    }
+
+    /// PicOrderCntVal of RefPicListL[i]; None for an index past the active entries.
+    pub(crate) fn poc_of(&self, l: usize, i: i8) -> Option<i32> {
+        self.poc.get(l)?.get(self.entry(l, i)?).copied()
+    }
+
+    /// The slot in `Cur::refs` of RefPicListL[i].
+    pub(crate) fn slot_of(&self, l: usize, i: i8) -> Option<usize> {
+        self.slot
+            .get(l)?
+            .get(self.entry(l, i)?)
+            .copied()
+            .map(usize::from)
+    }
+
+    /// Whether RefPicListL[i] is a long-term picture.
+    pub(crate) fn lt(&self, l: usize, i: i8) -> bool {
+        match (self.entry(l, i), self.long_term.get(l)) {
+            (Some(i), Some(&bits)) => u32::from(bits)
+                .checked_shr(i as u32)
+                .is_some_and(|v| v & 1 == 1),
+            _ => false,
+        }
+    }
 }
 
 /// 8.3.4: the lists of a slice from the Curr sets. `num_ref_idx` is the active count of each
 /// list (0 for a list the slice type does not use) and `list_entry` the modification of each list
 /// when its flag is 1. A "no reference picture" in a final list entry is
 /// `InvalidData("missing reference picture")`.
-#[cfg_attr(not(test), allow(dead_code, reason = "A3b is the first caller"))]
 pub(crate) fn ref_lists(
     curr: &Curr,
     num_ref_idx: [u8; 2],
