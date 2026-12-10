@@ -36,15 +36,32 @@ All of this runs in CI only; nothing is built or run on a developer machine.
 
 ## Gates
 
-`tests/parity/run.sh full` writes `summary.md`; a gate passes on an empty diff. G2 and G4 are
+`tests/parity/run.sh full` writes `summary.md`; a gate passes on an empty diff. G0, G2 and G4 are
 "soft": they fail only when `PARITY_DECODE=1`, which is the default of the Dockerfile.
 
 Every gate except G7 and G7t runs on the whole streams, P and B pictures included, one stream
 at a time: the `.yuv` files of every decoder exist only while their stream is compared, and
 the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the summary.
 
+0. G0 conformance package MD5: the conformance zips often hold MD5 files of the decoded output
+   (`*.md5`, `*md5*.txt`; `fetch.sh` extracts them into `<dir>/x/<zip>/md5/`, with their own
+   stamp, and `run.sh` never reads them as streams). The tokens are the runs of 32 hex digits in
+   those files, any case, except files named `*_bin.*` (the MD5 of the bitstream, not of the
+   output). A stream passes when the MD5 of the whole hevc-rs `.yuv` is a token, or when one
+   file lists one MD5 per picture and the MD5 of the hevc-rs pictures, in order and as many as
+   there are pictures, equals that list (picture sizes from the `.info` line). A stream with no
+   MD5 file or no token is counted as "no package MD5", not a failure. A stream with tokens
+   but no hevc-rs output is counted as "no hevc-rs output", not a failure either; G2r catches
+   it only when dec265 or ffmpeg decodes the stream and the hevc-rs error token is not
+   `unsupported` or `limit`. The list per stream is
+   `g0-package-md5.txt` (whole / pic / none / noout / mismatch) and the counts are in
+   `summary.md`. Soft, like G2: the formats of the files vary (per-plane or per-picture lists,
+   other encodings), so a mismatch can be a format the check does not read; it fails only when
+   `PARITY_DECODE=1`. Always a failure: no stream matched at all while the corpus is not empty.
+   The package MD5 is the reference of the conformance suite: a stream whose package MD5 matched
+   counts as confirmed for G2 even where dec265 or ffmpeg differs (listed in `disagreements.txt`).
 1. G1 `probe` against `ffprobe`: `W H chroma depthY` of every stream.
-2. G2 every stream that hevc-rs decodes is confirmed: its `.yuv` equals dec265 output, or equals
+2. G2 every stream that hevc-rs decodes is confirmed: its package MD5 matched (G0), or its `.yuv` equals dec265 output, or equals
    ffmpeg output (ffmpeg may drop pictures at a size change; every picture it writes must equal
    the matching one), or every picture has a decoded picture hash SEI that matched. A stream
    where an oracle differs while another check confirms hevc-rs is listed in
@@ -160,6 +177,25 @@ left crop and scales pictures that change size), and libheif with
 `output_image_nclx_profile_passthrough = 1` (else it converts limited-range YCbCr to full range).
 With the libheif default, a third witness (dec265 on the same item bytes) equalled hevc-rs on all
 45 single-item files.
+
+## Known reference-decoder differences
+
+Streams where dec265 or ffmpeg differs from hevc-rs, and where the package MD5 of G0 equals
+hevc-rs. With G0 these streams are checked against the package MD5, so the reference
+differences cannot hide a hevc-rs change.
+
+| stream | reference that differs | cause | evidence: package MD5 = hevc-rs |
+|---|---|---|---|
+| BUMPING_A_ericsson_1 | dec265 | outputs 66 pictures instead of 49 (pictures that no_output_of_prior_pics_flag = 1 discards), first diff picture 4 (POC 8) | package MD5 = hevc-rs = ffmpeg, SEI 49/49 |
+| NoOutPrior_A_Qualcomm_1 | dec265 | 43 instead of 40 pictures, same cause, first diff picture 22 (POC 32) | package MD5 = hevc-rs = ffmpeg, SEI 40/40 |
+| NoOutPrior_B_Qualcomm_1 | dec265 | 50 instead of 47, same cause, first diff picture 22 (POC -7) | package MD5 = hevc-rs = ffmpeg, SEI 47/47 |
+| RAP_B_Bossen_2 | dec265 | 83 instead of 80 pictures, first diff picture 67 (POC 32) | package MD5 = hevc-rs = ffmpeg, SEI 80/80 |
+| SLIST_A_Sony_5, SLIST_B_Sony_9, SLIST_C_Sony_4, SLIST_D_Sony_9 | dec265 | sample differences from picture 1 (POC 1), scaling lists | package yuv MD5 = hevc-rs = ffmpeg, SEI 65/65 |
+| VPSSPSPPS_A_MainConcept_1 | dec265 no output; ffmpeg 5 of 6 pictures (drops at the size change) | — | package MD5 = hevc-rs, no SEI hash |
+| SAODBLK_A_MainConcept_4 | ffmpeg | differs from picture 0 | package MD5 = hevc-rs = dec265, no SEI hash |
+| SAODBLK_B_MainConcept_4 | ffmpeg | differs from picture 1 | package MD5 = hevc-rs = dec265, no SEI hash |
+| GENERAL_12b_400_RExt_Sony_1 | ffmpeg not run (no pix_fmt) | — | package MD5 = hevc-rs = dec265, SEI 1/1 |
+| TSUNEQBD_A_MAIN10_Technicolor_2 | ffmpeg not run (unequal luma/chroma depths) | — | package MD5 = hevc-rs = dec265, SEI 8/8 |
 
 ## Corpus
 

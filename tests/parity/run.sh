@@ -84,6 +84,42 @@ subseq() {
   [ $sq_m -gt 0 ] && [ $sq_o -eq "$sq_total" ]
 }
 
+# g0 <stream> <hevc-rs.yuv> <hevc-rs.info> <md5-dir>: G0, the conformance package MD5. Sets g0r to
+# none (no md5 file of the zip, or no 32-hex token in them), noout (tokens, but hevc-rs wrote no
+# .yuv), whole (the MD5 of the whole .yuv is a token), pic (one md5 file lists the picture MD5s,
+# in order, one per picture; sizes from the .info lines as in subseq) or mismatch. The tokens are every run of 32 hex digits, any
+# case, of the files of <md5-dir> except *_bin.* (the MD5 of the bitstream, not of the output).
+# Sets g0whole to the MD5 of the whole .yuv.
+g0() {
+  g0r=none g0whole=
+  [ -d "$4" ] || return 0
+  for g_f in "$4"/*; do
+    [ -f "$g_f" ] || continue
+    case $g_f in *_[bB][iI][nN].*) continue ;; esac
+    cat "$g_f"; echo
+  done | tr -c '0-9a-fA-F' '\n' | tr 'A-F' 'a-f' | grep -x '[0-9a-f]\{32\}' | sort -u > $W/g0tok
+  [ -s $W/g0tok ] || return 0
+  [ -f "$2" ] || { g0r=noout; return 0; }
+  g0whole=$(md5sum < "$2" | cut -d' ' -f1)
+  if grep -qxF "$g0whole" $W/g0tok; then g0r=whole; return 0; fi
+  g_off=0; : > $W/g0pic
+  while read -r _ g_w g_h g_c g_dy g_dc _; do
+    g_by=1; [ "$g_dy" -gt 8 ] && g_by=2
+    g_bc=1; [ "${g_dc:-8}" -gt 8 ] && g_bc=2
+    g_sz=$((g_w * g_h * g_by))
+    case $g_c in 420) g_sz=$((g_sz + 2 * ((g_w + 1) / 2) * ((g_h + 1) / 2) * g_bc)) ;; esac
+    tail -c +$((g_off + 1)) "$2" | head -c "$g_sz" | md5sum | cut -d' ' -f1 >> $W/g0pic
+    g_off=$((g_off + g_sz))
+  done < "$3"
+  g0r=mismatch
+  [ -s $W/g0pic ] || return 0
+  for g_f in "$4"/*; do
+    [ -f "$g_f" ] || continue
+    case $g_f in *_[bB][iI][nN].*) continue ;; esac
+    { cat "$g_f"; echo; } | tr -c '0-9a-fA-F' '\n' | tr 'A-F' 'a-f' | grep -x '[0-9a-f]\{32\}' | cmp -s - $W/g0pic && { g0r=pic; return 0; }
+  done
+}
+
 # cmp1 <fileA> <labelA> <fileB> <labelB> <diff-file> <name>: compare the .yuv files of one stream.
 # A file with output on one side only is a diff line; neither is nothing. Sets `both` to 1 when
 # both files exist.
@@ -301,8 +337,9 @@ EOT
   # files exist only while their stream is compared (the whole corpus at once would not fit the
   # disk). The .info and .err files of the one-thread run stay in $W/rs1 for G1, G4 and the
   # summary. ffmpeg's pix_fmt comes from the hevc-rs probe.
-  for x in d-dec265 d-ffmpeg d-nofilters d-threads d-stream d-tiers d-confirm d-reject d-hash disagree ffsubset ffskip; do : > $W/$x; done
+  for x in d-dec265 d-ffmpeg d-nofilters d-threads d-stream d-tiers d-confirm d-reject d-hash d-g0 g0list disagree ffsubset ffskip; do : > $W/$x; done
   printf 'stream\tdec265\tffmpeg\tpictures\thash ok\thash none\thash bad\n' > "$REP/streams.tsv"
+  g0w=0 g0p=0 g0n=0 g0o=0 g0m=0
   nde=0 nff=0 nhash=0 cmpn=0 cmpb=0 dedone=0 defail=0 ffdone=0 fffail=0
   for f in $W/in/*; do
     [ -f "$f" ] || continue
@@ -353,7 +390,14 @@ EOT
     [ -z "$pf" ] || cmp1 $o/ff.yuv ffmpeg "$y" hevc-rs $W/d-ffmpeg "$s"
     cmp1 $o/denf.yuv dec265-nofilters $o/rsnf/$s.yuv hevc-rs-nofilters $W/d-nofilters "$s"
 
-    # G2: every stream that hevc-rs decodes is confirmed: equal to dec265, or equal to ffmpeg, or
+    # G0: the MD5 files of the stream's conformance zip (/data/x/<zip>/md5, see fetch.sh).
+    g0 "$s" "$y" "$o/rs1/$s.info" "/data/x/${s%%__*}/md5"
+    echo "$s: $g0r" >> $W/g0list
+    case $g0r in
+      whole) g0w=$((g0w + 1)) ;; pic) g0p=$((g0p + 1)) ;; none) g0n=$((g0n + 1)) ;; noout) g0o=$((g0o + 1)) ;;
+      mismatch) g0m=$((g0m + 1)); echo "$s: hevc-rs yuv MD5 $g0whole is not in the package MD5 files, nor do they list its picture MD5s in order ($(wc -l < $W/g0tok) tokens)" >> $W/d-g0 ;;
+    esac
+    # G2: every stream that hevc-rs decodes is confirmed: its package MD5 matched (G0), or equal to dec265, or equal to ffmpeg, or
     # every picture has a decoded picture hash SEI that matched. A stream with an oracle that
     # differs while another check confirms hevc-rs is listed in disagreements.tsv (not a failure).
     if [ -f "$y" ]; then
@@ -371,7 +415,7 @@ EOT
       printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$de" "$ff" "$pics" "$ok" "$none" "$hb" >> "$REP/streams.tsv"
       [ $de = equal ] && nde=$((nde + 1)); [ $ff = equal ] && nff=$((nff + 1))
       full=no; [ "$pics" -gt 0 ] && [ "$ok" = "$pics" ] && { full=yes; nhash=$((nhash + 1)); }
-      if [ $de = equal ] || [ $ff = equal ] || [ $full = yes ]; then
+      if [ $g0r = whole ] || [ $g0r = pic ] || [ $de = equal ] || [ $ff = equal ] || [ $full = yes ]; then
         [ $de = differs ] || [ $ff = differs ] && echo "$s: dec265 $de, ffmpeg $ff, hash ok $ok/$pics" >> $W/disagree
       else
         echo "$s: not confirmed (dec265 $de, ffmpeg $ff, hash ok $ok/$pics)" >> $W/d-confirm
@@ -436,8 +480,14 @@ EOT
     echo "| streams equal to dec265 / ffmpeg / with every picture hash ok | $nde / $nff / $nhash |"
     echo "| pictures with hash ok / none / bad | $(cat $W/rs1/*.info | grep -cw ok) / $(cat $W/rs1/*.info | grep -cw none) / $(cat $W/rs1/*.info | grep -cw bad) |"
     echo "| oracle disagreements explained (disagreements.txt) | $(wc -l < $W/disagree) |"
+    echo "| G0 package MD5: matched whole .yuv / matched per picture / no package MD5 / no hevc-rs output / MISMATCH | $g0w / $g0p / $g0n / $g0o / $g0m |"
     echo; echo "| gate | result |"; echo "|---|---|"
   } > "$REP/summary.md"
+  gate "G0 conformance package MD5 (hevc-rs whole .yuv is in the zip md5 files, or one file lists its picture MD5s in order)" $W/d-g0 soft
+  # No vacuous pass: with a corpus, at least one stream must have matched its package MD5.
+  if [ "$n" -gt 0 ] && [ $((g0w + g0p)) -eq 0 ]; then
+    echo "| G0 matched streams | FAIL, none of $n streams matched a package MD5 |" >> "$REP/summary.md"; bad=1
+  fi
   gate "G1 probe vs ffprobe (W H chroma depthY)" $W/d-probe
   gate "G2 every stream confirmed (dec265 or ffmpeg equal, or every picture hash ok)" $W/d-confirm soft
   gate "G2r no stream a reference decodes is rejected (token other than unsupported or limit)" $W/d-reject soft
@@ -452,7 +502,8 @@ EOT
   cat $W/heic-summary.md >> "$REP/summary.md"
   # Streams hevc-rs rejects, with the error token (unsupported tools are expected; see docs/parity.md).
   for e in $W/probe/*.err $W/rs1/*.err; do [ -f "$e" ] && echo "${e#$W/}: $(cat "$e")"; done > "$REP/errors.txt"
-  for d in d-probe d-dec265 d-ffmpeg d-reject d-hash d-threads d-stream d-tiers d-nofilters d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done
+  for d in d-g0 d-probe d-dec265 d-ffmpeg d-reject d-hash d-threads d-stream d-tiers d-nofilters d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done
+  cp $W/g0list "$REP/g0-package-md5.txt"
   rm -rf $W
   return $bad
 }
