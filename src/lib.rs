@@ -56,8 +56,9 @@
 //!
 //! [`Decoder`] takes a stream in pieces: push one access unit (an MP4 sample, or the NAL units of
 //! one picture of an Annex B stream), pull the pictures in output order, flush at the end. It
-//! keeps the parameter sets and the pictures waiting for output between calls; its memory is the
-//! DPB plus the pictures you have not pulled, charged to `max_alloc` over its whole life, and
+//! keeps the parameter sets, the pictures waiting for output and the reference pictures that
+//! later pictures name (uncropped, at most 16) between calls; its memory is the DPB plus the
+//! pictures you have not pulled, charged to `max_alloc` over its whole life, and
 //! `max_pictures` counts the pictures of one push. Each picture is decoded inside its push, on the
 //! calling thread (deblocking and SAO in up to `max_threads` bands); the pictures are those of
 //! [`decode`] over the whole stream. A failing push drops its access unit and the decoder goes
@@ -121,6 +122,7 @@ mod limits;
 mod mc;
 mod nal;
 mod ps;
+mod refs;
 mod residual;
 mod sao;
 mod sao_simd;

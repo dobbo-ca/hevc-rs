@@ -57,7 +57,10 @@ Not supported (non-goals):
 
 ### Reference picture (`RefPic`)
 
-A picture enters the DPB when its decode starts and holds, once its job has finished:
+A picture enters the DPB when it finishes (`finish_picture`, after its job was submitted: a picture
+whose inline job fails never enters) and holds, once its job has finished (A2 builds `planes`,
+the sizes and `booked`; `bit_depth` is not needed, `mc::Blk` takes the depths of the current SPS, and
+`col` comes with A3):
 
 ```rust
 /// A decoded picture kept for reference: the final samples (after deblocking and SAO) and the
@@ -65,12 +68,12 @@ A picture enters the DPB when its decode starts and holds, once its job has fini
 pub(crate) struct RefPic {
     pub planes: Vec<Vec<u16>>,         // moved out of the Frame, uncropped, coded size
     pub width: [usize; 3], pub height: [usize; 3], pub stride: [usize; 3],
-    pub bit_depth: [u32; 2],           // luma, chroma
+    pub bit_depth: [u32; 2],           // luma, chroma (not in A2)
     /// One entry per 16x16 luma block, row-major, ceil(W/16) x ceil(H/16); None when the picture
     /// has no inter CU (every collocated block is then intra, so TMVP is unavailable).
     pub col: Option<Vec<ColMv>>,
     pub col_stride: usize,
-    booked: Booked,                    // last field: released after the buffers are freed
+    booked: RefBooked,                 // last field: released after the buffers are freed
 }
 
 /// The motion of the 4x4 block at the top-left of a 16x16 block (8.5.3.2.8 reads
@@ -99,7 +102,7 @@ measured case needs it.
 
 ### DPB entry
 
-`Decoder::dpb: Vec<Waiting>` (decoder.rs) becomes the whole DPB:
+`State::dpb: Vec<Waiting>` (decoder.rs) becomes the whole DPB, `Vec<DpbEntry>` (`refs.rs`):
 
 ```rust
 struct DpbEntry {
@@ -108,14 +111,21 @@ struct DpbEntry {
     marking: Marking,                  // Unused, ShortTerm, LongTerm (8.3.2)
     output: bool,                      // "needed for output" (PicOutputFlag and not yet bumped)
     latency: u32,                      // PicLatencyCount (C.5.2.3)
+    tag: u64,                          // the push that decoded the picture (A0)
     pic: Option<Arc<RefPic>>,          // None while the job is in flight
 }
 ```
 
-An entry is removed (C.5.2.2) when it is neither needed for output nor used for reference. The
-current picture is marked ShortTerm when it finishes (8.1.3), so every picture stays until the
-next picture's RPS has been applied. The "KNOWN DEVIATION" of design.md (fullness counts only the
-pictures waiting for output) goes away with A2: fullness counts every entry.
+An entry is removed (C.5.2.2) when it is neither needed for output nor used for reference
+(`prune`: after the RPS of a picture and after every bump). The current picture is added when it
+finishes (`finish_picture`, once its job was submitted, marked ShortTerm, 8.1.3), so every picture
+stays until the next picture's RPS has been applied. A bumped picture that is still a reference
+stays with `output` false. Reorder and latency count the entries waiting for output; fullness
+counts every entry. The "KNOWN DEVIATION" of design.md (fullness counted only the pictures
+waiting for output) is gone. The end of the stream (`flush`, also EOB and `recover`) outputs
+every waiting picture and then marks every entry Unused: the next picture is an IRAP with
+NoRaslOutputFlag = 1, which does that itself (8.3.2), so nothing observable changes, and an idle
+decoder holds no planes.
 
 DPB size: `sps_max_dec_pic_buffering_minus1[HighestTid] + 1` (at most 16: the SPS parse bounds
 the value by 15), HighestTid = `sps_max_sub_layers_minus1` as today. The rules that keep the
@@ -126,9 +136,12 @@ entry count within it:
   `sps_max_dec_pic_buffering_minus1`, else `InvalidData("reference picture set larger than the
   DPB")`. Checked in the A1 slice parse before the long-term entries are stored, so it also
   keeps them within `lt: [LtEntry; 32]` (each count alone allows 32, the sum 64).
-- C.5.2.2: before the current picture is decoded, bump while the DPB is full; when it is full and
-  no entry is waiting for output (all are references), `InvalidData("DPB overflow")`. The loop
-  always ends: each bump removes one waiting entry.
+- C.5.2.2 (`bump_before`): before the current picture is decoded (after its RPS), bump while the
+  reorder, latency or fullness condition holds; when it holds and no entry is waiting for output
+  (all are references), `InvalidData("DPB overflow")`. The loop ends because each bump clears the
+  output flag of one entry (a bumped reference stays in the DPB). After the RPS the error cannot
+  happen for a stream the A1 check accepts (each RPS entry matches at most one entry, and the set
+  fits `sps_max_dec_pic_buffering_minus1` of the same SPS); it only keeps the loop from spinning.
 
 ### Per-picture state (`Frame`, `Cur`)
 
@@ -144,7 +157,11 @@ pub slice_refs: Vec<SliceRefs>, // one per slice segment record, booked by capac
 ```
 
 ```rust
-/// RefPicList0/1 of one slice (8.3.4). `slot` indexes `Cur::refs`; two entries with the same slot
+/// RefPicList0/1 of one slice (8.3.4): A2's `refs::RefLists` (per list `len`, `ticket`, `poc`,
+/// `long_term`, and `no_backward_pred`) with the tickets mapped to slots by A3. The weights
+/// (`mc::Wp::resolve`, A4, from `Pending::sh.pred_weights`) and the collocated (list, refIdx)
+/// (`sh.collocated_from_l0`, `sh.collocated_ref_idx`) stay in the slice header, which `Pending`
+/// keeps. `slot` indexes `Cur::refs`; two entries with the same slot
 /// are the same picture (deblocking compares pictures, not indexes).
 #[derive(Clone, Copy, Default)]
 pub(crate) struct SliceRefs {
@@ -152,8 +169,6 @@ pub(crate) struct SliceRefs {
     pub slot: [[u8; 16]; 2],
     pub poc: [[i32; 16]; 2],
     pub long_term: [u16; 2],           // bit i: entry i was marked long-term
-    pub weights: Option<PredWeights>,  // explicit weighted prediction (7.4.7.3), resolved
-    pub col: Option<(u8, u8)>,         // (list, refIdx) of the collocated picture
     pub no_backward_pred: bool,        // NoBackwardPredFlag (8.5.3.2.9)
 }
 ```
@@ -179,18 +194,25 @@ both fit. The current picture adds its `Frame` as today plus 11 bytes per 4x4 ce
 grids (1.4 MB at 1080p), the output pictures waiting in `done` (cropped copies, as today) and the
 slice segments.
 
-Charging: the planes are booked by `Frame::new` today. When the job ends, the plane bytes move
-from `Cur::booked` to the `RefPic`'s own `Booked` with the planes (no release and re-reserve);
-`col` is booked before it is allocated; the grids are released when `Cur` retires (unchanged
-order rules of threading.md). A `RefPic` gives its bytes back after its buffers are freed
-(`booked` is its last field). A `RefPic` the DPB removes (RPS marking, C.5.2.2) while jobs are
+Charging: the planes are booked by `Frame::new` today. When the job ends, the front end (`make_ref`,
+called when the result arrives, in `run_inline` or `collect`) moves the plane bytes, and `REF_BOX`
+(the `Arc` allocation and the outer plane list, booked with the picture's box in `finish_picture`),
+from `Cur::booked` to the `RefPic`'s own `RefBooked` with the planes (no release and re-reserve;
+the filters give the planes back at the lengths `Frame::new` booked). `col` is booked before it is
+allocated (A3); the grids are released when `Cur` retires (unchanged order rules of threading.md).
+A `RefPic` gives its bytes back after its buffers are freed (`booked` is its last field); it holds
+an `Arc<Ledger>` clone, so it can outlive a call (`Decoder::ledger` is an `Arc<Ledger>`, and `Run`
+borrows `&Arc<Ledger>`). A `RefPic` the DPB removes (RPS marking, C.5.2.2) while jobs are
 in flight (`retired < next_ticket`) is not dropped there: its `Arc` moves to
-`Decoder::dropped` with the barrier `next_ticket`, and `apply_late` drops it once every picture
+`Run::dropped` with the barrier `next_ticket`, and `apply_late` drops it once every picture
 submitted before it is retired. A serial run ran those jobs with the reference still booked, so
 an earlier release would let a parallel run succeed where the serial run hits `max_alloc` (the
-`late` rule of threading.md, applied to references). `max_alloc` too small for the DPB the
+`late` rule of threading.md, applied to references). A result that arrives after its entry was
+removed is dropped the same way (`attach`, with the barrier of its arrival, which is never earlier
+than the one of the removal). `max_alloc` too small for the DPB the
 stream needs is `Error::AllocLimit` at the allocation that does not fit; there is no up-front
-check (the ledger already gives the same answer at the same point).
+check (the ledger already gives the same answer at the same point). The entries themselves and
+`dropped` are small and not charged (`SMALL`, ledger.rs).
 
 ## Decode flow per picture
 
@@ -210,27 +232,30 @@ Front end (serial, decoder.rs), at the first slice segment of a picture (`start_
    same in every slice of the picture, and the other slices' copies are not compared.
 4. 8.3.3: generation of unavailable reference pictures is not done (see
    [Missing references](#missing-references-and-broken-streams)).
-5. C.5.2.2: remove the entries that are Unused and not waiting for output; for an IRAP with
+5. C.5.2.2: remove the entries that are Unused and not waiting for output (`prune`); for an IRAP with
    NoRaslOutputFlag = 1 and not the first picture, the NoOutputOfPriorPicsFlag handling as today;
    then bump while reorder, latency or fullness (all entries) require it.
-6. Add the DPB entry of the current picture (marking ShortTerm happens when it finishes; until
-   then it is in no reference set, so no slice of its own can reference it).
+6. The DPB entry of the current picture is added when it finishes (`finish_picture`, after its
+   job was submitted), marked ShortTerm; until then it is in no reference set, so no slice of its
+   own can reference it.
 
 At every P or B slice segment that starts a slice (`book`; a dependent segment copies the lists of
 its slice):
 
-7. Reference picture lists, 8.3.4: RefPicListTemp0 = StCurrBefore, StCurrAfter, LtCurr repeated
-   until it holds `Max(num_ref_idx_l0_active_minus1 + 1, NumPicTotalCurr)` entries; RefPicList0[i]
-   = Temp0[list_entry_l0[i]] when `ref_pic_list_modification_flag_l0`, else Temp0[i]. List 1 the
-   same from StCurrAfter, StCurrBefore, LtCurr. An entry whose POC has no DPB entry is
-   `InvalidData("missing reference picture")`; "missing" means not in the DPB, never "job not
-   finished" (the earlier pictures' jobs can still be on workers here, so their `RefPic` may not
-   exist yet). Each entry records its slot in `Cur::ref_tickets` (the DPB entry's ticket; the
-   `Arc<RefPic>` is taken at the barrier), its POC and whether it is long-term (a picture of
-   LtCurr is long-term, 8.3.4).
-8. Weighted prediction tables (7.4.7.3) resolved from `pred_weight_table`: LumaWeightLX,
-   luma_offset_lX, ChromaWeightLX, ChromaOffsetLX (with the `wpOffsetHalfRangeC = 128` clip),
-   the two log2 denominators. NoBackwardPredFlag and the collocated (list, refIdx).
+7. Reference picture lists, 8.3.4 (`refs::ref_lists` over the `Curr` sets that `apply_rps`
+   returns; A2 has unit tests only, A3 is the first caller): RefPicListTemp0 = StCurrBefore,
+   StCurrAfter, LtCurr repeated until it holds `Max(num_ref_idx_l0_active_minus1 + 1,
+   NumPicTotalCurr)` entries; RefPicList0[i] = Temp0[list_entry_l0[i]] when
+   `ref_pic_list_modification_flag_l0`, else Temp0[i]. List 1 the same from StCurrAfter,
+   StCurrBefore, LtCurr. An entry whose POC has no DPB entry is `InvalidData("missing reference
+   picture")`; "missing" means not in the DPB, never "job not finished" (the earlier pictures'
+   jobs can still be on workers here, so their `RefPic` may not exist yet). Each entry records the
+   DPB entry's ticket (A3 maps it to a slot in `Cur::ref_tickets`; the `Arc<RefPic>` is taken at
+   the barrier), its POC and whether it is long-term (a picture of LtCurr is long-term, 8.3.4).
+   `no_backward_pred` (NoBackwardPredFlag) is computed with the lists.
+8. Weighted prediction tables (7.4.7.3) resolved from `pred_weight_table`: `mc::Wp::resolve`
+   (A4, with the `wpOffsetHalfRangeC = 128` clip of ChromaOffsetLX); A2 adds no weights code. The
+   collocated (list, refIdx) are two fields of the slice header.
 
 Job (`decode_picture`, A3 to A5):
 
@@ -255,10 +280,11 @@ Job (`decode_picture`, A3 to A5):
 12. Deblocking bS, 8.7.2.4, computed when the CU is complete (below), stored in
     `edge_v`/`edge_h` as 0, 1 or 2.
 13. Deblocking (8.7.2) and SAO (8.7.3) of the whole picture, unchanged.
-14. Compress the motion field into `RefPic::col`; the hash check and then `to_picture` when
-    PicOutputFlag is 1, both unchanged (they read `frame.planes`); then move the planes into the
-    `RefPic`. The `RefPic` returns to the front end with the job's result and is stored in the
-    DPB entry.
+14. Compress the motion field into `RefPic::col` (A3); the hash check and then `to_picture` when
+    PicOutputFlag is 1, both unchanged (they read `frame.planes`). The job does not move the
+    planes: the front end does when the result arrives (`make_ref`, Memory) and stores the
+    `RefPic` in the DPB entry (`attach`, or the entry's `pic` at once for an inline job). `col`
+    will move with them (A3 puts it in `Frame`).
 
 ## Changes to the existing code paths
 
@@ -373,7 +399,7 @@ taken only at the barrier. Consequences:
 - The replay rule is unchanged: a failing job while workers exist replays the call serially.
 - Marking happens in the front end. A picture marked Unused while its own job is still in flight
   frees its `RefPic` when the result arrives, later than a serial run would. A `RefPic` removed
-  from the DPB while other jobs are in flight is held in `Decoder::dropped` until they are
+  from the DPB while other jobs are in flight is held in `Run::dropped` until they are
   retired (Memory). So memory only goes up, and the one-sided memory rule of threading.md still
   holds; A2 adds this as a fourth rule there.
 - IPPP streams decode serially (with band-parallel filters). Picture-parallel inter needs per-row
@@ -434,11 +460,13 @@ corrupt streams.
   MaxNumMergeCand 1 and 5, long-term entries from the SPS and the slice with DeltaPocMsbCycleLt
   summed (restarting at i = 0 and i = num_long_term_sps), the RPS size against the DPB, every
   range check, dependent segments copying the fields.
-- A2 `refs.rs`: RPS sets from explicit and predicted st sets, long-term with and without MSB,
-  marking transitions, IRAP clearing, list initialisation with repetition (num_ref_idx above
-  NumPicTotalCurr), list modification, missing reference at list construction only, weights
-  resolution (ChromaOffset clip). Decoder: C.5.2.2 with references (fullness counts them; overflow
-  error), latency, discard.
+- A2 `refs.rs`: RPS sets (hand-built, and from a parsed P slice header), long-term with and
+  without MSB, long-term matched before short-term, marking transitions, IRAP clearing, a missing
+  Foll entry, list initialisation with repetition (num_ref_idx above NumPicTotalCurr), list
+  modification, missing reference at list construction only (the weights resolution is A4's
+  `weights_resolve`). Decoder: `must_bump` (fullness counts every entry, reorder and latency the
+  waiting ones), `bump_before` (room, overflow), discard with a reference, `Run::dropped` and
+  `attach` against `retired`, and TRAIL_R pictures held as references with their bytes charged.
 - A3 `mv.rs` over synthetic neighbour grids: each spatial merge position and its availability
   (6.4.2, including partIdx 1 of Nx2N, nLx2N and nRx2N (A1 excluded) and of 2NxN, 2NxnU and
   2NxnD (B1 excluded), and the NxN rule), the pruning pairs, the parallel
@@ -528,16 +556,23 @@ unit tests. CI: the intra parity unchanged. Behaviour: unchanged for valid strea
 
 ### A2: RPS, marking, reference lists
 
-Contains: `src/refs.rs`; `DpbEntry` replacing `Waiting`; RPS and marking applied to every picture
-(intra pictures have RPSs too); `RefPic` with planes (no `col` yet) moved out of the finished
-frame; `Decoder::dropped` (a removed `RefPic` waits for the jobs in flight, Memory); C.5.2.2
-with references (the design.md deviation removed); list construction and weights
-per P/B slice (exercised by unit tests only, since P/B slices are still rejected). Tests: A2 unit
-tests; `tests/limits.rs` peak with references held (the test encoder gets TRAIL_R I pictures with
-an RPS naming the previous picture); `tests/threads.rs` unchanged. CI: intra parity unchanged
-(output order does not change: bumping still outputs the smallest POC; only its timing can be
-earlier). Docs: design.md decoder section, limits.md (references are charged), threading.md
-(the fourth memory rule: references removed while jobs are in flight).
+Contains: `src/refs.rs` (`DpbEntry` replacing `Waiting`, `RefPic`, `apply_rps`, `ref_lists`); RPS
+and marking applied to every picture (intra pictures have RPSs too); `RefPic` with planes (no
+`col` yet) moved out of the finished frame by the front end; `Run::dropped` (a removed `RefPic`
+waits for the jobs in flight, Memory); C.5.2.2 with references (the design.md deviation removed);
+list construction per P/B slice (exercised by unit tests only, since P/B slices are still
+rejected; the weights are A4's `mc::Wp::resolve`). Tests: A2 unit tests; `tests/limits.rs` peak
+with references held (the test encoder gets TRAIL_R I pictures with an RPS naming the previous
+picture); `tests/threads.rs` runs the memory-budget test with those pictures too, the one test
+that exercises `Run::dropped` with real workers. CI: intra parity unchanged (bumping still outputs
+the smallest POC, and only its timing can be earlier; an all-IDR stream and a stream whose
+pictures have empty sets bump exactly as before). One corner can differ: fullness now counts
+references and pictures not waiting for
+output, so a picture that an IRAP with NoOutputOfPriorPicsFlag (or a CRA after an end of
+sequence) used to discard can now be output before the IRAP, the case design.md called out. Only
+the gates G1 to G8 can tell whether a corpus stream hits it. Docs: design.md decoder section,
+limits.md (references are charged), threading.md (the fourth memory rule: references removed
+while jobs are in flight).
 
 ### A3: inter CU and PU syntax, merge, AMVP, TMVP, motion store
 
@@ -587,9 +622,10 @@ parity.md, fuzzing.md. Tests: A5 unit tests; the full corpus.
 ### Order with A0
 
 A1 touches `slice.rs`, `ps.rs` and two calls in decoder.rs, and can go in parallel with A0. A2
-rewrites the DPB that A0's pull API reads from, so A0 should merge before A2 starts; if it does
-not, A2 builds the DPB in today's per-call `Decoder` and A0 moves it. A0's "memory bounded by the
-DPB" holds with the counts above: at most 16 entries plus the current picture.
+rewrites the DPB that A0's pull API reads from, so A0 merged before A2 and A2 builds the DPB in
+A0's owned `State` (had A0 not merged, A2 would have built it in the per-call `Decoder` and A0
+would have moved it). A0's "memory bounded by the DPB" holds with the counts above: at most 16
+entries plus the current picture.
 
 ## Streaming decoder (A0)
 
@@ -680,9 +716,10 @@ impl Decoder {
   caller that never pulls gets `AllocLimit`).
 - Bound between pushes: the DPB holds at most `sps_max_num_reorder_pics` output pictures, at
   most 15 (`finish_picture` bumps above it, and ps.rs:478-479 bound it by
-  `sps_max_dec_pic_buffering_minus1` <= 15), cropped (the intra DPB keeps no frame). A push adds
+  `sps_max_dec_pic_buffering_minus1` <= 15), cropped. After A2 the DPB also keeps the reference
+  pictures, uncropped (at most 16 entries in all, each charged for its planes). A push adds
   the current picture (frame, slice segments, SAO copy, its output picture) as today. With a
-  pull after each push, memory does not grow with the stream. After A2 the entries are
+  pull after each push, memory does not grow with the stream. The entries are
   `RefPic`s, at most 16 ([Memory](#memory-and-the-limits-charge)).
 - The ready queue is `VecDeque<(u64, Picture, usize)>` (the `usize`: the bytes booked for the
   picture, released by `pull`). `to_picture` already books `2 * size_of::<Picture>()` of output
@@ -697,23 +734,24 @@ impl Decoder {
 Today's private `Decoder<'a, 'p>` borrowed the ledger, options, limits, cancel flag and output
 `Vec` for one call. A0 splits it into what lives between access units and what lives in a call:
 
-- `pub struct Decoder { ledger: Ledger, opts: Options, limits: Limits, len_size: Option<usize>,
+- `pub struct Decoder { ledger: Arc<Ledger>, opts: Options, limits: Limits, len_size: Option<usize>,
   st: State }`: `len_size` None is Annex B. There is no copy of the hvcC record: `with_hvcc`
   reads it at once.
-- `struct State` (owned, no lifetime): `store`, `dpb: Vec<Waiting>`, `done`, `order`,
+- `struct State` (owned, no lifetime): `store`, `dpb: Vec<DpbEntry>` (`Vec<Waiting>` in A0), `done`, `order`,
   `next_ticket`, `first_pic`, `after_eos`, `skip_rasl`, `prev_tid0`, `pending: SeiSet`, `ready`
   and `tag` (the tag of the push in progress). Nothing in it borrows the input: `Store` holds
   parsed `Arc<Sps>` / `Arc<Pps>`, SEI payloads and RBSPs are copies. `Waiting` and `order` carry
   the tag.
-- `struct Run<'a, 'p>`: today's `Decoder` renamed, one per push: `ledger: &'a Ledger`,
+- `struct Run<'a, 'p>`: today's `Decoder` renamed, one per push: `ledger: &'a Arc<Ledger>`,
   `opts: &'a Options`, `limits: &'a Limits`, `cancel: &'a AtomicBool`, `st: &'a mut State`,
   `out: Option<&'a mut Vec<Picture>>`, `cur`, `pool`, `pictures`, `retired`, `spent`, `late`,
+  `dropped` (A2),
   `replay`, `cancelled`. `push_with` destructures `self` (`let Decoder { ledger, opts, limits,
   st, .. } = self`) into disjoint borrows, so `Cur`, `Pending`, `Booked`, `Held` and `Job` keep
   their `'a` and every drop-order rule of threading.md as they are; method bodies change `self.x`
   to `self.st.x` for the `State` fields.
 - At the start and end of every push: `cur` is None (a push ends its access unit), no job is in
-  flight, `spent` and `late` are empty and `retired == next_ticket`. That is why those stay in
+  flight, `spent`, `late` and `dropped` are empty and `retired == next_ticket`. That is why those stay in
   `Run`, and why no picture is ever in flight between calls. `next_ticket` lives across pushes,
   so `Run::new` sets `retired = st.next_ticket`; starting it at 0 would make `release` defer
   every release into `late` and `retire` park every picture in `spent` from the second push on,
@@ -759,10 +797,10 @@ replay, as its own design.
 
 ### For A2
 
-`Decoder::dpb` and `Decoder::dropped` in the A2 text above become `State::dpb` and
-`Run::dropped`. A `RefPic` in `State` outlives a push, so its `Booked` cannot borrow the ledger:
-A2 makes `Decoder::ledger` an `Arc<Ledger>`, the booking of a `RefPic` holds a clone, and `Run`
-still borrows `&Ledger`.
+A2 as merged: `State::dpb` and `Run::dropped` (the A2 text above said `Decoder::dpb` and
+`Decoder::dropped`). A `RefPic` in `State` outlives a push, so its booking cannot borrow the
+ledger: `Decoder::ledger` is an `Arc<Ledger>`, the booking of a `RefPic` holds a clone, and `Run`
+borrows `&Arc<Ledger>` (it clones it into each `RefPic`; everything else coerces to `&Ledger`).
 
 ### Docs in the A0 PR
 
@@ -775,10 +813,11 @@ push); threading.md (the rule above); README.
 Unit (decoder.rs, with the encoder of `tests/common` included by path):
 
 - `Decoder: Send`.
-- Ledger (`ledger_is_balanced_after_every_push`): after each of four pushes and pulls, and after
-  a flush, `left()` is the same value, less than after the constructor by the stored parameter
-  sets; a failing push leaves `left()` as before it. This is the check that `Run` starts with
-  `retired = st.next_ticket`.
+- Ledger (`ledger_is_balanced_after_every_push`): after each of four pushes and pulls `left()` is
+  the same value, less than after the constructor by the stored parameter sets (and, from A2, the
+  one reference picture the DPB keeps); a failing push leaves `left()` as before it; after a flush
+  the reference picture is gone and `left()` is higher by its planes and `REF_BOX`. This is the
+  check that `Run` starts with `retired = st.next_ticket`.
 
 Integration (new `tests/stream.rs` on the `tests/common` streams; `tests/common/split.rs` is an
 access unit splitter for Annex B, shared by the tests, `examples/oracle.rs` and the fuzz target):

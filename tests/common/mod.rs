@@ -31,6 +31,10 @@ pub struct Spec {
     pub big_sps: bool,
     /// VPS, SPS and PPS before every picture, not only the first.
     pub repeat: bool,
+    /// The pictures after the first are TRAIL_R (type 1) I pictures with POC i, whose reference
+    /// picture set names the previous picture (delta -1, used); the slice data is that of the IDR
+    /// stream, so the samples are the same.
+    pub trail: bool,
 }
 
 /// SliceQpY of every slice.
@@ -553,16 +557,36 @@ fn pps(output_flag_present: bool) -> Vec<u8> {
     b.rbsp()
 }
 
-/// The slice segment header of an IDR picture's only slice; `output` is pic_output_flag when
-/// the PPS has output_flag_present_flag.
-fn slice_header(output: Option<bool>) -> W {
+/// The slice segment header of a picture's only slice; `output` is pic_output_flag when the PPS
+/// has output_flag_present_flag. An IDR picture when `trail` is None; else a TRAIL_R picture
+/// with POC lsb `trail` whose reference picture set is the previous picture (`big`: the SPS has
+/// 64 sets and long-term pictures).
+fn slice_header(output: Option<bool>, trail: Option<u32>, big: bool) -> W {
     let mut b = W::default();
     b.flag(true); // first_slice_segment_in_pic_flag
-    b.flag(false); // no_output_of_prior_pics_flag
+    if trail.is_none() {
+        b.flag(false); // no_output_of_prior_pics_flag
+    }
     b.ue(0); // pps id
     b.ue(2); // I
     if let Some(o) = output {
         b.flag(o);
+    }
+    if let Some(lsb) = trail {
+        b.u(8, u64::from(lsb & 0xff)); // slice_pic_order_cnt_lsb
+        b.flag(false); // short_term_ref_pic_set_sps_flag
+        if big {
+            b.flag(false); // inter_ref_pic_set_prediction_flag
+        }
+        // One negative picture, delta -1, used.
+        b.ue(1);
+        b.ue(0);
+        b.ue(0);
+        b.flag(true);
+        if big {
+            b.ue(0); // num_long_term_sps
+            b.ue(0); // num_long_term_pics
+        }
     }
     b.flag(true); // slice_sao_luma_flag
     b.flag(true); // slice_sao_chroma_flag
@@ -586,7 +610,8 @@ fn escape(p: &[u8]) -> Vec<u8> {
 }
 
 /// The Annex B stream that `s` describes: VPS, SPS and PPS (before every picture with
-/// `repeat`), then one IDR_W_RADL picture after the other, each one slice.
+/// `repeat`), then one IDR_W_RADL picture after the other (TRAIL_R after the first with `trail`),
+/// each one slice.
 pub fn stream(s: &Spec) -> Vec<u8> {
     let flagged = s.hidden > 0;
     let sets = [
@@ -603,9 +628,10 @@ pub fn stream(s: &Spec) -> Vec<u8> {
         }
         let last = i + 1 == s.pictures;
         let output = flagged.then_some(i + s.hidden < s.pictures);
-        let mut p = slice_header(output).rbsp();
+        let trail = (i > 0 && s.trail).then_some(i as u32);
+        let mut p = slice_header(output, trail, s.big_sps).rbsp();
         p.extend(slice_data(w, h, &mut rng, s.bad_last && last));
-        nals.push((19, p));
+        nals.push((if trail.is_some() { 1 } else { 19 }, p));
     }
     let mut out = Vec::new();
     for (kind, p) in nals {

@@ -570,11 +570,18 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   exceeded, or DPB fullness >= sps_max_dec_pic_buffering_minus1 + 1, bump (output the smallest
   POC). HighestTid = sps_max_sub_layers_minus1. After the picture is decoded (C.5.2.3), apply
   the latency count and the reorder/latency bumping again. At the end of the stream bump
-  everything. Pictures with pic_output_flag = 0 (or RASL skipped) are not output. All pictures
-  are intra, so no picture is kept for reference. KNOWN DEVIATION: the C.5.2.2 fullness
-  condition counts only pictures waiting for output; pictures kept only as references by a
-  later picture's RPS (8.3.2) are not counted, so the fullness bump can fire later than in the
-  spec (observable only when a later IRAP discards the DPB). EOS (type 36) does not flush: the
+  everything. Pictures with pic_output_flag = 0 (or RASL skipped) are not output. Before C.5.2.2
+  the reference picture set of the picture (8.3.2, `refs::apply_rps`) marks the pictures of the
+  DPB: an IRAP with NoRaslOutputFlag = 1 marks every picture unused, other pictures keep what
+  their short-term and long-term sets name (long-term first, with or without the MSB). A
+  picture leaves the DPB when it is unused for reference and not waiting for output, and the
+  fullness condition counts every picture of the DPB, references included. A finished picture
+  enters the DPB as a short-term reference picture and keeps its uncropped planes (`RefPic`,
+  charged) until a later set drops it; the end of the stream (and `flush`) outputs the waiting
+  pictures and marks the rest unused. When the DPB is full and nothing waits for output the
+  picture is `InvalidData("DPB overflow")`. P and B slices still return `InterSlice`, so
+  the reference lists (8.3.4, `refs::ref_lists`) are exercised by unit tests only. EOS (type 36)
+  does not flush: the
   next IRAP applies C.5.2.2 (CRA after EOS discards); EOB (37) and end of stream flush.
 - A picture is complete when the next picture starts, at EOS/EOB, or at the end of the stream.
   A picture whose CTBs are not all covered by slices → InvalidData.

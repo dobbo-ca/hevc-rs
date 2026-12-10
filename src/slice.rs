@@ -10,10 +10,6 @@ use crate::ps::{Pps, Sps, StRps, parse_st_rps};
 /// `num_negative` entries of `delta_poc` are DeltaPocS0, the next `num_positive` are DeltaPocS1;
 /// bit i of `used` is UsedByCurrPicS0 / S1 of entry i.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "read by the reference picture set code of a later step"
-)]
 pub(crate) struct Rps {
     pub num_negative: u8,
     pub num_positive: u8,
@@ -41,10 +37,6 @@ impl Rps {
 
 /// One long-term entry of the slice header (7.4.7.1).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[allow(
-    dead_code,
-    reason = "read by the reference picture set code of a later step"
-)]
 pub(crate) struct LtEntry {
     /// PocLsbLt.
     pub poc_lsb: u32,

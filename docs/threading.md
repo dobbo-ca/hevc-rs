@@ -74,7 +74,7 @@ jobs in flight have finished (the front end waits for them).
   result, so it is exact by construction. A corrupt stream pays twice, and the replay starts
   after the jobs in flight have ended (at most one picture per worker, in parallel). The memory
   check is one-sided: at every job the parallel run books at least what the serial run books
-  at the same job, so it cannot succeed where the serial run hits `max_alloc`. Three rules keep
+  at the same job, so it cannot succeed where the serial run hits `max_alloc`. Four rules keep
   this true, because a parallel run would otherwise give memory back earlier than a serial one:
   - A finished picture (`Cur`: frame, tables, slice segments, rbsp, SEI) goes back to the front
     end with its result and is dropped in ticket order (`Decoder::retire`), not when its job ends.
@@ -84,6 +84,11 @@ jobs in flight have finished (the front end waits for them).
   - The discard of the DPB (`no_output_of_prior_pics`) and a front-end error wait for the jobs
     in flight first (`Decoder::discard_all`, `Decoder::fail`), so the buffers of the failing NAL
     unit are given back after them.
+  - A reference picture (`RefPic`: the planes of a finished picture, charged until the last
+    holder drops it) that the reference picture set removes from the DPB while jobs are in flight
+    is not dropped there: it waits in `Run::dropped` with the barrier `next_ticket` and is
+    dropped once every earlier picture is retired (`Run::drop_ref`, `apply_late`). A result that
+    arrives after its entry was removed waits the same way (`Run::attach`).
   The parallel run also holds the pictures finished out of order a little longer than needed;
   that costs memory, never a different result.
 - An error in the front end (for example `InterSlice` after the intra prefix): the submitted

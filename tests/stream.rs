@@ -118,6 +118,25 @@ fn streams() -> Vec<(String, Vec<u8>)> {
             ..spec(128, 128, 4)
         }),
     ));
+    for (name, s) in [
+        (
+            "trail",
+            common::Spec {
+                trail: true,
+                ..spec(128, 96, 5)
+            },
+        ),
+        (
+            "trail hidden",
+            common::Spec {
+                trail: true,
+                hidden: 2,
+                ..spec(256, 256, 6)
+            },
+        ),
+    ] {
+        v.push((name.into(), common::stream(&s)));
+    }
     for (n, hidden) in [(3, 0), (6, 3), (6, 1)] {
         v.push((
             format!("bad last {n}/{hidden}"),
@@ -154,6 +173,27 @@ fn every_stream_gives_the_pictures_of_decode_into() {
                 check(&name, &s, &opts, threads);
             }
         }
+    }
+}
+
+/// Pictures that name the previous one in their reference picture set (TRAIL_R) decode to the
+/// samples of the same stream with IDR pictures, and each one comes out with its POC.
+#[test]
+fn trail_pictures_decode_like_idr_pictures() {
+    let opts = Options::default();
+    let idr = hevc::decode(&common::stream(&spec(128, 96, 5)), &opts, &limits(1), &NO).unwrap();
+    let trail = common::Spec {
+        trail: true,
+        ..spec(128, 96, 5)
+    };
+    let got = hevc::decode(&common::stream(&trail), &opts, &limits(1), &NO).unwrap();
+    assert_eq!(
+        got.iter().map(|p| p.poc).collect::<Vec<_>>(),
+        [0, 1, 2, 3, 4]
+    );
+    assert_eq!(idr.len(), 5);
+    for (a, b) in got.iter().zip(&idr) {
+        assert_eq!(a.planes, b.planes);
     }
 }
 
