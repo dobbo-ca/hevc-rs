@@ -2,7 +2,8 @@
 # fetch.sh <corpus.toml> <dir>: download every [[file]] of corpus.toml (a zip) into <dir>/<path>
 # once, at most 20 MB/s, check its size and sha256 (sha256 = "TODO" prints the computed sum
 # instead of failing), and extract the bitstream files (*.bit *.bin *.hevc *.265, case
-# insensitive, any depth) into <dir>/x/<path without .zip>/. A file that is already there with its
+# insensitive, any depth) into <dir>/x/<path without .zip>/, and the MD5 files (*.md5, *md5*.txt) into
+# <dir>/x/<path without .zip>/md5/ (stamp <dir>/x/<name>.md5ok). A file that is already there with its
 # stamp (<path>.ok, written after the sum matched) is not downloaded again, and an extraction with
 # its stamp (<dir>/x/<name>.ok) is not repeated, so a second run is a no-op.
 # Run it inside a BuildKit cache mount, id=hevc-rs-data, sharing=locked.
@@ -26,7 +27,7 @@ while IFS=$tab read -r path url size sum; do
     :
   else
     echo "fetch $path ($size bytes)"
-    rm -f "$f.ok" "$x.ok"
+    rm -f "$f.ok" "$x.ok" "$x.md5ok"
     # -C - resumes a .part left by an interrupted run. itu.int answers a short error page when it
     # gets many requests in a row, so a short reply is retried after a growing pause.
     try=0
@@ -57,7 +58,17 @@ while IFS=$tab read -r path url size sum; do
     # -j: flat, -o: overwrite, -C: case-insensitive patterns. Exit 11 (no match) is reported below.
     unzip -q -j -o -C "$f" '*.bit' '*.bin' '*.hevc' '*.265' -d "$x" || true
     touch "$x.ok"
+    rm -f "$x.md5ok"
   fi
-  echo "$name: $(find "$x" -type f | wc -l) bitstream files"
+  # The package's MD5 files (*.md5, *md5*.txt), into <x>/md5/: the extension keeps the oracles
+  # from reading them as streams (run.sh gate G0). Its own stamp, so a cache from before this
+  # extraction still gets it.
+  if [ ! -f "$x.md5ok" ]; then
+    rm -rf "$x/md5"
+    mkdir -p "$x/md5"
+    unzip -q -j -o -C "$f" '*.md5' '*md5*.txt' -d "$x/md5" || true
+    touch "$x.md5ok"
+  fi
+  echo "$name: $(find "$x" -path "$x/md5" -prune -o -type f -print | wc -l) bitstream files, $(find "$x/md5" -type f | wc -l) md5 files"
 done
 echo "hevc-rs-data: $(du -sh "$dir" | cut -f1) in $dir"
