@@ -358,13 +358,24 @@ fn real_pictures_same_result_for_every_thread_count() {
 fn real_pictures_same_result_across_the_memory_budget() {
     let cancel = AtomicBool::new(false);
     let opts = Options::default();
-    for trail in [false, true] {
+    // With the feature the pictures after the first may be P pictures (the barrier and the
+    // booking of the prediction grid take part in the memory rule).
+    #[cfg(not(feature = "unstable-inter"))]
+    let modes = [(false, None), (true, None)];
+    #[cfg(feature = "unstable-inter")]
+    let modes = [
+        (false, None),
+        (true, None),
+        (false, Some(common::Inter::Skip)),
+    ];
+    for (trail, inter) in modes {
         let s = common::stream(&common::Spec {
             width: 256,
             height: 256,
             pictures: 8,
             big_sps: true,
             trail,
+            inter,
             repeat: true,
             ..Default::default()
         });

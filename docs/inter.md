@@ -60,7 +60,7 @@ Not supported (non-goals):
 A picture enters the DPB when it finishes (`finish_picture`, after its job was submitted: a picture
 whose inline job fails never enters) and holds, once its job has finished (A2 builds `planes`,
 the sizes and `booked`; `bit_depth` is not needed, `mc::Blk` takes the depths of the current SPS, and
-`col` comes with A3):
+`col` comes with A3b):
 
 ```rust
 /// A decoded picture kept for reference: the final samples (after deblocking and SAO) and the
@@ -158,7 +158,7 @@ pub slice_refs: Vec<SliceRefs>, // one per slice segment record, booked by capac
 
 ```rust
 /// RefPicList0/1 of one slice (8.3.4): A2's `refs::RefLists` (per list `len`, `ticket`, `poc`,
-/// `long_term`, and `no_backward_pred`) with the tickets mapped to slots by A3. The weights
+/// `long_term`, and `no_backward_pred`) with the tickets mapped to slots by A3b. The weights
 /// (`mc::Wp::resolve`, A4, from `Pending::sh.pred_weights`) and the collocated (list, refIdx)
 /// (`sh.collocated_from_l0`, `sh.collocated_ref_idx`) stay in the slice header, which `Pending`
 /// keeps. `slot` indexes `Cur::refs`; two entries with the same slot
@@ -199,7 +199,7 @@ called when the result arrives, in `run_inline` or `collect`) moves the plane by
 (the `Arc` allocation and the outer plane list, booked with the picture's box in `finish_picture`),
 from `Cur::booked` to the `RefPic`'s own `RefBooked` with the planes (no release and re-reserve;
 the filters give the planes back at the lengths `Frame::new` booked). `col` is booked before it is
-allocated (A3); the grids are released when `Cur` retires (unchanged order rules of threading.md).
+allocated (A3b); the grids are released when `Cur` retires (unchanged order rules of threading.md).
 A `RefPic` gives its bytes back after its buffers are freed (`booked` is its last field); it holds
 an `Arc<Ledger>` clone, so it can outlive a call (`Decoder::ledger` is an `Arc<Ledger>`, and `Run`
 borrows `&Arc<Ledger>`). A `RefPic` the DPB removes (RPS marking, C.5.2.2) while jobs are
@@ -243,21 +243,21 @@ At every P or B slice segment that starts a slice (`book`; a dependent segment c
 its slice):
 
 7. Reference picture lists, 8.3.4 (`refs::ref_lists` over the `Curr` sets that `apply_rps`
-   returns; A2 has unit tests only, A3 is the first caller): RefPicListTemp0 = StCurrBefore,
+   returns; A2 has unit tests only, A3b is the first caller): RefPicListTemp0 = StCurrBefore,
    StCurrAfter, LtCurr repeated until it holds `Max(num_ref_idx_l0_active_minus1 + 1,
    NumPicTotalCurr)` entries; RefPicList0[i] = Temp0[list_entry_l0[i]] when
    `ref_pic_list_modification_flag_l0`, else Temp0[i]. List 1 the same from StCurrAfter,
    StCurrBefore, LtCurr. An entry whose POC has no DPB entry is `InvalidData("missing reference
    picture")`; "missing" means not in the DPB, never "job not finished" (the earlier pictures'
    jobs can still be on workers here, so their `RefPic` may not exist yet). Each entry records the
-   DPB entry's ticket (A3 maps it to a slot in `Cur::ref_tickets`; the `Arc<RefPic>` is taken at
+   DPB entry's ticket (A3b maps it to a slot in `Cur::ref_tickets`; the `Arc<RefPic>` is taken at
    the barrier), its POC and whether it is long-term (a picture of LtCurr is long-term, 8.3.4).
    `no_backward_pred` (NoBackwardPredFlag) is computed with the lists.
 8. Weighted prediction tables (7.4.7.3) resolved from `pred_weight_table`: `mc::Wp::resolve`
    (A4, with the `wpOffsetHalfRangeC = 128` clip of ChromaOffsetLX); A2 adds no weights code. The
    collocated (list, refIdx) are two fields of the slice header.
 
-Job (`decode_picture`, A3 to A5):
+Job (`decode_picture`, A3a to A5):
 
 9. CTU loop as today; a CU of a P or B slice reads `cu_skip_flag`, `pred_mode_flag`, the inter
    `part_mode` and up to four `prediction_unit`s (7.3.8.5, 7.3.8.6), then the transform tree with
@@ -280,30 +280,30 @@ Job (`decode_picture`, A3 to A5):
 12. Deblocking bS, 8.7.2.4, computed when the CU is complete (below), stored in
     `edge_v`/`edge_h` as 0, 1 or 2.
 13. Deblocking (8.7.2) and SAO (8.7.3) of the whole picture, unchanged.
-14. Compress the motion field into `RefPic::col` (A3); the hash check and then `to_picture` when
+14. Compress the motion field into `RefPic::col` (A3b); the hash check and then `to_picture` when
     PicOutputFlag is 1, both unchanged (they read `frame.planes`). The job does not move the
     planes: the front end does when the result arrives (`make_ref`, Memory) and stores the
     `RefPic` in the DPB entry (`attach`, or the entry's `pic` at once for an inline job). `col`
-    will move with them (A3 puts it in `Frame`).
+    will move with them (A3b puts it in `Frame`).
 
 ## Changes to the existing code paths
 
 - `slice.rs` (A1): the P/B fields (below). `parse` no longer returns `InterSlice`.
 - `ps.rs` (A1): keep `num_ref_idx_l0/l1_default_active_minus1` (parsed and dropped today,
   ps.rs:712). `StRps` already carries DeltaPocS0/S1 and the used flags.
-- `cabac.rs` (A3): `Contexts::init(slice_qp_y, init_type)` with the initType 1 and 2 columns of
+- `cabac.rs` (A3a): `Contexts::init(slice_qp_y, init_type)` with the initType 1 and 2 columns of
   Tables 9-5 to 9-37 (initType = 0 for I; P: `cabac_init_flag ? 2 : 1`; B: `cabac_init_flag ? 1 :
   2`), and the new contexts: `cu_skip_flag` [3], `pred_mode_flag`, `part_mode` [4] (bin 0, bin 1,
   bin 2 at the minimum CB size, bin 2 with AMP), `merge_flag`, `merge_idx`, `inter_pred_idc` [5],
   `ref_idx` [2], `mvp_flag`, `rqt_root_cbf`, `abs_mvd_greater0_flag`, `abs_mvd_greater1_flag`.
   The WPP and dependent-slice context stores copy the whole `Contexts`, so they need no change.
-- `ctu.rs` (A3): `coding_unit` gains the inter branch; `quadtree`, the QP derivation, SAO syntax,
+- `ctu.rs` (A3a): `coding_unit` gains the inter branch; `quadtree`, the QP derivation, SAO syntax,
   PCM and the intra branch stay. In a P/B slice an intra CU parses `part_mode` with the intra
   binarization as today. A skipped CU has no transform tree; its QpY is still written (8.6.1).
-- `transform_tree` (A3): MaxTrafoDepth = `max_transform_hierarchy_depth_inter` for an inter CU;
+- `transform_tree` (A3a): MaxTrafoDepth = `max_transform_hierarchy_depth_inter` for an inter CU;
   interSplitFlag = 1 when that is 0, the CU is inter, PartMode != PART_2Nx2N and trafoDepth = 0;
   `cbf_luma` is inferred 1 when the CU is inter, trafoDepth = 0 and neither chroma cbf is set.
-- `block` (A3): for an inter CU no intra prediction is made (the samples already hold the inter
+- `block` (A3a): for an inter CU no intra prediction is made (the samples already hold the inter
   prediction), scanIdx is 0, the 4x4 luma transform is the DCT (no DST), and the scaling matrix
   is `matrixId = 3 + cIdx` (sizeId 3: the inter luma matrix, stored at 3 in this crate's layout).
   `reconstruct` adds the residual to the frame samples as today.
@@ -324,7 +324,7 @@ Job (`decode_picture`, A3 to A5):
   has no special CIP substitution). docs/safety.md, "the gather does not read it", changes.
 - `deblock.rs`, `sao.rs`, `residual.rs`, `transform.rs`, `crop.rs`, `sei.rs`: no change beyond
   comments.
-- New files: `src/refs.rs` (A2: RPS, marking, lists, weights), `src/mv.rs` (A3: merge, AMVP,
+- New files: `src/refs.rs` (A2: RPS, marking, lists, weights), `src/mv.rs` (A3b: merge, AMVP,
   TMVP, compression), `src/mc.rs` (A4: interpolation, weighted prediction, reference fetch).
 
 ### Slice header fields (A1)
@@ -382,7 +382,8 @@ Today pictures are decoded in parallel because intra pictures share no samples
 (deblocked, SAO-filtered) samples and the motion field of its references, so it cannot start
 before they are complete.
 
-The rule for now: a picture that holds a P or B slice is a barrier. When its job is submitted
+The rule for now (A3a builds the wait and the inline run; A3b adds the `Cur::refs` step): a picture
+that holds a P or B slice is a barrier. When its job is submitted
 the front end waits for every job in flight (`collect(true)` until `inflight` is 0; their
 `RefPic`s come back with their results), resolves `Cur::refs` from `Cur::ref_tickets` (a
 reference whose job failed has no `RefPic`; the call replays serially, as for any job error),
@@ -442,7 +443,7 @@ loop, so for valid streams the error, its order, `intra_prefix` and the "first f
 spawns no worker" behaviour are unchanged. Raising it in the CTU loop instead would make it a job
 error: with workers running, the call would replay serially and decode the intra pictures twice.
 
-From A3 a cargo feature `unstable-inter` (not default, not documented as API) removes that one
+From A3a a cargo feature `unstable-inter` (not default, not documented as API) removes that one
 check, so CI can decode inter streams before they are correct. A5 deletes the feature and the
 check. One known change in A1: a P or B slice whose header is malformed after `slice_type` gives
 `InvalidData` instead of `InterSlice` (the parity token `invalid` instead of `inter`), only for
@@ -467,7 +468,7 @@ corrupt streams.
   `weights_resolve`). Decoder: `must_bump` (fullness counts every entry, reorder and latency the
   waiting ones), `bump_before` (room, overflow), discard with a reference, `Run::dropped` and
   `attach` against `retired`, and TRAIL_R pictures held as references with their bytes charged.
-- A3 `mv.rs` over synthetic neighbour grids: each spatial merge position and its availability
+- A3b `mv.rs` over synthetic neighbour grids: each spatial merge position and its availability
   (6.4.2, including partIdx 1 of Nx2N, nLx2N and nRx2N (A1 excluded) and of 2NxN, 2NxnU and
   2NxnD (B1 excluded), and the NxN rule), the pruning pairs, the parallel
   merge level, singleMCLFlag at 8x8, the combined bi-predictive order table for 1 to 4 inputs,
@@ -478,7 +479,8 @@ corrupt streams.
   case), NoBackwardPredFlag 0 and 1 with a bi-predicted collocated block and both values of
   `collocated_from_l0_flag`, scaling (td/tb clip, negative
   distances, the rounding of negative products, the clip to i16); MVD wrap at +-2^15;
-  compression. CABAC: the new binarizations (part_mode with and without AMP at and above the
+  compression.
+- A3a CABAC: the new binarizations (part_mode with and without AMP at and above the
   minimum size, inter_pred_idc at nPbW + nPbH = 12, abs_mvd_minus2 EG1, merge_idx TR) through the
   9.3.5 informative encoder, as the `cabac` tests do; spot values of the initType 1 and 2 tables.
 - A4 `mc.rs`: every fractional position of luma (16) and chroma (64) against a naive evaluation of
@@ -491,9 +493,12 @@ corrupt streams.
 
 ### Integration tests (synthetic, no fixture files)
 
-`tests/common` (the test encoder) grows a P picture mode in A3: TRAIL_R pictures with one
-short-term reference, every CU `cu_skip_flag` = 1, `merge_idx` 0 and TMVP off, so each P picture
-must equal its reference exactly (once A4 lands); in A4 a mode with AMVP CUs and fixed MVDs
+`tests/common` (the test encoder) grows two P picture modes in A3a: `Skip`, TRAIL_R pictures with
+one short-term reference, every CU `cu_skip_flag` = 1, a random `merge_idx` and TMVP off, so each
+P picture must equal its reference exactly (once A4 lands); and `Amvp`, P and B pictures of
+random skipped, intra and inter CUs (every part mode with AMP, merge and AMVP PUs, residuals)
+that check only that the syntax parses (the samples are a placeholder). In A4 a mode with AMVP
+CUs and fixed MVDs
 (including MVs far outside the picture), whose expected output the test computes with a naive
 clamped copy. These give `tests/threads.rs` (barrier: 1, 2, 4, 8 threads equal) and
 `tests/limits.rs` (heap peak against `max_alloc` with a full DPB; `AllocLimit` when the DPB does
@@ -509,7 +514,7 @@ stream (the streams with P or B slices), so the real coverage is listed, not ass
 |---|---|
 | A1 header | every stream with P/B slices; RPLM_A/B (list modification), WP_A/B_Toshiba, WP_A_MAIN10, WP_MAIN10_B (weight tables), LTRPSPS_A, RPS_A to RPS_F, TMVP_A_MS, MVDL1ZERO_A, CAINIT_A to CAINIT_H, PMERGE_A to PMERGE_E |
 | A2 references | RPS_A to RPS_F, LTRPSPS_A, POC_A, NUT_A, RAP_A/B (CRA, skipped RASL), BUMPING_A, NoOutPrior_A/B, OPFLAG_A to OPFLAG_C, TSCL_A/B, RPLM_A/B |
-| A3 syntax, MVs | MERGE_A to MERGE_G, PMERGE_A to PMERGE_E, AMVP_A to AMVP_C, TMVP_A, MVDL1ZERO_A, AMP_A/B/D/E/F, CAINIT_*, MAXBINS_A to MAXBINS_C, RQT_A to RQT_G, TUSIZE_A, WPP_*, ENTP_A to ENTP_C, DSLICE_*, TILES_A/B, SLICES_A |
+| A3a syntax, A3b MVs | MERGE_A to MERGE_G, PMERGE_A to PMERGE_E, AMVP_A to AMVP_C, TMVP_A, MVDL1ZERO_A, AMP_A/B/D/E/F, CAINIT_*, MAXBINS_A to MAXBINS_C, RQT_A to RQT_G, TUSIZE_A, WPP_*, ENTP_A to ENTP_C, DSLICE_*, TILES_A/B, SLICES_A |
 | A4 prediction | MVCLIP_A, MVEDGE_A, WP_*, PICSIZE_A to PICSIZE_D, TSUNEQBD_A_MAIN10, AMVP_*, TMVP_A, every stream above |
 | A5 filters, CIP | DBLK_A to DBLK_G, DBLK_A_MAIN10, SAO_A to SAO_H, SAODBLK_A/B, DELTAQP_*, CIP_A, cip_B, CIP_C, TSKIP_A, SDH_A, LS_A/B, SLIST_A to SLIST_D, ipcm_*, STRUCT_A/B, and the whole corpus |
 
@@ -519,7 +524,7 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
 
 - A1, A2: the intra-prefix gates must not change (G1 to G8, same counts). That is the check that
   the header parse and the DPB rework changed nothing for intra pictures.
-- A3 (`unstable-inter` build, report only): the inter streams decode with no `invalid` token.
+- A3a (`unstable-inter` build, report only): the inter streams decode with no `invalid` token.
   The samples are wrong (no motion compensation yet), but a CABAC desync almost always ends in an
   error or a wrong end of slice, so this checks the syntax.
 - A4 (report, then gate for the streams listed): full streams with `--no-filters` against dec265
@@ -535,7 +540,7 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
 
 - `annexb` (exists): `intra_prefix` now parses the whole P/B header, so A1's parser is fuzzed with
   no new target. The seeds (first 64 KiB of 20 conformance streams) already hold P/B slices.
-- `decode` and `hvcc` (exist): from A3 the fuzz crate enables `unstable-inter`; from A5 it is the
+- `decode` and `hvcc` (exist): from A3a the fuzz crate enables `unstable-inter`; from A5 it is the
   default path. Small `Limits` exercise the DPB charging; the 3-against-1 thread check covers the
   barrier.
 - `mc_tiers` (new, with the SIMD PR): one prediction block (size, fractions, bit depth, weights,
@@ -574,22 +579,57 @@ the gates G1 to G8 can tell whether a corpus stream hits it. Docs: design.md dec
 limits.md (references are charged), threading.md (the fourth memory rule: references removed
 while jobs are in flight).
 
-### A3: inter CU and PU syntax, merge, AMVP, TMVP, motion store
+### A3a: inter CU and PU syntax, CABAC initType 1 and 2, barrier, `unstable-inter`
 
-Contains: CABAC init types 1 and 2 and the inter contexts; the inter CU, PU and transform tree
-syntax; inter residual parameters in `block`; `src/mv.rs`; `Frame::mv`, `pred`, `slice_refs`
-(lazy); compression into `RefPic::col`; the threading barrier and the `more` rule; the
-`unstable-inter` feature. The inter sample prediction is a placeholder (the frame keeps its
-initial mid-grey). Tests: A3 unit tests; the skip-only test encoder mode (until A4 it checks only
-that the stream parses). CI: .github/ci/Dockerfile gains `cargo clippy --locked --all-targets
---features unstable-inter -- -D warnings` and `cargo test --locked --no-fail-fast --features
-unstable-inter` (the default-feature steps stay), and a second `oracle` build with the feature
-for the report of the inter streams' error tokens (A3) and the no-filter comparison (A4). Without
-these steps the barrier and the inter paths are neither run nor linted until A5.
+A3 is two PRs. A3a parses P and B slices and decodes nothing of their motion; A3b derives the
+motion and wires in the prediction.
 
-This moves the inter transform tree from A5 into A3: CABAC cannot skip a transform tree, so no
+Contains: CABAC init types 1 and 2 with every inter context (Tables 9-5 to 9-31, `init_type`
+of eq. 9-7; Tables 9-32 to 9-37 are RExt tools that the parameter sets reject); the inter CU,
+PU, `mvd_coding` and transform tree syntax (7.3.8.5 to 7.3.8.9: `cu_skip_flag`, `pred_mode_flag`,
+`part_mode` with AMP and the NxN rule at the minimum CB size, `rqt_root_cbf`, `merge_flag`,
+`merge_idx`, `inter_pred_idc` with the nPbW + nPbH = 12 rule, `ref_idx`, `mvp_lX_flag`,
+`mvd_l1_zero_flag`); the three residual parameters of an inter TB in `block` (scanIdx 0, no DST,
+`matrixId = 3 + cIdx`); `max_transform_hierarchy_depth_inter`, interSplitFlag and the
+`cbf_luma` inference; the syntax of each PU (`PuSyntax`: merge flag and index, or inter_pred_idc,
+ref_idx, MVD and mvp flag per list) kept per CU for A3b; `Frame::pred` (bit 0 skipped, bit 1
+inter), booked at the first P or B slice of a picture; the threading barrier for pictures with a
+P or B slice (every job in flight is collected, the job runs inline; no `refs` yet, so it reads
+no reference) and the `more` rule; the `unstable-inter` feature. The inter sample prediction is a
+placeholder (the frame keeps its initial mid-grey; a residual is added to it) and the transform
+edges of an inter CU are marked with bS 2 as for intra, a skipped CU marks none (A5 replaces
+both). Tests: unit tests of each binarization and ctxInc (`ctu.rs`, through the 9.3.5
+informative encoder), of `init_type` and the table rows (`cabac.rs`, the initType 0 rows are
+pinned to the values of the intra-only decoder); the test encoder modes `Inter::Skip` and
+`Inter::Amvp` in `tests/common` (written from the spec, independent of the decoder), which
+`tests/inter.rs` decodes with the feature (equal for 1, 2 and 8 threads and pushed one access
+unit at a time) and, without it, checks that the first P picture ends the decode;
+`tests/threads.rs` and `tests/limits.rs` gain inter streams under the feature.
+
+CI: .github/ci/Dockerfile gains `cargo clippy --locked --all-targets --features unstable-inter
+-- -D warnings` and `cargo test --locked --no-fail-fast --features unstable-inter` (the
+default-feature steps stay), and a second `oracle` build with the feature in the `parity` stage.
+`tests/parity/run.sh full` runs it on each whole stream, one at a time, and reports the streams
+with an error token (`inter-errors.txt`, report only, not gated). Without the feature the
+default behaviour is unchanged: P and B slices are still `InterSlice`, and G1 to G9 do not move.
+
+What A3a cannot show: "missing reference picture" (no reference list is built) and wrong
+samples. A CABAC desync in the syntax of the conformance streams shows as an `invalid` token in
+the report.
+
+This moves the inter transform tree from A5 into A3a: CABAC cannot skip a transform tree, so no
 inter CU with a residual parses without it, and the inter reconstruction differs from the intra
 one only in three parameters at the same call site (scanIdx, DST, matrixId).
+
+### A3b: merge, AMVP, TMVP, motion store
+
+Contains: `refs::ref_lists` as its first caller at each P or B slice (`book`), `SliceRefs`,
+`Cur::ref_tickets` and `Cur::refs` (resolved at the barrier) and the "missing reference picture"
+error; `src/mv.rs` (merge candidates, AMVP, TMVP and the 8x4 bi-prediction restriction), with the
+unit tests listed under "Unit tests" for `mv.rs`; `Frame::mv` and `slice_refs`; compression of
+the motion field into `RefPic::col`; `McScratch` into `SliceState` and the wiring of `mc.rs` to
+the PU decode once A4 has landed it (until then the placeholder stays). It reads the
+`PuSyntax` that A3a stores per CU.
 
 ### A4: motion compensation and weighted prediction (scalar)
 
@@ -604,7 +644,7 @@ no-filter comparison against dec265 on whole streams.
 
 Status: `src/mc.rs` is in (scalar, 8 to 12 bits, `McScratch` holding the blocks, `Wp::resolve` for the
 weights of `PredWeightTable`). Nothing calls it yet: the module declaration carries
-`allow(dead_code)` outside tests, and A3 wires it to the PU decode (and moves `McScratch` into
+`allow(dead_code)` outside tests, and A3b wires it to the PU decode (and moves `McScratch` into
 `SliceState`). Its unit tests compare every luma and chroma fraction, the edge clamping, block
 shapes and the weighted stages with naive per-sample evaluations of the equations.
 

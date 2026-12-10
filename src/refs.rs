@@ -31,7 +31,7 @@ impl Drop for RefBooked {
 /// Its bytes stay booked until the last holder drops it.
 #[cfg_attr(
     not(test),
-    allow(dead_code, reason = "inter prediction (A3) reads the planes")
+    allow(dead_code, reason = "inter prediction (A3b) reads the planes")
 )]
 pub(crate) struct RefPic {
     pub planes: Vec<Vec<u16>>,
@@ -206,7 +206,7 @@ fn bit(i: usize) -> u64 {
 
 /// RefPicList0 or RefPicList1 of a slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "A3 reads the lists"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "A3b reads the lists"))]
 pub(crate) struct RefList {
     pub len: u8,
     pub ticket: [usize; 16],
@@ -217,7 +217,7 @@ pub(crate) struct RefList {
 
 /// The reference picture lists of one slice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(not(test), allow(dead_code, reason = "A3 reads the lists"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "A3b reads the lists"))]
 pub(crate) struct RefLists {
     pub lists: [RefList; 2],
     /// NoBackwardPredFlag (8.6.1): no picture of either list follows the current one.
@@ -228,7 +228,7 @@ pub(crate) struct RefLists {
 /// list (0 for a list the slice type does not use) and `list_entry` the modification of each list
 /// when its flag is 1. A "no reference picture" in a final list entry is
 /// `InvalidData("missing reference picture")`.
-#[cfg_attr(not(test), allow(dead_code, reason = "A3 is the first caller"))]
+#[cfg_attr(not(test), allow(dead_code, reason = "A3b is the first caller"))]
 pub(crate) fn ref_lists(
     curr: &Curr,
     num_ref_idx: [u8; 2],

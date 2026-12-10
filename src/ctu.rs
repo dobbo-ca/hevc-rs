@@ -11,7 +11,9 @@ use crate::Options;
 use crate::bits::BitReader;
 use crate::cabac::{Cabac, Contexts, Ctx};
 use crate::error::{Error, Result};
-use crate::frame::{Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, SaoParams, SliceParams};
+use crate::frame::{
+    Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_INTER, PRED_SKIP, SaoParams, SliceParams,
+};
 use crate::intra::{Scratch, predict};
 use crate::ps::Active;
 use crate::residual::{ResidualParams, residual_coding, scan_idx};
@@ -51,6 +53,34 @@ impl Default for SliceState {
     }
 }
 
+/// PartMode values (Table 7-10).
+const PART_2NX2N: u8 = 0;
+const PART_2NXN: u8 = 1;
+const PART_NX2N: u8 = 2;
+const PART_NXN: u8 = 3;
+const PART_2NXNU: u8 = 4;
+const PART_2NXND: u8 = 5;
+const PART_NLX2N: u8 = 6;
+const PART_NRX2N: u8 = 7;
+
+/// inter_pred_idc values (Table 7-11).
+const PRED_L0: u8 = 0;
+const PRED_L1: u8 = 1;
+const PRED_BI: u8 = 2;
+
+/// The motion syntax of one prediction unit (7.3.8.6), kept per CU for the motion derivation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code, reason = "the motion derivation of the next step reads it")]
+struct PuSyntax {
+    merge: bool,
+    merge_idx: u8,
+    inter_pred_idc: u8,
+    ref_idx: [u8; 2],
+    mvp: [bool; 2],
+    /// MvdL0 and MvdL1, (x, y) each.
+    mvd: [[i16; 2]; 2],
+}
+
 /// A transform tree node: location, parent location (base), size, depth, blkIdx.
 #[derive(Clone, Copy)]
 struct Tt {
@@ -71,6 +101,13 @@ struct Cu {
     bypass: bool,
     /// IntraSplitFlag (PART_NxN).
     nxn: bool,
+    /// CuPredMode is MODE_INTER (cu_skip_flag 1 or pred_mode_flag 0).
+    inter: bool,
+    /// PartMode.
+    part: u8,
+    /// The syntax of each prediction unit of an inter CU, in order.
+    #[allow(dead_code, reason = "the motion derivation of the next step reads it")]
+    pus: [PuSyntax; 4],
     max_depth: u32,
     /// IntraPredModeC (ChromaArrayType 1).
     chroma_mode: u32,
@@ -87,6 +124,9 @@ struct Dec<'a, 'b> {
     st: &'a mut SliceState,
     cabac: Cabac<'b>,
     ctx: Contexts,
+    sh: &'a SliceHeader,
+    /// initType of the slice (eq. 9-7).
+    init_type: u8,
     sp: SliceParams,
     slice_idx: u32,
     chroma: bool,
@@ -143,6 +183,183 @@ fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
     if m == luma { 34 } else { m }
 }
 
+/// The prediction blocks (dx, dy, width, height) of a CU of side `n` and how many there are
+/// (7.3.8.5, Table 7-10).
+fn pu_rects(part: u8, n: usize) -> ([(usize, usize, usize, usize); 4], usize) {
+    let (h, q) = (n / 2, n / 4);
+    let z = (0, 0, 0, 0);
+    match part {
+        PART_2NXN => ([(0, 0, n, h), (0, h, n, h), z, z], 2),
+        PART_NX2N => ([(0, 0, h, n), (h, 0, h, n), z, z], 2),
+        PART_NXN => ([(0, 0, h, h), (h, 0, h, h), (0, h, h, h), (h, h, h, h)], 4),
+        PART_2NXNU => ([(0, 0, n, q), (0, q, n, n - q), z, z], 2),
+        PART_2NXND => ([(0, 0, n, n - q), (0, n - q, n, q), z, z], 2),
+        PART_NLX2N => ([(0, 0, q, n), (q, 0, n - q, n), z, z], 2),
+        PART_NRX2N => ([(0, 0, n - q, n), (n - q, 0, q, n), z, z], 2),
+        _ => ([(0, 0, n, n), z, z, z], 1),
+    }
+}
+
+/// part_mode of an inter CU that is not skipped (Table 9-43 binarization, Table 9-48 ctxInc):
+/// bin 0 and 1 use contexts 0 and 1; bin 2 uses context 2 at the minimum CB size and context 3
+/// for the AMP bin; the last AMP bin is bypass.
+fn inter_part_mode(
+    c: &mut Cabac,
+    ctx: &mut Contexts,
+    log2: u32,
+    min_cb: u32,
+    amp: bool,
+) -> Result<u8> {
+    if c.decode(ctx_at(&mut ctx.part_mode, 0)?)? {
+        return Ok(PART_2NX2N);
+    }
+    // Bin 1: 1 is the horizontal family (2NxN, 2NxnU, 2NxnD), 0 the vertical one.
+    let horizontal = c.decode(ctx_at(&mut ctx.part_mode, 1)?)?;
+    let (plain, other) = if horizontal {
+        (PART_2NXN, PART_2NXN)
+    } else {
+        (PART_NX2N, PART_NXN)
+    };
+    if log2 == min_cb {
+        // 2NxN "01"; Nx2N "001" ("00" at 8x8, which has no inter NxN); NxN "000".
+        if horizontal || log2 == 3 {
+            return Ok(plain);
+        }
+        let bin = c.decode(ctx_at(&mut ctx.part_mode, 2)?)?;
+        return Ok(if bin { plain } else { other });
+    }
+    if !amp || c.decode(ctx_at(&mut ctx.part_mode, 3)?)? {
+        return Ok(plain);
+    }
+    Ok(match (horizontal, c.bypass()?) {
+        (true, false) => PART_2NXNU,
+        (true, true) => PART_2NXND,
+        (false, false) => PART_NLX2N,
+        (false, true) => PART_NRX2N,
+    })
+}
+
+/// merge_idx: TR with cMax MaxNumMergeCand - 1, the first bin context coded and the rest
+/// bypass; not present for a single candidate.
+fn merge_idx(c: &mut Cabac, ctx: &mut Contexts, max_num_merge_cand: u8) -> Result<u8> {
+    let c_max = max_num_merge_cand.saturating_sub(1);
+    if c_max == 0 || !c.decode(&mut ctx.merge_idx)? {
+        return Ok(0);
+    }
+    let mut v = 1;
+    while v < c_max && c.bypass()? {
+        v += 1;
+    }
+    Ok(v)
+}
+
+/// inter_pred_idc of a B slice (Table 9-46): "1" is PRED_BI when nPbW + nPbH is not 12 (bin 0,
+/// ctxInc CtDepth); the last bin (ctxInc 4) is 0 for PRED_L0 and 1 for PRED_L1.
+fn inter_pred_idc(c: &mut Cabac, ctx: &mut Contexts, w_plus_h: usize, ct_depth: u32) -> Result<u8> {
+    if w_plus_h != 12 && c.decode(ctx_at(&mut ctx.inter_pred_idc, ct_depth as usize)?)? {
+        return Ok(PRED_BI);
+    }
+    Ok(if c.decode(ctx_at(&mut ctx.inter_pred_idc, 4)?)? {
+        PRED_L1
+    } else {
+        PRED_L0
+    })
+}
+
+/// ref_idx_l0 / ref_idx_l1: TR with cMax `active` - 1; bins 0 and 1 context coded (ctxInc 0 and
+/// 1), the rest bypass; not present for a single active reference.
+fn ref_idx(c: &mut Cabac, ctx: &mut Contexts, active: u8) -> Result<u8> {
+    let c_max = active.saturating_sub(1);
+    let mut v = 0u8;
+    while v < c_max {
+        let bin = if v < 2 {
+            c.decode(ctx_at(&mut ctx.ref_idx, usize::from(v))?)?
+        } else {
+            c.bypass()?
+        };
+        if !bin {
+            break;
+        }
+        v += 1;
+    }
+    Ok(v)
+}
+
+/// mvd_coding (7.3.8.9): the two greater0 flags, the two greater1 flags, then per component
+/// abs_mvd_minus2 (EG1, bypass) and the sign (bypass). The value must fit 16 bits (7.4.9.9).
+fn mvd_coding(c: &mut Cabac, ctx: &mut Contexts) -> Result<[i16; 2]> {
+    let g0 = [
+        c.decode(&mut ctx.abs_mvd_greater0)?,
+        c.decode(&mut ctx.abs_mvd_greater0)?,
+    ];
+    let mut g1 = [false; 2];
+    for (one, &nonzero) in g1.iter_mut().zip(&g0) {
+        if nonzero {
+            *one = c.decode(&mut ctx.abs_mvd_greater1)?;
+        }
+    }
+    let mut mvd = [0i16; 2];
+    for ((out, &nonzero), &greater) in mvd.iter_mut().zip(&g0).zip(&g1) {
+        if !nonzero {
+            continue;
+        }
+        let mut abs = 1i64;
+        if greater {
+            // EG1: p ones, a zero, then p + 1 bits; at most 14 ones keep abs within 2^15.
+            let p = c
+                .bypass_ones(14)?
+                .ok_or(Error::InvalidData("abs_mvd_minus2 too long"))?;
+            let k = p + 1;
+            abs = 2 + (1i64 << k) - 2 + i64::from(c.bypass_bits(k)?);
+        }
+        let v = if c.bypass()? { -abs } else { abs };
+        *out = i16::try_from(v).map_err(|_| Error::InvalidData("MvdLX out of range"))?;
+    }
+    Ok(mvd)
+}
+
+/// prediction_unit (7.3.8.6) of a CU at CtDepth `ct_depth` with `w_plus_h` = nPbW + nPbH.
+fn prediction_unit(
+    c: &mut Cabac,
+    ctx: &mut Contexts,
+    sh: &SliceHeader,
+    w_plus_h: usize,
+    ct_depth: u32,
+    skip: bool,
+) -> Result<PuSyntax> {
+    if skip || c.decode(&mut ctx.merge_flag)? {
+        return Ok(PuSyntax {
+            merge: true,
+            merge_idx: merge_idx(c, ctx, sh.max_num_merge_cand)?,
+            ..PuSyntax::default()
+        });
+    }
+    let idc = if sh.slice_type == 0 {
+        inter_pred_idc(c, ctx, w_plus_h, ct_depth)?
+    } else {
+        PRED_L0
+    };
+    let mut pu = PuSyntax {
+        inter_pred_idc: idc,
+        ..PuSyntax::default()
+    };
+    let [active0, active1] = sh.num_ref_idx;
+    if idc != PRED_L1 {
+        pu.ref_idx[0] = ref_idx(c, ctx, active0)?;
+        pu.mvd[0] = mvd_coding(c, ctx)?;
+        pu.mvp[0] = c.decode(&mut ctx.mvp_flag)?;
+    }
+    if idc != PRED_L0 {
+        pu.ref_idx[1] = ref_idx(c, ctx, active1)?;
+        // MvdL1 is 0 and not coded for bi-prediction with mvd_l1_zero_flag; mvp_l1_flag is.
+        if !(sh.mvd_l1_zero && idc == PRED_BI) {
+            pu.mvd[1] = mvd_coding(c, ctx)?;
+        }
+        pu.mvp[1] = c.decode(&mut ctx.mvp_flag)?;
+    }
+    Ok(pu)
+}
+
 /// 7.3.8.1 slice_segment_data for the slice segment whose record is `frame.slices[slice_idx]`.
 /// `rbsp` is the unescaped slice segment NAL payload (the header is `hdr`, data starts at
 /// `hdr.data_offset`).
@@ -170,12 +387,15 @@ pub(crate) fn decode_slice_segment(
         .rs_to_ts
         .get(hdr.segment_address as usize)
         .ok_or(Error::InvalidData("slice_segment_address"))? as usize;
+    let init_type = crate::cabac::init_type(hdr.slice_type, hdr.cabac_init);
     let mut d = Dec {
         frame,
         act,
         st,
         cabac,
-        ctx: Contexts::init(sp.qp_y),
+        ctx: Contexts::init(sp.qp_y, init_type),
+        sh: hdr,
+        init_type,
         sp,
         slice_idx: u32::from(slice_idx),
         chroma: act.sps.chroma_format_idc != 0,
@@ -267,7 +487,7 @@ impl Dec<'_, '_> {
                         .get(rs - 1)
                         .and_then(|&t| act.tile_id.get(t as usize)));
         if first_in_tile {
-            self.ctx = Contexts::init(self.sp.qp_y);
+            self.ctx = Contexts::init(self.sp.qp_y, self.init_type);
             self.st.prev_qp = self.sp.qp_y;
         } else if row_start {
             let cs = self.sps().ctb_size_y as i32;
@@ -281,7 +501,7 @@ impl Dec<'_, '_> {
                     .clone()
                     .ok_or(Error::InvalidData("missing WPP contexts"))?
             } else {
-                Contexts::init(self.sp.qp_y)
+                Contexts::init(self.sp.qp_y, self.init_type)
             };
             self.st.prev_qp = self.sp.qp_y;
         } else if first_in_seg {
@@ -292,7 +512,7 @@ impl Dec<'_, '_> {
                     .clone()
                     .ok_or(Error::InvalidData("missing dependent slice contexts"))?;
             } else {
-                self.ctx = Contexts::init(self.sp.qp_y);
+                self.ctx = Contexts::init(self.sp.qp_y, self.init_type);
                 self.st.prev_qp = self.sp.qp_y;
             }
         }
@@ -535,17 +755,48 @@ impl Dec<'_, '_> {
         Ok(())
     }
 
-    /// 7.3.8.5 coding_unit (intra only).
+    /// cu_skip_flag with the ctxInc of 9.3.4.2.2: the left and above blocks that are available
+    /// and skipped.
+    fn cu_skip_flag(&mut self, x0: usize, y0: usize) -> Result<bool> {
+        let (xi, yi) = (x0 as i32, y0 as i32);
+        let cond = |s: &Self, xn: i32, yn: i32| {
+            s.frame.available(s.act, xi, yi, xn, yn)
+                && s.frame
+                    .pred_at(xn as usize, yn as usize)
+                    .is_some_and(|p| p & PRED_SKIP != 0)
+        };
+        let inc = usize::from(cond(self, xi - 1, yi)) + usize::from(cond(self, xi, yi - 1));
+        let c = ctx_at(&mut self.ctx.cu_skip_flag, inc)?;
+        self.cabac.decode(c)
+    }
+
+    /// 7.3.8.5 coding_unit.
     fn coding_unit(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) -> Result<()> {
         let n = 1usize << log2;
         let bypass = self.act.pps.transquant_bypass_enabled
             && self.cabac.decode(&mut self.ctx.cu_transquant_bypass_flag)?;
-        // part_mode: bin 1 is PART_2Nx2N, 0 is PART_NxN (only at the minimum CB size).
-        let nxn =
-            log2 == self.sps().min_cb_log2_size_y && !self.cabac.decode(&mut self.ctx.part_mode)?;
+        let inter_slice = self.sh.slice_type != 2;
+        let skip = inter_slice && self.cu_skip_flag(x0, y0)?;
+        // pred_mode_flag 1 is MODE_INTRA.
+        let inter = skip || (inter_slice && !self.cabac.decode(&mut self.ctx.pred_mode_flag)?);
+        let min_cb = self.sps().min_cb_log2_size_y;
+        let amp = self.sps().amp_enabled;
+        let part = if inter {
+            if skip {
+                PART_2NX2N
+            } else {
+                inter_part_mode(&mut self.cabac, &mut self.ctx, log2, min_cb, amp)?
+            }
+        } else if log2 == min_cb && !self.cabac.decode(ctx_at(&mut self.ctx.part_mode, 0)?)? {
+            // Intra part_mode: bin 1 is PART_2Nx2N, 0 is PART_NxN (only at the minimum CB size).
+            PART_NXN
+        } else {
+            PART_2NX2N
+        };
+        let nxn = !inter && part == PART_NXN;
         let pcm_cfg = self.sps().pcm;
         let pcm = match pcm_cfg {
-            Some(p) if !nxn && (p.log2_min_size..=p.log2_max_size).contains(&log2) => {
+            Some(p) if !inter && !nxn && (p.log2_min_size..=p.log2_max_size).contains(&log2) => {
                 self.cabac.terminate()?
             }
             _ => false,
@@ -556,7 +807,14 @@ impl Dec<'_, '_> {
             y0,
             bypass,
             nxn,
-            max_depth: self.sps().max_transform_hierarchy_depth_intra + u32::from(nxn),
+            inter,
+            part,
+            pus: [PuSyntax::default(); 4],
+            max_depth: if inter {
+                self.sps().max_transform_hierarchy_depth_inter
+            } else {
+                self.sps().max_transform_hierarchy_depth_intra + u32::from(nxn)
+            },
             chroma_mode: 0,
             filter_left,
             filter_top,
@@ -564,7 +822,15 @@ impl Dec<'_, '_> {
         };
         self.frame.fill_ct_depth(x0, y0, n, n, depth as u8)?;
         let mut nf = if bypass { NO_FILTER_BYPASS } else { 0 };
-        if pcm {
+        if inter {
+            let flags = if skip {
+                PRED_INTER | PRED_SKIP
+            } else {
+                PRED_INTER
+            };
+            self.frame.fill_pred(x0, y0, n, n, flags)?;
+            self.inter_cu(x0, y0, log2, depth, skip)?;
+        } else if pcm {
             // 7.3.8.7 pcm_sample after pcm_alignment_zero_bit, then 9.3.2.6 re-initialisation.
             align_zero(self.cabac.reader())?;
             self.pcm_samples(x0, y0, log2)?;
@@ -597,6 +863,42 @@ impl Dec<'_, '_> {
         let qp = i8::try_from(self.cu.qp_y).map_err(|_| Error::InvalidData("QpY"))?;
         self.frame.fill_qp_y(x0, y0, n, n, qp)?;
         self.st.prev_qp = self.cu.qp_y;
+        Ok(())
+    }
+
+    /// The rest of an inter coding_unit (7.3.8.5) after part_mode: the prediction units, then
+    /// rqt_root_cbf and the transform tree. The samples stay as they are (mid-grey) until the
+    /// motion compensation is wired in.
+    fn inter_cu(&mut self, x0: usize, y0: usize, log2: u32, depth: u32, skip: bool) -> Result<()> {
+        let (rects, count) = pu_rects(self.cu.part, 1usize << log2);
+        let mut pus = [PuSyntax::default(); 4];
+        for (pu, &(_, _, w, h)) in pus.iter_mut().zip(&rects).take(count) {
+            *pu = prediction_unit(&mut self.cabac, &mut self.ctx, self.sh, w + h, depth, skip)?;
+        }
+        self.cu.pus = pus;
+        let [first, ..] = pus;
+        // rqt_root_cbf is inferred 1 for 2Nx2N with merge_flag; a skipped CU has no residual.
+        let root = if skip {
+            false
+        } else if self.cu.part == PART_2NX2N && first.merge {
+            true
+        } else {
+            self.cabac.decode(&mut self.ctx.rqt_root_cbf)?
+        };
+        if root {
+            self.transform_tree(
+                Tt {
+                    x0,
+                    y0,
+                    xb: x0,
+                    yb: y0,
+                    log2,
+                    depth: 0,
+                    blk: 0,
+                },
+                (false, false),
+            )?;
+        }
         Ok(())
     }
 
@@ -722,8 +1024,13 @@ impl Dec<'_, '_> {
             )?;
             self.cabac.decode(c)?
         } else {
-            // Inferred: interSplitFlag is 0 for intra.
-            t.log2 > max_tb || (self.cu.nxn && t.depth == 0)
+            // Inferred (7.4.9.8): interSplitFlag is 1 for an inter CU that is not 2Nx2N when
+            // max_transform_hierarchy_depth_inter is 0.
+            let inter_split = self.cu.inter
+                && self.sps().max_transform_hierarchy_depth_inter == 0
+                && self.cu.part != PART_2NX2N
+                && t.depth == 0;
+            t.log2 > max_tb || (self.cu.nxn && t.depth == 0) || inter_split
         };
         let (mut cb, mut cr) = (false, false);
         if self.chroma {
@@ -761,9 +1068,14 @@ impl Dec<'_, '_> {
             }
             return Ok(());
         }
-        // cbf_luma is always coded in an intra CU.
+        // cbf_luma is always coded in an intra CU; in an inter CU at depth 0 without chroma
+        // cbf it is inferred 1 (7.3.8.8, 7.4.9.8).
         let inc = usize::from(t.depth == 0);
-        let cbf_l = self.cabac.decode(ctx_at(&mut self.ctx.cbf_luma, inc)?)?;
+        let cbf_l = if self.cu.inter && t.depth == 0 && !cb && !cr {
+            true
+        } else {
+            self.cabac.decode(ctx_at(&mut self.ctx.cbf_luma, inc)?)?
+        };
         self.transform_unit(t, [cbf_l, cb, cr])?;
         self.mark_tb(t.x0, t.y0, t.log2)
     }
@@ -848,24 +1160,28 @@ impl Dec<'_, '_> {
         qp_c(qpi) + s.qp_bd_offset_c
     }
 
-    /// Predicts one transform block of component `c` at component sample (x, y) and, when its
-    /// cbf is set, parses and adds the residual (8.4.4.1).
+    /// Predicts one transform block of component `c` at component sample (x, y) (intra only: the
+    /// samples of an inter block stay as they are) and, when its cbf is set, parses and adds the
+    /// residual (8.4.4.1).
     fn block(&mut self, c: usize, x: usize, y: usize, log2: u32, cbf: bool) -> Result<()> {
         let mode = if c == 0 {
             self.frame.intra_mode_at(x, y).map_or(1, u32::from)
         } else {
             self.cu.chroma_mode
         };
-        predict(
-            &mut self.st.intra,
-            self.frame,
-            self.act,
-            c,
-            x,
-            y,
-            log2,
-            mode,
-        )?;
+        let inter = self.cu.inter;
+        if !inter {
+            predict(
+                &mut self.st.intra,
+                self.frame,
+                self.act,
+                c,
+                x,
+                y,
+                log2,
+                mode,
+            )?;
+        }
         if !cbf {
             return Ok(());
         }
@@ -881,7 +1197,8 @@ impl Dec<'_, '_> {
         let p = ResidualParams {
             log2_size: log2,
             c_idx: c,
-            scan_idx: scan_idx(log2, c, mode),
+            // 7.4.9.11: scanIdx is 0 for an inter CU.
+            scan_idx: if inter { 0 } else { scan_idx(log2, c, mode) },
             transform_skip_allowed: pps.transform_skip_enabled && !bypass && log2 <= 2,
             bypass,
             sign_hiding: pps.sign_data_hiding_enabled && !bypass,
@@ -897,8 +1214,9 @@ impl Dec<'_, '_> {
             },
             transform_skip: out.transform_skip,
             bypass,
-            dst: c == 0 && log2 == 2,
-            matrix_id: c,
+            // 8.6.4.2: the 4x4 luma DST is for intra only; matrixId is 3 * inter + cIdx (7.4.5).
+            dst: c == 0 && log2 == 2 && !inter,
+            matrix_id: c + 3 * usize::from(inter),
             log2_size: log2,
         };
         reconstruct(
@@ -918,6 +1236,7 @@ impl Dec<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cabac::tests::Enc;
 
     #[test]
     fn chroma_qp_table_8_10() {
@@ -941,5 +1260,772 @@ mod tests {
         assert_eq!(chroma_pred_mode(3, 1), 34);
         assert_eq!(chroma_pred_mode(3, 7), 1);
         assert_eq!(chroma_pred_mode(4, 33), 33);
+    }
+
+    /// QP of the contexts in these tests.
+    const Q: i32 = 30;
+    /// The `inc` of a bypass bin in the bin tables below.
+    const BYPASS: usize = usize::MAX;
+
+    /// Encodes one bin: with context `ctxs[inc]`, or bypass.
+    fn put(e: &mut Enc, ctxs: &mut [Ctx], inc: usize, bin: bool) {
+        if inc == BYPASS {
+            e.bypass(bin);
+        } else {
+            e.decision(&mut ctxs[inc], bin);
+        }
+    }
+
+    /// The bits of `enc` (the bins of one syntax structure, written with the 9.3.5 encoder
+    /// against contexts of initType `t`) and the contexts the encoder ends with.
+    fn encode(t: u8, enc: impl FnOnce(&mut Enc, &mut Contexts)) -> (Vec<u8>, usize, Contexts) {
+        let mut ctx = Contexts::init(Q, t);
+        let mut e = Enc::new();
+        enc(&mut e, &mut ctx);
+        e.terminate(true);
+        (e.bytes(), e.bits.len(), ctx)
+    }
+
+    /// Decodes with `dec` the stream that `encode` made: the contexts must end in the encoder's
+    /// state and the decoder at its last bit.
+    fn run<T>(
+        t: u8,
+        enc: impl FnOnce(&mut Enc, &mut Contexts),
+        dec: impl FnOnce(&mut Cabac, &mut Contexts) -> Result<T>,
+    ) -> T {
+        let (data, nbits, want) = encode(t, enc);
+        let mut ctx = Contexts::init(Q, t);
+        let mut c = Cabac::new(BitReader::new(&data)).unwrap();
+        let v = dec(&mut c, &mut ctx).unwrap();
+        assert_eq!(ctx, want);
+        assert!(c.terminate().unwrap());
+        assert_eq!(c.reader().bit_pos(), nbits);
+        v
+    }
+
+    /// Decodes with `dec` the stream that `encode` made and returns the error it gives.
+    fn run_err<T: std::fmt::Debug>(
+        enc: impl FnOnce(&mut Enc, &mut Contexts),
+        dec: impl FnOnce(&mut Cabac, &mut Contexts) -> Result<T>,
+    ) -> Error {
+        let (data, _, _) = encode(1, enc);
+        let mut ctx = Contexts::init(Q, 1);
+        let mut c = Cabac::new(BitReader::new(&data)).unwrap();
+        dec(&mut c, &mut ctx).unwrap_err()
+    }
+
+    /// merge_idx bins of 9.3.3.x (TR, cMax = max - 1): bin 0 context coded, the rest bypass.
+    fn put_merge_idx(e: &mut Enc, x: &mut Contexts, max: u8, v: u8) {
+        let c_max = max - 1;
+        if c_max > 0 {
+            e.decision(&mut x.merge_idx, v > 0);
+            for i in 1..c_max {
+                if v >= i {
+                    e.bypass(v > i);
+                }
+            }
+        }
+    }
+
+    /// k-th order Exp-Golomb (9.3.3.5), bypass.
+    fn put_egk(e: &mut Enc, mut k: u32, mut s: u32) {
+        while s >= 1 << k {
+            e.bypass(true);
+            s -= 1 << k;
+            k += 1;
+        }
+        e.bypass(false);
+        for b in (0..k).rev() {
+            e.bypass((s >> b) & 1 == 1);
+        }
+    }
+
+    /// mvd_coding bins (7.3.8.9) of the vector `v`.
+    fn put_mvd(e: &mut Enc, x: &mut Contexts, v: [i32; 2]) {
+        let abs = v.map(i32::unsigned_abs);
+        for a in abs {
+            e.decision(&mut x.abs_mvd_greater0, a > 0);
+        }
+        for a in abs {
+            if a > 0 {
+                e.decision(&mut x.abs_mvd_greater1, a > 1);
+            }
+        }
+        for (a, s) in abs.into_iter().zip(v) {
+            if a > 0 {
+                if a > 1 {
+                    put_egk(e, 1, a - 2);
+                }
+                e.bypass(s < 0);
+            }
+        }
+    }
+
+    #[test]
+    fn part_mode_binarization() {
+        // Table 9-43 bin strings with the ctxInc of Table 9-48: bins 0 and 1 use contexts 0 and
+        // 1; bin 2 uses 2 at the minimum CB size and 3 for the AMP bin; the bin after it is
+        // bypass.
+        const B: usize = BYPASS;
+        // (log2CbSize, MinCbLog2SizeY, amp_enabled_flag, PartMode, bins)
+        type Case = (u32, u32, bool, u8, &'static [(usize, bool)]);
+        let cases: &[Case] = &[
+            (3, 3, false, PART_2NX2N, &[(0, true)]),
+            (3, 3, true, PART_2NXN, &[(0, false), (1, true)]),
+            (3, 3, true, PART_NX2N, &[(0, false), (1, false)]),
+            (4, 4, false, PART_2NX2N, &[(0, true)]),
+            (4, 4, false, PART_2NXN, &[(0, false), (1, true)]),
+            (4, 4, true, PART_NX2N, &[(0, false), (1, false), (2, true)]),
+            (4, 4, true, PART_NXN, &[(0, false), (1, false), (2, false)]),
+            (5, 4, false, PART_2NX2N, &[(0, true)]),
+            (5, 4, false, PART_2NXN, &[(0, false), (1, true)]),
+            (5, 4, false, PART_NX2N, &[(0, false), (1, false)]),
+            (5, 4, true, PART_2NX2N, &[(0, true)]),
+            (5, 4, true, PART_2NXN, &[(0, false), (1, true), (3, true)]),
+            (5, 4, true, PART_NX2N, &[(0, false), (1, false), (3, true)]),
+            (
+                5,
+                4,
+                true,
+                PART_2NXNU,
+                &[(0, false), (1, true), (3, false), (B, false)],
+            ),
+            (
+                5,
+                4,
+                true,
+                PART_2NXND,
+                &[(0, false), (1, true), (3, false), (B, true)],
+            ),
+            (
+                5,
+                4,
+                true,
+                PART_NLX2N,
+                &[(0, false), (1, false), (3, false), (B, false)],
+            ),
+            (
+                5,
+                4,
+                true,
+                PART_NRX2N,
+                &[(0, false), (1, false), (3, false), (B, true)],
+            ),
+        ];
+        for &(log2, min_cb, amp, want, bins) in cases {
+            let got = run(
+                1,
+                |e, x| {
+                    for &(inc, bin) in bins {
+                        put(e, &mut x.part_mode, inc, bin);
+                    }
+                },
+                |c, x| inter_part_mode(c, x, log2, min_cb, amp),
+            );
+            assert_eq!(
+                got, want,
+                "log2 {log2} min {min_cb} amp {amp} bins {bins:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn merge_idx_tr() {
+        for max in 1..=5u8 {
+            for v in 0..max {
+                let got = run(
+                    2,
+                    |e, x| put_merge_idx(e, x, max, v),
+                    |c, x| merge_idx(c, x, max),
+                );
+                assert_eq!(got, v, "max {max}");
+            }
+        }
+        // A single candidate reads nothing, so the contexts stay as they were initialised.
+        let (_, _, x) = encode(1, |_, _| {});
+        assert_eq!(x, Contexts::init(Q, 1));
+    }
+
+    #[test]
+    fn inter_pred_idc_ctx() {
+        // nPbW + nPbH = 12 (8x4, 4x8): only the last bin, ctxInc 4.
+        for (v, bin) in [(PRED_L0, false), (PRED_L1, true)] {
+            let got = run(
+                2,
+                |e, x| e.decision(&mut x.inter_pred_idc[4], bin),
+                |c, x| inter_pred_idc(c, x, 12, 3),
+            );
+            assert_eq!(got, v);
+        }
+        // Otherwise bin 0 has ctxInc CtDepth: 1 is PRED_BI, 0 goes on to the bin of ctxInc 4.
+        for depth in 0..=3u32 {
+            for (v, bins) in [
+                (PRED_BI, &[(depth as usize, true)][..]),
+                (PRED_L0, &[(depth as usize, false), (4, false)][..]),
+                (PRED_L1, &[(depth as usize, false), (4, true)][..]),
+            ] {
+                let got = run(
+                    1,
+                    |e, x| {
+                        for &(inc, bin) in bins {
+                            put(e, &mut x.inter_pred_idc, inc, bin);
+                        }
+                    },
+                    |c, x| inter_pred_idc(c, x, 32, depth),
+                );
+                assert_eq!(got, v, "depth {depth}");
+            }
+        }
+        // A CtDepth that is not a context index is an error.
+        let e = run_err(|_, _| {}, |c, x| inter_pred_idc(c, x, 32, 5));
+        assert_eq!(e, Error::InvalidData("context index"));
+    }
+
+    #[test]
+    fn ref_idx_tr() {
+        for active in [1u8, 2, 3, 15] {
+            for v in 0..active {
+                let got = run(
+                    1,
+                    |e, x| {
+                        // Unary up to cMax = active - 1 (no 0 after the last value); bins 0 and 1
+                        // are context coded, the rest bypass.
+                        for i in 0..active - 1 {
+                            let bin = v > i;
+                            let inc = if i < 2 { usize::from(i) } else { BYPASS };
+                            put(e, &mut x.ref_idx, inc, bin);
+                            if !bin {
+                                break;
+                            }
+                        }
+                    },
+                    |c, x| ref_idx(c, x, active),
+                );
+                assert_eq!(got, v, "active {active}");
+            }
+        }
+    }
+
+    #[test]
+    fn mvd_coding_values_and_range() {
+        let mut cases = vec![
+            [0, 0],
+            [1, -1],
+            [2, -2],
+            [0, 3],
+            [-32768, 32767],
+            [32767, -32768],
+        ];
+        // abs_mvd_minus2 at the EG1 prefix boundaries (0 and 1 | 2..5 | 6..13 ...).
+        for m in [0, 1, 2, 5, 6, 14, 29, 30, 1000, 32765] {
+            cases.push([2 + m, -(2 + m)]);
+        }
+        for v in cases {
+            let got = run(1, |e, x| put_mvd(e, x, v), mvd_coding);
+            assert_eq!(got.map(i32::from), v);
+        }
+        // abs 32769 does not fit 16 bits, with either sign.
+        for v in [[32769, 0], [0, -32769]] {
+            let e = run_err(|e, x| put_mvd(e, x, v), mvd_coding);
+            assert_eq!(e, Error::InvalidData("MvdLX out of range"));
+        }
+        // 15 ones in the EG1 prefix: longer than any 16-bit value.
+        let e = run_err(
+            |e, x| {
+                e.decision(&mut x.abs_mvd_greater0, true);
+                e.decision(&mut x.abs_mvd_greater0, false);
+                e.decision(&mut x.abs_mvd_greater1, true);
+                for _ in 0..15 {
+                    e.bypass(true);
+                }
+                for _ in 0..24 {
+                    e.bypass(false);
+                }
+            },
+            mvd_coding,
+        );
+        assert_eq!(e, Error::InvalidData("abs_mvd_minus2 too long"));
+    }
+
+    #[test]
+    fn pu_rects_match_7_3_8_5() {
+        // (dx, dy, w, h) of the prediction blocks of a 16x16 CU; a CU twice as wide doubles
+        // every number.
+        type Rect = (usize, usize, usize, usize);
+        let table: [(u8, &[Rect]); 8] = [
+            (PART_2NX2N, &[(0, 0, 16, 16)]),
+            (PART_2NXN, &[(0, 0, 16, 8), (0, 8, 16, 8)]),
+            (PART_NX2N, &[(0, 0, 8, 16), (8, 0, 8, 16)]),
+            (
+                PART_NXN,
+                &[(0, 0, 8, 8), (8, 0, 8, 8), (0, 8, 8, 8), (8, 8, 8, 8)],
+            ),
+            (PART_2NXNU, &[(0, 0, 16, 4), (0, 4, 16, 12)]),
+            (PART_2NXND, &[(0, 0, 16, 12), (0, 12, 16, 4)]),
+            (PART_NLX2N, &[(0, 0, 4, 16), (4, 0, 12, 16)]),
+            (PART_NRX2N, &[(0, 0, 12, 16), (12, 0, 4, 16)]),
+        ];
+        for (part, want) in table {
+            for k in [1, 2] {
+                let (got, count) = pu_rects(part, 16 * k);
+                assert_eq!(count, want.len(), "part {part}");
+                let want: Vec<Rect> = want
+                    .iter()
+                    .map(|&(a, b, c, d)| (a * k, b * k, c * k, d * k))
+                    .collect();
+                assert_eq!(&got[..count], &want[..], "part {part} k {k}");
+            }
+        }
+    }
+
+    /// A B slice header with 3 and 2 active references, five merge candidates and
+    /// `mvd_l1_zero_flag` as given.
+    fn b_header(mvd_l1_zero: bool) -> SliceHeader {
+        let mut sh = crate::slice::tests::p_header();
+        sh.slice_type = 0;
+        sh.num_ref_idx = [3, 2];
+        sh.mvd_l1_zero = mvd_l1_zero;
+        sh.max_num_merge_cand = 5;
+        sh
+    }
+
+    /// `prediction_unit` of the stream that `enc` writes (see `run`).
+    fn pu_run(
+        sh: &SliceHeader,
+        w_plus_h: usize,
+        depth: u32,
+        skip: bool,
+        t: u8,
+        enc: impl FnOnce(&mut Enc, &mut Contexts),
+    ) -> PuSyntax {
+        run(t, enc, |c, x| {
+            prediction_unit(c, x, sh, w_plus_h, depth, skip)
+        })
+    }
+
+    #[test]
+    fn prediction_unit_order() {
+        let b = b_header(true);
+
+        // Skip: merge_idx only (value 3 of 0..=4).
+        let got = pu_run(&b, 32, 1, true, 2, |e: &mut Enc, x: &mut Contexts| {
+            put_merge_idx(e, x, 5, 3)
+        });
+        assert_eq!(
+            got,
+            PuSyntax {
+                merge: true,
+                merge_idx: 3,
+                ..PuSyntax::default()
+            }
+        );
+        // merge_flag 1, then merge_idx.
+        let got = pu_run(&b, 32, 1, false, 1, |e: &mut Enc, x: &mut Contexts| {
+            e.decision(&mut x.merge_flag, true);
+            put_merge_idx(e, x, 5, 1);
+        });
+        assert_eq!((got.merge, got.merge_idx), (true, 1));
+
+        // L0: idc, ref_idx_l0 = 2 of 3, mvd (3, -1), mvp_l0_flag 1; nothing for list 1.
+        let got = pu_run(&b, 32, 1, false, 2, |e: &mut Enc, x: &mut Contexts| {
+            e.decision(&mut x.merge_flag, false);
+            e.decision(&mut x.inter_pred_idc[1], false);
+            e.decision(&mut x.inter_pred_idc[4], false);
+            e.decision(&mut x.ref_idx[0], true);
+            e.decision(&mut x.ref_idx[1], true);
+            put_mvd(e, x, [3, -1]);
+            e.decision(&mut x.mvp_flag, true);
+        });
+        assert_eq!(
+            got,
+            PuSyntax {
+                inter_pred_idc: PRED_L0,
+                ref_idx: [2, 0],
+                mvp: [true, false],
+                mvd: [[3, -1], [0, 0]],
+                ..PuSyntax::default()
+            }
+        );
+
+        // L1: ref_idx_l1 = 1 of 2, mvd (0, 5), mvp_l1_flag 0.
+        let got = pu_run(&b, 32, 0, false, 1, |e: &mut Enc, x: &mut Contexts| {
+            e.decision(&mut x.merge_flag, false);
+            e.decision(&mut x.inter_pred_idc[0], false);
+            e.decision(&mut x.inter_pred_idc[4], true);
+            e.decision(&mut x.ref_idx[0], true);
+            put_mvd(e, x, [0, 5]);
+            e.decision(&mut x.mvp_flag, false);
+        });
+        assert_eq!(
+            got,
+            PuSyntax {
+                inter_pred_idc: PRED_L1,
+                ref_idx: [0, 1],
+                mvp: [false, false],
+                mvd: [[0, 0], [0, 5]],
+                ..PuSyntax::default()
+            }
+        );
+
+        // BI with mvd_l1_zero_flag: MvdL1 is not coded (and is 0), mvp_l1_flag still is.
+        let bi = |x: &mut Contexts, e: &mut Enc, l1: Option<[i32; 2]>| {
+            e.decision(&mut x.merge_flag, false);
+            e.decision(&mut x.inter_pred_idc[2], true);
+            e.decision(&mut x.ref_idx[0], false);
+            put_mvd(e, x, [-2, 0]);
+            e.decision(&mut x.mvp_flag, false);
+            e.decision(&mut x.ref_idx[0], true);
+            if let Some(v) = l1 {
+                put_mvd(e, x, v);
+            }
+            e.decision(&mut x.mvp_flag, true);
+        };
+        let got = pu_run(&b, 32, 2, false, 1, |e: &mut Enc, x: &mut Contexts| {
+            bi(x, e, None)
+        });
+        assert_eq!(
+            got,
+            PuSyntax {
+                inter_pred_idc: PRED_BI,
+                ref_idx: [0, 1],
+                mvp: [false, true],
+                mvd: [[-2, 0], [0, 0]],
+                ..PuSyntax::default()
+            }
+        );
+        // Without mvd_l1_zero_flag the same bins carry MvdL1.
+        let got = pu_run(
+            &b_header(false),
+            32,
+            2,
+            false,
+            1,
+            |e: &mut Enc, x: &mut Contexts| bi(x, e, Some([7, -4])),
+        );
+        assert_eq!((got.mvd, got.mvp), ([[-2, 0], [7, -4]], [false, true]));
+
+        // 8x4: nPbW + nPbH = 12 has no bin 0 of inter_pred_idc (L1 here).
+        let got = pu_run(&b, 12, 3, false, 2, |e: &mut Enc, x: &mut Contexts| {
+            e.decision(&mut x.merge_flag, false);
+            e.decision(&mut x.inter_pred_idc[4], true);
+            e.decision(&mut x.ref_idx[0], false);
+            put_mvd(e, x, [0, 0]);
+            e.decision(&mut x.mvp_flag, false);
+        });
+        assert_eq!((got.inter_pred_idc, got.ref_idx[1]), (PRED_L1, 0));
+
+        // P slice: no inter_pred_idc, one reference (no ref_idx), list 0 only.
+        let mut p = crate::slice::tests::p_header();
+        p.num_ref_idx = [1, 0];
+        p.max_num_merge_cand = 2;
+        let got = pu_run(&p, 32, 0, false, 1, |e: &mut Enc, x: &mut Contexts| {
+            e.decision(&mut x.merge_flag, false);
+            put_mvd(e, x, [1, 1]);
+            e.decision(&mut x.mvp_flag, true);
+        });
+        assert_eq!(
+            got,
+            PuSyntax {
+                mvp: [true, false],
+                mvd: [[1, 1], [0, 0]],
+                ..PuSyntax::default()
+            }
+        );
+    }
+
+    /// A slice segment record of the slice that starts at CTB `addr`.
+    fn slice_params(addr: u32) -> SliceParams {
+        SliceParams {
+            slice_addr_rs: addr,
+            qp_y: 26,
+            cb_qp_offset: 0,
+            cr_qp_offset: 0,
+            deblocking_disabled: false,
+            beta_offset_div2: 0,
+            tc_offset_div2: 0,
+            loop_filter_across_slices: true,
+            sao_luma: true,
+            sao_chroma: true,
+        }
+    }
+
+    /// Runs `f` on a decoder (P slice, 64x64 picture of four 32x32 CTBs, all started) over the
+    /// stream that `enc` writes: `tiles` tiles per side, max_transform_hierarchy_depth_inter
+    /// `depth_inter`, and `slices[rs]` is 0 for the slice that starts at CTB 0 and 1 for the one
+    /// that starts at the first CTB with a 1. The contexts must end in the encoder's state and
+    /// the decoder at its last bin, as in `run`.
+    fn run_dec<T>(
+        tiles: u32,
+        depth_inter: u32,
+        slices: [u32; 4],
+        enc: impl FnOnce(&mut Enc, &mut Contexts),
+        f: impl FnOnce(&mut Dec<'_, '_>) -> Result<T>,
+    ) -> T {
+        use crate::limits::Limits;
+        use crate::ps::tests::{ledger, pps_bits, sps_bits};
+        use crate::ps::{activate, parse_pps, parse_sps};
+        use std::sync::Arc;
+
+        let (data, nbits, want) = encode(1, enc);
+        let l = ledger();
+        let mut sps = parse_sps(&sps_bits(64, 64)).unwrap();
+        sps.max_transform_hierarchy_depth_inter = depth_inter;
+        let pps = parse_pps(&pps_bits(tiles)).unwrap();
+        let act = activate(Arc::new(sps), Arc::new(pps), &Limits::default(), &l).unwrap();
+        let mut frame = Frame::new(&act, &l).unwrap();
+        frame.book_inter(&l).unwrap();
+        let second = slices.iter().position(|&s| s == 1).unwrap_or(0) as u32;
+        for addr in [0, second] {
+            frame.push_slice(slice_params(addr), &l).unwrap();
+        }
+        for (rs, &s) in slices.iter().enumerate() {
+            frame.start_ctb(rs, s).unwrap();
+        }
+        let mut sh = crate::slice::tests::p_header();
+        sh.num_ref_idx = [1, 0];
+        sh.max_num_merge_cand = 5;
+        let mut st = SliceState::default();
+        let mut d = Dec {
+            frame: &mut frame,
+            act: &act,
+            st: &mut st,
+            cabac: Cabac::new(BitReader::new(&data)).unwrap(),
+            ctx: Contexts::init(Q, 1),
+            sh: &sh,
+            init_type: 1,
+            sp: slice_params(0),
+            slice_idx: 0,
+            chroma: true,
+            deblock: false,
+            rs: 0,
+            ts: 0,
+            qg_coded: false,
+            cu_qp_delta: 0,
+            qp_pred: 26,
+            cu: Cu::default(),
+        };
+        let v = f(&mut d).unwrap();
+        assert_eq!(d.ctx, want);
+        assert!(d.cabac.terminate().unwrap());
+        assert_eq!(d.cabac.reader().bit_pos(), nbits);
+        v
+    }
+
+    /// residual_coding bins of a DC-only block of level 1, positive: bin 0 of both last
+    /// position prefixes at ctxInc `last` (9.3.4.2.3) and the greater1 flag at ctxInc `g1`.
+    fn put_dc(e: &mut Enc, x: &mut Contexts, last: usize, g1: usize) {
+        e.decision(&mut x.last_x_prefix[last], false);
+        e.decision(&mut x.last_y_prefix[last], false);
+        e.decision(&mut x.greater1[g1], false);
+        e.bypass(false);
+    }
+
+    /// The bins of a 32x32 luma DC block.
+    fn put_dc_luma32(e: &mut Enc, x: &mut Contexts) {
+        put_dc(e, x, 10, 1);
+    }
+
+    #[test]
+    fn cu_skip_flag_ctx_inc_from_neighbours() {
+        // 9.3.4.2.2: ctxInc is condL + condA, each 1 when the block is available (6.4.1) and
+        // its cu_skip_flag is 1. (tiles per side, slice of each CTB, skipped blocks (x, y, size),
+        // the CU, ctxInc)
+        type Case = (
+            u32,
+            [u32; 4],
+            &'static [(usize, usize, usize)],
+            (usize, usize),
+            usize,
+        );
+        const ONE: [u32; 4] = [0; 4];
+        const ALL: &[(usize, usize, usize)] = &[(0, 0, 32), (32, 0, 32), (0, 32, 32), (32, 32, 32)];
+        let cases: &[Case] = &[
+            // Left and above, or one of them, or none.
+            (1, ONE, &[(0, 32, 32), (32, 0, 32)], (32, 32), 2),
+            (1, ONE, &[(0, 32, 32)], (32, 32), 1),
+            (1, ONE, &[(32, 0, 32)], (32, 32), 1),
+            (1, ONE, &[], (32, 32), 0),
+            // Inside a CTB: 16x16 blocks.
+            (1, ONE, &[(0, 16, 16), (16, 0, 16)], (16, 16), 2),
+            (1, ONE, &[(0, 16, 16)], (16, 16), 1),
+            // Picture edges: a neighbour outside the picture is not available.
+            (1, ONE, ALL, (0, 0), 0),
+            (1, ONE, ALL, (32, 0), 1),
+            (1, ONE, ALL, (0, 32), 1),
+            // Slice edges: a neighbour in another slice is not available.
+            (1, [0, 0, 1, 1], ALL, (32, 32), 1),
+            (1, [0, 0, 0, 1], ALL, (32, 32), 0),
+            (1, [0, 1, 1, 1], ALL, (32, 32), 2),
+            (1, [0, 1, 1, 1], ALL, (32, 0), 0),
+            // Tile edges: each CTB is a tile.
+            (2, ONE, ALL, (32, 32), 0),
+            (2, ONE, ALL, (32, 0), 0),
+        ];
+        for &(tiles, slices, skipped, (x, y), inc) in cases {
+            let got = run_dec(
+                tiles,
+                1,
+                slices,
+                |e, c| e.decision(&mut c.cu_skip_flag[inc], true),
+                |d| {
+                    for &(sx, sy, n) in skipped {
+                        d.frame.fill_pred(sx, sy, n, n, PRED_INTER | PRED_SKIP)?;
+                    }
+                    d.cu_skip_flag(x, y)
+                },
+            );
+            assert!(
+                got,
+                "tiles {tiles} slices {slices:?} CU {x},{y} ctxInc {inc}"
+            );
+        }
+    }
+
+    /// coding_unit of a 32x32 CU at (0, 0) in a P slice: whether it is inter, and its pred flags.
+    fn cu_run(enc: impl FnOnce(&mut Enc, &mut Contexts)) -> (bool, Option<u8>) {
+        run_dec(1, 1, [0; 4], enc, |d| {
+            d.coding_unit(0, 0, 5, 0)?;
+            Ok((d.cu.inter, d.frame.pred_at(0, 0)))
+        })
+    }
+
+    #[test]
+    fn coding_unit_pred_mode_flag_and_rqt_root_cbf() {
+        // pred_mode_flag 1 is MODE_INTRA: no part_mode above the minimum CB size, then the intra
+        // syntax (mpm_idx 0, chroma mode 4, no split, no cbf).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, true);
+            e.decision(&mut x.prev_intra_luma_pred_flag, true);
+            e.bypass(false);
+            e.decision(&mut x.intra_chroma_pred_mode, false);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_luma[1], false);
+        });
+        assert_eq!(got, (false, Some(0)));
+
+        // A skipped CU has no pred_mode_flag, no rqt_root_cbf and no residual.
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], true);
+            put_merge_idx(e, x, 5, 0);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER | PRED_SKIP)));
+
+        // 2Nx2N with merge_flag: rqt_root_cbf is not coded (1), so the transform tree follows:
+        // no split, no chroma cbf, cbf_luma inferred 1 (its residual is parsed).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], true);
+            e.decision(&mut x.merge_flag, true);
+            put_merge_idx(e, x, 5, 0);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+
+        // 2Nx2N without merge_flag: rqt_root_cbf is coded (0 here: no transform tree).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], true);
+            e.decision(&mut x.merge_flag, false);
+            put_mvd(e, x, [0, 0]);
+            e.decision(&mut x.mvp_flag, false);
+            e.decision(&mut x.rqt_root_cbf, false);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+
+        // 2NxN with merge in both prediction units: rqt_root_cbf is coded (1 here, then the
+        // transform tree).
+        let got = cu_run(|e, x| {
+            e.decision(&mut x.cu_skip_flag[0], false);
+            e.decision(&mut x.pred_mode_flag, false);
+            e.decision(&mut x.part_mode[0], false);
+            e.decision(&mut x.part_mode[1], true);
+            e.decision(&mut x.part_mode[3], true);
+            for _ in 0..2 {
+                e.decision(&mut x.merge_flag, true);
+                put_merge_idx(e, x, 5, 0);
+            }
+            e.decision(&mut x.rqt_root_cbf, true);
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        assert_eq!(got, (true, Some(PRED_INTER)));
+    }
+
+    /// transform_tree of an inter 32x32 CU at (0, 0) of part mode `part`.
+    fn tree_run(depth_inter: u32, part: u8, enc: impl FnOnce(&mut Enc, &mut Contexts)) {
+        run_dec(1, depth_inter, [0; 4], enc, |d| {
+            d.cu = Cu {
+                inter: true,
+                part,
+                max_depth: depth_inter,
+                qp_y: 26,
+                ..Cu::default()
+            };
+            let t = Tt {
+                x0: 0,
+                y0: 0,
+                xb: 0,
+                yb: 0,
+                log2: 5,
+                depth: 0,
+                blk: 0,
+            };
+            d.transform_tree(t, (false, false))
+        });
+    }
+
+    #[test]
+    fn inter_split_flag_and_cbf_luma_inference() {
+        // max_transform_hierarchy_depth_inter 0 and PartMode not 2Nx2N: interSplitFlag is 1, so
+        // no split_transform_flag, the tree splits once into four 16x16 blocks (no chroma cbf
+        // below, and no further split at trafoDepth 1), each with a coded cbf_luma.
+        tree_run(0, PART_2NXN, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            for _ in 0..4 {
+                e.decision(&mut x.cbf_luma[0], false);
+            }
+        });
+        // The same with a partition of the other families.
+        tree_run(0, PART_NLX2N, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            for _ in 0..4 {
+                e.decision(&mut x.cbf_luma[0], false);
+            }
+        });
+        // PART_2Nx2N: no inferred split; cbf_luma at trafoDepth 0 without chroma cbf is
+        // inferred 1, so the luma residual follows the chroma flags.
+        tree_run(0, PART_2NX2N, |e, x| {
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        // With max_transform_hierarchy_depth_inter 1 split_transform_flag is coded and decides.
+        tree_run(1, PART_2NXN, |e, x| {
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            put_dc_luma32(e, x);
+        });
+        // A chroma cbf at trafoDepth 0: cbf_luma is coded (ctxInc 1), here 0, then the Cb
+        // residual (16x16 chroma block: last-position ctxInc 15, greater1 ctxInc 17).
+        tree_run(1, PART_2NX2N, |e, x| {
+            e.decision(&mut x.split_transform_flag[0], false);
+            e.decision(&mut x.cbf_cb_cr[0], true);
+            e.decision(&mut x.cbf_cb_cr[0], false);
+            e.decision(&mut x.cbf_luma[1], false);
+            put_dc(e, x, 15, 17);
+        });
     }
 }

@@ -27,6 +27,11 @@ pub(crate) const NO_FILTER_PCM: u8 = 1;
 /// `no_filter` bit 1: cu_transquant_bypass_flag.
 pub(crate) const NO_FILTER_BYPASS: u8 = 2;
 
+/// `pred` bit 0: the CU is skipped (cu_skip_flag 1, the ctxInc of cu_skip_flag).
+pub(crate) const PRED_SKIP: u8 = 1;
+/// `pred` bit 1: the CU is inter predicted (CuPredMode MODE_INTER).
+pub(crate) const PRED_INTER: u8 = 2;
+
 /// SAO parameters of one CTB (7.3.8.3, 7.4.9.3), per component index (0 = Y, 1 = Cb, 2 = Cr).
 /// For Cb and Cr the syntax sends one `sao_type_idx_chroma` and one `sao_eo_class_chroma`; the
 /// parser stores them in both entries. All zero (the Default) means SAO off.
@@ -104,6 +109,9 @@ pub(crate) struct Frame {
     pub edge_h: Vec<u8>,
     /// CtDepth per 4x4 cell (ctxInc of split_cu_flag).
     pub ct_depth: Vec<u8>,
+    /// [`PRED_SKIP`] | [`PRED_INTER`] per 4x4 cell. Empty until the first P or B slice of the
+    /// picture books it ([`Frame::book_inter`]); an intra picture never has it.
+    pub pred: Vec<u8>,
     /// Per CTB: index into `slices`, or [`NO_SLICE`] while the CTB has not been started. This is
     /// also the "decoded" marker for the availability process: the decoder calls
     /// [`Frame::start_ctb`] before it parses a CTB, so a block of the current CTB at an earlier
@@ -182,6 +190,7 @@ grid_accessors!(
     (edge_v, u8, edge_v_at, fill_edge_v),
     (edge_h, u8, edge_h_at, fill_edge_h),
     (ct_depth, u8, ct_depth_at, fill_ct_depth),
+    (pred, u8, pred_at, fill_pred),
 );
 
 impl Frame {
@@ -266,11 +275,28 @@ impl Frame {
             edge_v: filled(cells, 0)?,
             edge_h: filled(cells, 0)?,
             ct_depth: filled(cells, 0)?,
+            pred: Vec::new(),
             slice_idx: filled(ctbs, NO_SLICE)?,
             sao: filled(ctbs, SaoParams::default())?,
             slices: Vec::new(),
             charged: 0,
         })
+    }
+
+    /// Allocates `pred` (all zero) at the first P or B slice of the picture and books it in the
+    /// ledger (added to `charged`); does nothing when it is there.
+    pub(crate) fn book_inter(&mut self, ledger: &Ledger) -> Result<()> {
+        if !self.pred.is_empty() {
+            return Ok(());
+        }
+        let cells = self
+            .grid_w
+            .checked_mul(self.grid_h)
+            .ok_or(Error::AllocLimit)?;
+        ledger.reserve(cells)?;
+        self.pred = filled(cells, 0).inspect_err(|_| ledger.release(cells))?;
+        self.charged += cells;
+        Ok(())
     }
 
     /// Number of planes (1 or 3).
@@ -611,6 +637,25 @@ mod tests {
             sao_luma: true,
             sao_chroma: true,
         }
+    }
+
+    #[test]
+    fn book_inter_books_the_pred_grid_once() {
+        let l = ledger();
+        let act = active(128, 64, 1, &l);
+        let mut f = Frame::new(&act, &l).unwrap();
+        assert_eq!(f.pred_at(0, 0), None);
+        let (left, charged) = (l.left(), f.charged);
+        f.book_inter(&l).unwrap();
+        let cells = f.grid_w * f.grid_h;
+        assert_eq!((left - l.left(), f.charged - charged), (cells, cells));
+        f.fill_pred(8, 8, 8, 8, PRED_INTER | PRED_SKIP).unwrap();
+        assert_eq!(f.pred_at(12, 12), Some(PRED_INTER | PRED_SKIP));
+        assert_eq!(f.pred_at(16, 8), Some(0));
+        // A second call books nothing and keeps the contents.
+        f.book_inter(&l).unwrap();
+        assert_eq!((left - l.left(), f.charged - charged), (cells, cells));
+        assert_eq!(f.pred_at(12, 12), Some(PRED_INTER | PRED_SKIP));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 //! CABAC arithmetic decoding engine (9.3.4.3) and context variable initialisation (9.3.2.2) for
-//! I slices (initType 0).
+//! I, P and B slices (initType 0, 1 and 2).
 //!
 //! The engine is the spec model (`ivlCurrRange` 9 bits, `ivlOffset` 9 bits at initialisation and
 //! one more bit per renormalisation step, over a [`BitReader`] on the slice segment RBSP) with
@@ -403,19 +403,23 @@ impl<'a> Cabac<'a> {
     }
 }
 
-/// All context variables of a slice segment, initialised for initType 0 (I slices).
+/// All context variables of a slice segment, initialised for an initType (eq. 9-7: 0 for I
+/// slices, 1 and 2 for P and B).
 ///
-/// ctxIdx ranges used from Table 9-4 (initType 0 column) and the table holding the values:
-/// sao_merge_left/up_flag 0 (9-5); sao_type_idx_luma/chroma 0 (9-6); split_cu_flag 0..2 (9-7);
-/// cu_transquant_bypass_flag 0 (9-8); part_mode 0 (9-11, bin 0 only); prev_intra_luma_pred_flag
-/// 0 (9-12); intra_chroma_pred_mode 0 (9-13); split_transform_flag 0..2 (9-20); cbf_luma 0..1
-/// (9-21); cbf_cb/cbf_cr 0..3 and 12 (9-22); cu_qp_delta_abs 0..1 (9-24); transform_skip_flag
-/// luma 0 and chroma 3 (9-25); last_sig_coeff_x/y_prefix 0..17 (9-26, 9-27);
-/// coded_sub_block_flag 0..3 (9-28); sig_coeff_flag 0..41 and 126..127 (9-29);
-/// coeff_abs_level_greater1_flag 0..23 (9-30); coeff_abs_level_greater2_flag 0..5 (9-31).
+/// ctxIdx ranges used from Table 9-4 and the table holding the values (Tables 9-5 to 9-31; Tables
+/// 9-32 to 9-37 are RExt tools that the parameter sets reject): sao_merge_left/up_flag (9-5);
+/// sao_type_idx_luma/chroma (9-6); split_cu_flag (9-7); cu_transquant_bypass_flag (9-8);
+/// cu_skip_flag (9-9); pred_mode_flag (9-10); part_mode (9-11); prev_intra_luma_pred_flag (9-12);
+/// intra_chroma_pred_mode (9-13); rqt_root_cbf (9-14); merge_flag (9-15); merge_idx (9-16);
+/// inter_pred_idc (9-17); ref_idx_l0/l1 (9-18); mvp_l0/l1_flag (9-19); split_transform_flag
+/// (9-20); cbf_luma (9-21); cbf_cb/cbf_cr (9-22); abs_mvd_greater0/1_flag (9-23); cu_qp_delta_abs
+/// (9-24); transform_skip_flag (9-25); last_sig_coeff_x/y_prefix (9-26, 9-27);
+/// coded_sub_block_flag (9-28); sig_coeff_flag (9-29); coeff_abs_level_greater1_flag (9-30);
+/// coeff_abs_level_greater2_flag (9-31). An element that has no initType 0 entry (Table 9-4)
+/// holds 154 there and is never read in an I slice.
 ///
-/// Array indexes are the ctxInc of 9.3.4.2 (Table 9-41); callers index with `get_mut`.
-#[derive(Debug, Clone)]
+/// Array indexes are the ctxInc of 9.3.4.2 (Table 9-48); callers index with `get_mut`.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Contexts {
     /// Shared by sao_merge_left_flag and sao_merge_up_flag.
     pub sao_merge: Ctx,
@@ -423,10 +427,25 @@ pub(crate) struct Contexts {
     pub sao_type_idx: Ctx,
     pub split_cu_flag: [Ctx; 3],
     pub cu_transquant_bypass_flag: Ctx,
-    /// part_mode bin 0 (the only bin of an intra CU).
-    pub part_mode: Ctx,
+    pub cu_skip_flag: [Ctx; 3],
+    pub pred_mode_flag: Ctx,
+    /// part_mode bins 0..=3 (an intra CU uses bin 0 only).
+    pub part_mode: [Ctx; 4],
     pub prev_intra_luma_pred_flag: Ctx,
     pub intra_chroma_pred_mode: Ctx,
+    pub rqt_root_cbf: Ctx,
+    pub merge_flag: Ctx,
+    /// First bin of merge_idx.
+    pub merge_idx: Ctx,
+    /// inter_pred_idc: ctxInc 0..=3 is CtDepth (first bin), 4 is the second bin.
+    pub inter_pred_idc: [Ctx; 5],
+    /// ref_idx_l0 and ref_idx_l1 share these: bins 0 and 1.
+    pub ref_idx: [Ctx; 2],
+    /// Shared by mvp_l0_flag and mvp_l1_flag.
+    pub mvp_flag: Ctx,
+    /// Shared by both components of mvd_coding.
+    pub abs_mvd_greater0: Ctx,
+    pub abs_mvd_greater1: Ctx,
     pub split_transform_flag: [Ctx; 3],
     pub cbf_luma: [Ctx; 2],
     /// cbf_cb and cbf_cr, ctxInc = trafoDepth (0..=3); index 4 is the RExt fifth context
@@ -445,58 +464,156 @@ pub(crate) struct Contexts {
     pub greater2: [Ctx; 6],
 }
 
-fn ctxs<const N: usize>(values: [u8; N], qp: i32) -> [Ctx; N] {
-    values.map(|v| Ctx::init(v, qp))
+/// eq. 9-7: initType of a slice (`slice_type` 0 B, 1 P, 2 I; cabac_init_flag swaps P and B).
+pub(crate) fn init_type(slice_type: u8, cabac_init: bool) -> u8 {
+    match (slice_type, cabac_init) {
+        (2, _) => 0,
+        (1, false) | (0, true) => 1,
+        _ => 2,
+    }
+}
+
+/// The row of a table with one row per initType.
+fn row<T: Copy>(t: [T; 3], init_type: u8) -> T {
+    let [a, b, c] = t;
+    match init_type {
+        1 => b,
+        2 => c,
+        _ => a,
+    }
+}
+
+fn ctx1(t: [u8; 3], init_type: u8, qp: i32) -> Ctx {
+    Ctx::init(row(t, init_type), qp)
+}
+
+fn ctxs<const N: usize>(t: [[u8; N]; 3], init_type: u8, qp: i32) -> [Ctx; N] {
+    row(t, init_type).map(|v| Ctx::init(v, qp))
 }
 
 impl Contexts {
-    /// 9.3.2.2 for every context, with `slice_qp_y` = SliceQpY (clipped to 0..=51 inside).
-    pub(crate) fn init(slice_qp_y: i32) -> Self {
-        let q = slice_qp_y;
+    /// 9.3.2.2 for every context, with `slice_qp_y` = SliceQpY (clipped to 0..=51 inside) and the
+    /// initType of the slice ([`init_type`]).
+    pub(crate) fn init(slice_qp_y: i32, init_type: u8) -> Self {
+        let (q, t) = (slice_qp_y, init_type);
         Self {
-            sao_merge: Ctx::init(153, q),
-            sao_type_idx: Ctx::init(200, q),
-            split_cu_flag: ctxs([139, 141, 157], q),
-            cu_transquant_bypass_flag: Ctx::init(154, q),
-            part_mode: Ctx::init(184, q),
-            prev_intra_luma_pred_flag: Ctx::init(184, q),
-            intra_chroma_pred_mode: Ctx::init(63, q),
-            split_transform_flag: ctxs([153, 138, 138], q),
-            cbf_luma: ctxs([111, 141], q),
-            cbf_cb_cr: ctxs([94, 138, 182, 154, 154], q),
-            cu_qp_delta_abs: ctxs([154, 154], q),
-            transform_skip_flag: ctxs([139, 139], q),
-            last_x_prefix: ctxs(LAST_PREFIX, q),
-            last_y_prefix: ctxs(LAST_PREFIX, q),
-            coded_sub_block_flag: ctxs([91, 171, 134, 141], q),
-            sig_coeff_flag: ctxs(SIG_COEFF, q),
-            greater1: ctxs(GREATER1, q),
-            greater2: ctxs([138, 153, 136, 167, 152, 152], q),
+            sao_merge: ctx1([153, 153, 153], t, q),
+            sao_type_idx: ctx1([200, 185, 160], t, q),
+            split_cu_flag: ctxs([[139, 141, 157], [107, 139, 126], [107, 139, 126]], t, q),
+            cu_transquant_bypass_flag: ctx1([154, 154, 154], t, q),
+            cu_skip_flag: ctxs([[154; 3], [197, 185, 201], [197, 185, 201]], t, q),
+            pred_mode_flag: ctx1([154, 149, 134], t, q),
+            part_mode: ctxs(
+                [
+                    [184, 154, 154, 154],
+                    [154, 139, 154, 154],
+                    [154, 139, 154, 154],
+                ],
+                t,
+                q,
+            ),
+            prev_intra_luma_pred_flag: ctx1([184, 154, 183], t, q),
+            intra_chroma_pred_mode: ctx1([63, 152, 152], t, q),
+            rqt_root_cbf: ctx1([154, 79, 79], t, q),
+            merge_flag: ctx1([154, 110, 154], t, q),
+            merge_idx: ctx1([154, 122, 137], t, q),
+            inter_pred_idc: ctxs([[154; 5], [95, 79, 63, 31, 31], [95, 79, 63, 31, 31]], t, q),
+            ref_idx: ctxs([[154; 2], [153, 153], [153, 153]], t, q),
+            mvp_flag: ctx1([154, 168, 168], t, q),
+            abs_mvd_greater0: ctx1([154, 140, 169], t, q),
+            abs_mvd_greater1: ctx1([154, 198, 198], t, q),
+            split_transform_flag: ctxs([[153, 138, 138], [124, 138, 94], [224, 167, 122]], t, q),
+            cbf_luma: ctxs([[111, 141], [153, 111], [153, 111]], t, q),
+            cbf_cb_cr: ctxs(
+                [
+                    [94, 138, 182, 154, 154],
+                    [149, 107, 167, 154, 154],
+                    [149, 92, 167, 154, 154],
+                ],
+                t,
+                q,
+            ),
+            cu_qp_delta_abs: ctxs([[154, 154]; 3], t, q),
+            transform_skip_flag: ctxs([[139, 139]; 3], t, q),
+            last_x_prefix: ctxs(LAST_PREFIX, t, q),
+            last_y_prefix: ctxs(LAST_PREFIX, t, q),
+            coded_sub_block_flag: ctxs(
+                [
+                    [91, 171, 134, 141],
+                    [121, 140, 61, 154],
+                    [121, 140, 61, 154],
+                ],
+                t,
+                q,
+            ),
+            sig_coeff_flag: ctxs(SIG_COEFF, t, q),
+            greater1: ctxs(GREATER1, t, q),
+            greater2: ctxs(
+                [
+                    [138, 153, 136, 167, 152, 152],
+                    [107, 167, 91, 122, 107, 167],
+                    [107, 167, 91, 107, 107, 167],
+                ],
+                t,
+                q,
+            ),
         }
     }
 }
 
-/// Tables 9-26 and 9-27 (identical), ctxIdx 0..=17.
-const LAST_PREFIX: [u8; 18] = [
-    110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+/// Tables 9-26 and 9-27 (identical), ctxIdx 0..=17, per initType.
+const LAST_PREFIX: [[u8; 18]; 3] = [
+    [
+        110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+    ],
+    [
+        125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108,
+    ],
+    [
+        125, 110, 124, 110, 95, 94, 125, 111, 111, 79, 125, 126, 111, 111, 79, 108, 123, 93,
+    ],
 ];
 
-/// Table 9-29, ctxIdx 0..=41 then 126..=127.
-const SIG_COEFF: [u8; 44] = [
-    111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, //
-    125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, //
-    136, 152, 136, 153, 136, 139, 111, 136, 139, 111, //
-    141, 111,
+/// Table 9-29, ctxIdx 0..=41 then 126..=127, per initType.
+const SIG_COEFF: [[u8; 44]; 3] = [
+    [
+        111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, //
+        125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, //
+        136, 152, 136, 153, 136, 139, 111, 136, 139, 111, //
+        141, 111,
+    ],
+    [
+        155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, //
+        183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 123, 123, 107, //
+        121, 107, 121, 167, 151, 183, 140, 151, 183, 140, //
+        140, 140,
+    ],
+    [
+        170, 154, 139, 153, 139, 123, 123, 63, 124, 166, 183, 140, 136, 153, 154, 166, //
+        183, 140, 136, 153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 138, 138, 122, //
+        121, 122, 121, 167, 151, 183, 140, 151, 183, 140, //
+        140, 140,
+    ],
 ];
 
-/// Table 9-30, ctxIdx 0..=23.
-const GREATER1: [u8; 24] = [
-    140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, //
-    140, 179, 166, 182, 140, 227, 122, 197,
+/// Table 9-30, ctxIdx 0..=23, per initType.
+const GREATER1: [[u8; 24]; 3] = [
+    [
+        140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, //
+        140, 179, 166, 182, 140, 227, 122, 197,
+    ],
+    [
+        154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 137, //
+        169, 194, 166, 167, 154, 167, 137, 182,
+    ],
+    [
+        154, 196, 167, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121, 136, 122, //
+        169, 208, 166, 167, 154, 152, 167, 182,
+    ],
 ];
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn ctx_of(state: u8, mps: u8) -> Ctx {
@@ -702,8 +819,8 @@ mod tests {
     }
 
     /// The arithmetic encoder of 9.3.5 (informative), writing bits into a `Vec<bool>`.
-    struct Enc {
-        bits: Vec<bool>,
+    pub(crate) struct Enc {
+        pub(crate) bits: Vec<bool>,
         low: u32,
         range: u32,
         first: bool,
@@ -711,7 +828,7 @@ mod tests {
     }
 
     impl Enc {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 bits: Vec::new(),
                 low: 0,
@@ -752,7 +869,7 @@ mod tests {
         }
 
         /// EncodeDecision (Figure 9-10).
-        fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
+        pub(crate) fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
             let lps = ctx.lps_range((self.range >> 6) & 3);
             self.range -= lps;
             if bin != ctx.mps() {
@@ -764,7 +881,7 @@ mod tests {
         }
 
         /// EncodeBypass (Figure 9-13).
-        fn bypass(&mut self, bin: bool) {
+        pub(crate) fn bypass(&mut self, bin: bool) {
             self.low <<= 1;
             if bin {
                 self.low += self.range;
@@ -781,7 +898,7 @@ mod tests {
         }
 
         /// EncodeTerminate (Figure 9-14) with EncodeFlush (Figure 9-15) for bin 1.
-        fn terminate(&mut self, bin: bool) {
+        pub(crate) fn terminate(&mut self, bin: bool) {
             self.range -= 2;
             if bin {
                 self.low += self.range;
@@ -797,7 +914,7 @@ mod tests {
         }
 
         /// The written bits packed MSB first, zero padded to whole bytes.
-        fn bytes(&self) -> Vec<u8> {
+        pub(crate) fn bytes(&self) -> Vec<u8> {
             self.bits
                 .chunks(8)
                 .map(|c| {
@@ -959,7 +1076,7 @@ mod tests {
         // initValue 154 (m = 0, n = 64): valMps 1, pStateIdx 0 for every QP.
         assert_eq!(Ctx::init(154, 33), ctx_of(0, 1));
         // The struct init uses the same tables.
-        let c = Contexts::init(26);
+        let c = Contexts::init(26, 0);
         assert_eq!(c.sao_type_idx, Ctx::init(200, 26));
         assert_eq!(c.split_cu_flag[0], ctx_of(0, 0));
         assert_eq!(c.sig_coeff_flag.len(), 44);
@@ -980,5 +1097,83 @@ mod tests {
         }
         assert_eq!(TRANS_IDX_LPS[62], 38);
         assert_eq!(TRANS_IDX_LPS[63], 63);
+    }
+
+    #[test]
+    fn init_type_by_slice_type_and_cabac_init_flag() {
+        // eq. 9-7; slice_type 0 B, 1 P, 2 I.
+        assert_eq!(init_type(2, false), 0);
+        assert_eq!(init_type(2, true), 0);
+        assert_eq!(init_type(1, false), 1);
+        assert_eq!(init_type(1, true), 2);
+        assert_eq!(init_type(0, false), 2);
+        assert_eq!(init_type(0, true), 1);
+    }
+
+    #[test]
+    fn init_type_0_rows_are_unchanged() {
+        // The literals the intra-only decoder used before initType 1 and 2 existed.
+        let last = [
+            110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+        ];
+        let sig = [
+            111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107, //
+            125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, //
+            136, 152, 136, 153, 136, 139, 111, 136, 139, 111, //
+            141, 111,
+        ];
+        let g1 = [
+            140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92, 139, 107, 122, 152, //
+            140, 179, 166, 182, 140, 227, 122, 197,
+        ];
+        for q in [0, 26, 51] {
+            let c = Contexts::init(q, 0);
+            let a = |v: u8| Ctx::init(v, q);
+            assert_eq!(c.sao_merge, a(153));
+            assert_eq!(c.sao_type_idx, a(200));
+            assert_eq!(c.split_cu_flag, [139, 141, 157].map(a));
+            assert_eq!(c.cu_transquant_bypass_flag, a(154));
+            assert_eq!(c.part_mode[0], a(184));
+            assert_eq!(c.prev_intra_luma_pred_flag, a(184));
+            assert_eq!(c.intra_chroma_pred_mode, a(63));
+            assert_eq!(c.split_transform_flag, [153, 138, 138].map(a));
+            assert_eq!(c.cbf_luma, [111, 141].map(a));
+            assert_eq!(c.cbf_cb_cr, [94, 138, 182, 154, 154].map(a));
+            assert_eq!(c.cu_qp_delta_abs, [154, 154].map(a));
+            assert_eq!(c.transform_skip_flag, [139, 139].map(a));
+            assert_eq!(c.last_x_prefix, last.map(a));
+            assert_eq!(c.last_y_prefix, last.map(a));
+            assert_eq!(c.coded_sub_block_flag, [91, 171, 134, 141].map(a));
+            assert_eq!(c.sig_coeff_flag, sig.map(a));
+            assert_eq!(c.greater1, g1.map(a));
+            assert_eq!(c.greater2, [138, 153, 136, 167, 152, 152].map(a));
+        }
+    }
+
+    #[test]
+    fn inter_tables_spot_values() {
+        // (initType, merge_flag, merge_idx, pred_mode_flag, abs_mvd_greater0, sao_type_idx,
+        // split_transform_flag[0], sig_coeff_flag[41], greater1[23]) from Tables 9-5 to 9-31.
+        let want = [
+            (1u8, 110u8, 122u8, 149u8, 140u8, 185u8, 124u8, 140u8, 182u8),
+            (2, 154, 137, 134, 169, 160, 224, 140, 182),
+        ];
+        for q in [0, 26, 51] {
+            for (t, merge, idx, pred, mvd, sao, split, sig, g1) in want {
+                let c = Contexts::init(q, t);
+                let a = |v: u8| Ctx::init(v, q);
+                assert_eq!(c.merge_flag, a(merge), "type {t}");
+                assert_eq!(c.merge_idx, a(idx), "type {t}");
+                assert_eq!(c.pred_mode_flag, a(pred), "type {t}");
+                assert_eq!(c.abs_mvd_greater0, a(mvd), "type {t}");
+                assert_eq!(c.sao_type_idx, a(sao), "type {t}");
+                assert_eq!(c.split_transform_flag[0], a(split), "type {t}");
+                assert_eq!(c.sig_coeff_flag[41], a(sig), "type {t}");
+                assert_eq!(c.greater1[23], a(g1), "type {t}");
+                assert_eq!(c.inter_pred_idc, [95, 79, 63, 31, 31].map(a), "type {t}");
+                assert_eq!(c.part_mode, [154, 139, 154, 154].map(a), "type {t}");
+                assert_eq!(c.abs_mvd_greater1, a(198), "type {t}");
+            }
+        }
     }
 }
