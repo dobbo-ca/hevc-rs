@@ -500,6 +500,16 @@ ref() {
     [ -f "$1/out/${f%.*}.yuv" ] && [ ! -f "$1/prefix/${f%.*}.bit" ] || echo "$f"
   done)
   [ -z "$notdec" ] || { echo "parity-arm64: whole stream not decoded or also a prefix:" $notdec >&2; bad=1; }
+  # A whole stream must hold a P or B picture: its intra prefix decodes to fewer pictures.
+  mkdir -p $W/wp $W/wpo
+  run hevc-oracle prefix "$1/whole" $W/wp
+  [ -z "$(ls $W/wp)" ] || run hevc-oracle --threads 1 $W/wp $W/wpo
+  intra=$(ls "$1/whole" | while IFS= read -r f; do
+    s=${f%.*}; w=$(wc -l < "$1/out/$s.info" 2> /dev/null || echo 0); p=0
+    [ -f "$W/wpo/$s.info" ] && p=$(wc -l < "$W/wpo/$s.info")
+    [ "$p" -lt "$w" ] || echo "$f"
+  done)
+  [ -z "$intra" ] || { echo "parity-arm64: whole stream with no P or B picture:" $intra >&2; bad=1; }
   rm -rf $W
   return "${bad:-0}"
 }

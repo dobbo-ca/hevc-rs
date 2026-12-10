@@ -118,18 +118,18 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
    tiles (`TILES_A/B`) and SAO (`SAO_*`). The job fails when a name of `ARM_SET` matches no stream
    or a stream it matches gives no intra prefix. Everything else on aarch64 is covered by the
    cross-tier unit tests and the `*_tiers` fuzz targets (`fuzz-arm64`).
-   `INTER_SET` (`tests/parity/run.sh`) adds whole streams, decoded in full (whole conformance
-   streams with P and B slices, expected to be short low-resolution ones; the first CI run's `.info`
-   lines give the real sizes and slice types, to be recorded here): `MERGE_A` and `MERGE_C` and `PMERGE_A` (merge and parallel merge),
-   `MVCLIP_A` and `MVEDGE_A` (MV clipping, references past the picture edge), `POC_A` (POC and
-   reference lists) and `WP_A_Toshiba` and `WP_B_Toshiba` (weighted prediction). `ref` copies them
+   `INTER_SET` (`tests/parity/run.sh`) adds whole conformance streams with P and B slices, all
+   416x240 8-bit 4:2:0: `MERGE_A` and `MERGE_C` and `PMERGE_A` (merge and parallel merge, 8
+   pictures each), `MVCLIP_A` (5) and `MVEDGE_A` (17) (MV clipping, references past the picture
+   edge), `POC_A` (5, POC and reference lists) and `WP_A_Toshiba` and `WP_B_Toshiba` (256 each,
+   weighted prediction). `ref` copies them
    to `<ref>/whole`, and `arm` decodes `prefix/` and `whole/` into one output tree compared with
    the x86_64 one, so the NEON deblocking with bS 1, inter residuals and motion compensation run on
    aarch64. As for `ARM_SET`, `ref` fails when a name matches no stream or a matched stream gives
-   no `.yuv` (rejected), and `arm` fails when `whole/` lacks a name or its output differs, so a
-   renamed or rejected stream cannot drop out unseen. The whole streams add 8 streams to the
-   uploaded tree; if they are 416x240 8-bit with 10 to 60 pictures each (149,760 bytes a picture)
-   that is an estimate of 10 to 70 MB, unconfirmed until the first CI run.
+   no `.yuv` (rejected) or holds no P or B picture (its intra prefix decodes to as many pictures),
+   and `arm` fails when `whole/` lacks a name or its output differs, so a
+   renamed, rejected or intra-only stream cannot drop out unseen. The whole streams add 563
+   pictures (149,760 bytes each, about 84 MB) to the uploaded tree.
 9. G9 `--stream` equals the default: the oracle pushes one access unit at a time through
    `hevc::Decoder`, pulls after each push and flushes at the end (`tests/common/split.rs` splits the
    stream), and every output file equals that of `decode_into` (docs/inter.md, "Streaming decoder
