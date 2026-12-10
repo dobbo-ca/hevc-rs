@@ -89,6 +89,9 @@ mod heic;
 mod intra;
 mod ledger;
 mod limits;
+// A3 wires motion compensation into the inter CU decode; until then only its tests call it.
+#[cfg_attr(not(test), allow(dead_code))]
+mod mc;
 mod nal;
 mod ps;
 mod residual;
