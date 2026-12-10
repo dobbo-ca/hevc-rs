@@ -11,7 +11,8 @@ are design references only (LGPL: no code, no tables).
 Goal: decode P and B slices of Main and Main 10 streams bit-exact with libde265 and ffmpeg on the
 JCT-VC HEVC_v1 conformance streams, whole streams instead of the intra prefixes. The work is five
 PRs, A1 to A5, each mergeable on its own. A0 (the stateful decoder: push one access unit, pull
-pictures in output order, flush) is a separate step; see [Order with A0](#order-with-a0).
+pictures in output order, flush) is a separate step; see [Order with A0](#order-with-a0) and
+[Streaming decoder (A0)](#streaming-decoder-a0).
 
 Clause numbers: 8.3.x, 8.5.3, 8.6 and 8.7.2 are stable across editions. Sub-clause numbers of
 8.5.3.2 below are those of the editions after 2013 (the 2013-04 edition numbers the temporal and
@@ -345,7 +346,7 @@ NumPicTotalCurr > 1 (7.3.6.1; `list_entry_l1` only in a B slice); otherwise no b
 not in `slice::parse`, so until A5 such a
 stream still gets `InterSlice` and keeps its intra prefix.
 
-`intra_prefix` (decoder.rs:1624) keeps its contract: it cuts at the first picture with a slice
+`intra_prefix` keeps its contract: it cuts at the first picture with a slice
 whose `slice_type` is not 2 (it checks the field as well as matching `Err(InterSlice)`).
 
 ## Threading
@@ -589,6 +590,247 @@ A1 touches `slice.rs`, `ps.rs` and two calls in decoder.rs, and can go in parall
 rewrites the DPB that A0's pull API reads from, so A0 should merge before A2 starts; if it does
 not, A2 builds the DPB in today's per-call `Decoder` and A0 moves it. A0's "memory bounded by the
 DPB" holds with the counts above: at most 16 entries plus the current picture.
+
+## Streaming decoder (A0)
+
+A public, stateful `Decoder`: push access units, pull pictures in output order, flush at the end
+of the stream. Built on the intra code as merged (P and B slices are still `InterSlice`). It is
+specified here, next to A2 which rewrites its DPB; when A0 merges, design.md "Public API" gets
+the type and this section keeps only what A2 needs.
+
+### API
+
+```rust
+/// Decodes a stream given in pieces. Keeps parameter sets, POC state and the DPB between calls;
+/// borrows nothing between calls. `Send`.
+pub struct Decoder { /* private */ }
+
+impl Decoder {
+    /// Annex B input.
+    pub fn new(opts: &Options, limits: &Limits) -> Result<Decoder, Error>;
+    /// MP4 / HEIF input: `config` is the hvcC box payload, read here; every push holds NAL units
+    /// with lengthSizeMinusOne + 1 byte lengths.
+    pub fn with_hvcc(config: &[u8], opts: &Options, limits: &Limits) -> Result<Decoder, Error>;
+    /// Decodes `data`: one or more whole access units (an MP4 sample is one). `tag` comes back
+    /// with every picture of these access units.
+    pub fn push(&mut self, data: &[u8], tag: u64, cancel: &AtomicBool) -> Result<(), Error>;
+    /// The next output picture and the tag of its push.
+    pub fn pull(&mut self) -> Option<(u64, Picture)>;
+    /// End of the bitstream: every picture waiting in the DPB is output.
+    pub fn flush(&mut self) -> Result<(), Error>;
+}
+```
+
+- `Options` and `Limits` are copied; `Picture` is the existing type. No signature keeps a borrow
+  past its call.
+- `new` parses no NAL unit. Error: `AllocLimit` when `max_alloc` is below the ledger's small
+  reserve. `with_hvcc` runs `parse_hvcc` first (`InvalidData`, the order `decode_hvcc_into` has
+  today), then reads the NAL units of the record (every array, in record order, as today) through
+  the NAL loop of a push, so a bad parameter set in it fails the constructor. They are small
+  (the record holds at most 1024 NAL units, each at most `MAX_PS_BYTES`) and take no cancel flag.
+  Only VPS, SPS, PPS and SEI NAL units (types 32..34, 39, 40) of the record are read; any other
+  type is skipped, so no picture is decoded in the constructor.
+  The record is not kept: reading it in the constructor means no push has to, so a first push
+  that fails or is cancelled loses nothing. In-band VPS, SPS and PPS (`hev1`) work at any push.
+- `push`: `data` must end at an access unit boundary. The picture of its last access unit is
+  complete at the end of the call, so its job runs and C.5.2.3 bumps before `push` returns:
+  `pull` after the push of access unit n returns every picture C.5.2 outputs by n, with no lag
+  of one access unit. A picture split over two pushes is an error (`InvalidData`: the coverage
+  check, then "slice segment outside a picture"), never wrong samples.
+- `tag`: the caller's sample index or timestamp. Output order alone cannot pair pictures with
+  samples: a RASL picture skipped after a CRA start (`Run::vcl`), `pic_output_flag` 0
+  (`Run::finish_picture`) and a dropped access unit leave a sample with no picture.
+- `pull` does no work and cannot fail; the picture's bytes leave the ledger (the caller owns it).
+- `flush` is the end of bitstream NAL unit (the type 37 arm of the NAL loop): every waiting
+  picture is output in POC order, then `after_eos` is set, so the next IRAP starts a new coded
+  video sequence (a CRA gets NoRaslOutputFlag 1). Decoding may go on after it: flush, then push
+  from a sync sample is a seek. No cancel flag: every picture in the DPB is already decoded, so
+  a flush only moves pictures. Errors: `AllocLimit` and `OutOfMemory` (the queue entries). A
+  picture bumped by a push that failed on those queue entries waits in the output queue; `flush`
+  outputs it first, and a retried `flush` outputs what is left.
+- Errors of `push`: the variants of `decode_into`. A failing push drops the access unit it fails
+  in: when the error is not `Cancelled` the received slice segments of the current picture are
+  decoded and their error, if any, is returned instead (the rule of `decode_into` today), then
+  the picture and the pending prefix SEI are dropped; the NAL units after the failing one in
+  that push are not read. Parameter sets, POC state and the DPB stay, so the decoder stays
+  usable: the next push goes on (after `Cancelled` too, once the flag is cleared; after
+  `InterSlice` from the next intra picture). The start of the failing picture is not undone
+  (`first_pic`, `after_eos`, `skip_rasl`, `prev_tid0` and the C.5.2.2 handling of the DPB have
+  run): a failed IRAP push has used up the start of its coded video sequence, so retrying it as
+  it is gives a CRA NoRaslOutputFlag 0. After such an error, `flush` and seek to a sync sample. After A2, a picture whose reference was dropped is
+  `InvalidData("missing reference picture")` until the next IRAP.
+- `NoPicture` is a whole-stream result: `push` and `flush` give `Ok` when a stream has no
+  picture yet.
+- After an error, `flush` and pull is not always the output of `decode_into`. A picture ends at
+  the next slice segment with first_slice_segment_in_pic_flag in `decode_into`, but at the end
+  of its push here. If a non-VCL NAL unit at the start of the next access unit fails (a bad
+  parameter set, a NAL unit header with the forbidden bit, an SEI that hits `AllocLimit`),
+  `decode_into` still has that picture open, decodes its slices only to pick the error and drops
+  it; the stream decoder has output it. So the pictures of `decode_into` are those of the
+  stream decoder with at most one missing (the last picture before the error), not equal to
+  them. The error variant can differ too: a picture that fails after its last VCL NAL unit
+  (coverage, filters, hash) and a NAL unit before the next picture that fails as well give the
+  later error in `decode_into` and the picture's in the stream decoder.
+
+### Limits
+
+- `max_alloc`: one ledger per decoder, reset in the constructor; the peak of everything the
+  decoder holds at once over its life. During a push: what a call holds today. Between pushes:
+  the stored parameter sets, the DPB, pending prefix SEI, and the pictures not pulled yet (a
+  caller that never pulls gets `AllocLimit`).
+- Bound between pushes: the DPB holds at most `sps_max_num_reorder_pics` output pictures, at
+  most 15 (`finish_picture` bumps above it, and ps.rs:478-479 bound it by
+  `sps_max_dec_pic_buffering_minus1` <= 15), cropped (the intra DPB keeps no frame). A push adds
+  the current picture (frame, slice segments, SAO copy, its output picture) as today. With a
+  pull after each push, memory does not grow with the stream. After A2 the entries are
+  `RefPic`s, at most 16 ([Memory](#memory-and-the-limits-charge)).
+- The ready queue is `VecDeque<(u64, Picture, usize)>` (the `usize`: the bytes booked for the
+  picture, released by `pull`). `to_picture` already books `2 * size_of::<Picture>()` of output
+  capacity per picture; `commit` books `2 * 16` more for the tag and the byte count.
+- `max_pictures`: pictures started in one push (a push is "one call"). The wrappers push once,
+  so their meaning does not change; a count per decoder would stop a 60 fps video after 68 s at
+  the default 4096.
+- `max_width`, `max_height`, `max_pixels`, `max_metadata`: unchanged (activation, SEI).
+
+### Structure in decoder.rs
+
+Today's private `Decoder<'a, 'p>` borrowed the ledger, options, limits, cancel flag and output
+`Vec` for one call. A0 splits it into what lives between access units and what lives in a call:
+
+- `pub struct Decoder { ledger: Ledger, opts: Options, limits: Limits, len_size: Option<usize>,
+  st: State }`: `len_size` None is Annex B. There is no copy of the hvcC record: `with_hvcc`
+  reads it at once.
+- `struct State` (owned, no lifetime): `store`, `dpb: Vec<Waiting>`, `done`, `order`,
+  `next_ticket`, `first_pic`, `after_eos`, `skip_rasl`, `prev_tid0`, `pending: SeiSet`, `ready`
+  and `tag` (the tag of the push in progress). Nothing in it borrows the input: `Store` holds
+  parsed `Arc<Sps>` / `Arc<Pps>`, SEI payloads and RBSPs are copies. `Waiting` and `order` carry
+  the tag.
+- `struct Run<'a, 'p>`: today's `Decoder` renamed, one per push: `ledger: &'a Ledger`,
+  `opts: &'a Options`, `limits: &'a Limits`, `cancel: &'a AtomicBool`, `st: &'a mut State`,
+  `out: Option<&'a mut Vec<Picture>>`, `cur`, `pool`, `pictures`, `retired`, `spent`, `late`,
+  `replay`, `cancelled`. `push_with` destructures `self` (`let Decoder { ledger, opts, limits,
+  st, .. } = self`) into disjoint borrows, so `Cur`, `Pending`, `Booked`, `Held` and `Job` keep
+  their `'a` and every drop-order rule of threading.md as they are; method bodies change `self.x`
+  to `self.st.x` for the `State` fields.
+- At the start and end of every push: `cur` is None (a push ends its access unit), no job is in
+  flight, `spent` and `late` are empty and `retired == next_ticket`. That is why those stay in
+  `Run`, and why no picture is ever in flight between calls. `next_ticket` lives across pushes,
+  so `Run::new` sets `retired = st.next_ticket`; starting it at 0 would make `release` defer
+  every release into `late` and `retire` park every picture in `spent` from the second push on,
+  and the ledger would leak until `AllocLimit`. The unit test `ledger_is_balanced_after_every_push`
+  checks `left()` after each of several pushes.
+- `commit`: with `out` (the wrappers) as today, `out.try_reserve(1)` and the bytes stay booked;
+  without, to `ready`, booking `2 * 16` first.
+- One NAL loop: `fn push_with<'n, I>(&mut self, nals: I, tag: u64, cancel, out:
+  Option<&mut Vec<Picture>>) -> (Result<()>, bool)` over any iterator of NAL units (the caller
+  builds it: `nal::annexb(data)`, `nal::length_prefixed(data, n)`, or the hvcC NAL units chained
+  with the samples, as `decode_hvcc_into` chains them today). With `out` it is today's
+  `attempt_with` + `drive`: a scope with picture workers when `max_threads` > 1; at the end of
+  the data `finish_picture`, `flush`, `finish_jobs`, then `NoPicture` when `pictures` is 0; on an
+  error `recover` (decode the open picture's slices, flush); it returns the replay flag. Without
+  `out` (public `push`): no scope, no pool; at the end `finish_picture` and `finish_jobs` (no
+  `flush`, no `NoPicture`); on an error `recover` decodes the open picture's slices for the
+  error, drops the picture and the pending prefix SEI, and does not flush.
+- Public `flush`: a `Run` with no pool runs `flush()`, then `st.after_eos = true`.
+- Wrappers: `attempt` builds a `Decoder` (Annex B state; the length-prefixed wrapper chains
+  `&hv.nals` before the samples, borrowed, so nothing new is charged) and calls
+  `push_with(make(), 0, cancel, Some(out))`; on replay `run` cuts `out` back and runs a new
+  `Decoder` with `max_threads` 1, as today. `decode`, `decode_hvcc` sit on top as today. The NAL
+  sequence, the ledger (new, from zero), the end-of-stream and error sequences and the pool are
+  those of today's call, so the output and the errors are unchanged. `probe`, `probe_hvcc`,
+  `intra_prefix` (they use `Store` alone) and heic.rs (it calls `decode_hvcc_into`) do not
+  change.
+
+### Threading
+
+The rule: picture workers run only in the whole-stream entry points. `Decoder::push` decodes
+each picture inline at the end of its access unit, with deblocking and SAO in up to
+`max_threads` bands (the "no picture worker" case of threading.md). No thread outlives a call.
+
+Why: the determinism of threading.md rests on the replay, which runs the call again serially
+from a new state over the same input. A wrapper has both; a push on a decoder with history has
+neither (the earlier access units are gone, and `State` and the ledger would need a snapshot). A
+pool kept across pushes would also need `'static` workers and an owned stop flag, which
+threading.md turned down. Cost: an all-intra stream pushed one access unit at a time loses
+picture parallelism (the bands stay). An inter stream loses nothing: P and B pictures are a
+barrier and decode one at a time anyway ([Threading](#threading)). If a measured all-intra
+streaming case needs more: a pool owned by the `Decoder` and a `State` snapshot per push for the
+replay, as its own design.
+
+### For A2
+
+`Decoder::dpb` and `Decoder::dropped` in the A2 text above become `State::dpb` and
+`Run::dropped`. A `RefPic` in `State` outlives a push, so its `Booked` cannot borrow the ledger:
+A2 makes `Decoder::ledger` an `Arc<Ledger>`, the booking of a `RefPic` holds a clone, and `Run`
+still borrows `&Ledger`.
+
+### Docs in the A0 PR
+
+design.md "Public API" (the type); the lib.rs crate docs (a doc-test: push, pull, flush);
+limits.md (`max_alloc` over the decoder's life, pulled pictures released, `max_pictures` per
+push); threading.md (the rule above); README.
+
+### Tests
+
+Unit (decoder.rs, with the encoder of `tests/common` included by path):
+
+- `Decoder: Send`.
+- Ledger (`ledger_is_balanced_after_every_push`): after each of four pushes and pulls, and after
+  a flush, `left()` is the same value, less than after the constructor by the stored parameter
+  sets; a failing push leaves `left()` as before it. This is the check that `Run` starts with
+  `retired = st.next_ticket`.
+
+Integration (new `tests/stream.rs` on the `tests/common` streams; `tests/common/split.rs` is an
+access unit splitter for Annex B, shared by the tests, `examples/oracle.rs` and the fuzz target):
+
+- The splitter follows the picture boundary of the decoder, 7.4.2.4.4: a picture ends at a VCL
+  NAL unit with first_slice_segment_in_pic_flag 1. A parameter set or a prefix SEI may sit
+  between two slice segments of one picture, so the non-VCL NAL units that can start an access
+  unit (AUD, VPS, SPS, PPS, prefix SEI, types 41..44 and 48..55) are held back after a VCL NAL
+  unit. At the next VCL NAL unit: with the flag 1 they start the new access unit, else they stay
+  in the current one; at the end of the stream they are an access unit of their own. NAL units
+  of other layers are ignored, as the decoder does. Test:
+  `the_splitter_holds_back_units_until_the_next_slice_segment`.
+- Equality (`every_stream_gives_the_pictures_of_decode_into`): the streams that the test encoder
+  builds for `tests/threads.rs` and `tests/limits.rs` (sizes, several pictures, parameter sets
+  before every picture, a large SPS, `pic_output_flag` 0, a failing last picture, a P slice, no
+  input), at `max_threads` 1 and 8 and three `Options`, pushed 1, 2 and 3 access units per call
+  and all in one, with a pull after each push and a flush at the end, give the pictures of
+  `decode_into` (an input with no picture: `NoPicture` there, `Ok` and nothing here); on an
+  error, the same error and pictures. The same through `common::hvc1` against `decode_hvcc`,
+  one sample per push. Default `Limits`: a push ends its picture before the next access unit's
+  parameter sets, so under a tight `max_alloc` the streaming run can need less. The encoder has
+  no reordering, SEI messages or inter pictures; those are covered by G9.
+- Errors: IDR, an access unit that fails (a last picture that does not end its slice data, then
+  a P slice), IDR: the middle push gives the error `decode_into` gives for the same two access
+  units, the others succeed, two pictures come out with tags 0 and 2. A NAL unit with the
+  forbidden bit set at the start of the second access unit: `decode_into` gives the error and no
+  picture, the stream decoder the error and the first picture. A set cancel flag: `Cancelled`,
+  nothing output; cleared, the next push decodes.
+- hvcC: a bad SPS in the record fails the constructor; a first push that is cancelled does not
+  lose the parameter sets (the next push decodes).
+- Pull timing: with `sps_max_num_reorder_pics` 0 each push yields its own picture, none for a
+  picture with `pic_output_flag` 0; the tag is that of the push.
+- Flush: on a new decoder `Ok` and nothing; twice is once; flush and then the same stream again
+  equals `decode` of the stream, an end of bitstream NAL unit and the stream.
+- Limits: `max_pictures` 1 lets one-picture pushes go on and fails a push of two with
+  `PictureLimit`; `max_alloc` below one picture is `AllocLimit` at the push, not in the
+  constructor. In `tests/limits.rs` (the counting allocator): the heap peak of 200 access units
+  pushed and pulled one at a time is within `max_alloc` and no higher than that of 4 (plus a
+  small slack).
+- The existing tests, unchanged, are the check that the wrappers kept their output.
+
+CI: `examples/oracle.rs --stream` splits each corpus stream with the same rule, pushes one
+access unit at a time, pulls after each and flushes at the end (on an error: flush, pull, write
+the `.err` as today). New gate G9 in `tests/parity/run.sh`: `--stream` output equals the default
+output on every conformance stream, next to G5. The `decode` fuzz target also decodes its input
+one access unit at a time and compares with `decode_into` (`check_stream`): the same pictures
+when `decode_into` succeeds (its `NoPicture` is `Ok` with none here), and the same `is_err()`
+when it fails, with the pictures of `decode_into` equal to those of the stream decoder less at
+most one (the picture before the error, see the API text; not a prefix, because a flush outputs
+in POC order). Not compared when `decode_into` gives `AllocLimit`, `OutOfMemory` or
+`PictureLimit` (the last counts per push here), or the stream decoder `AllocLimit` or
+`OutOfMemory`. The error variant is not compared there, for the reason in the API text.
 
 ## SIMD (after A5)
 

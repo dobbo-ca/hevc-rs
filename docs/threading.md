@@ -117,6 +117,17 @@ that filters the picture. Band tests run 1, 2, 3, 5 and 64 bands against one (SA
 tier; deblocking on the tier of the process, and `deblock::tests::tiers_match_scalar` compares every
 tier with scalar).
 
+## The streaming decoder
+
+Picture workers run only in the whole-stream entry points (`decode`, `decode_into`,
+`decode_hvcc`, `decode_hvcc_into`, `decode_heic`). `Decoder::push` decodes each picture inline at
+the end of its access unit, with deblocking and SAO in up to `max_threads` bands (the "no
+picture worker" case below), and no thread outlives a call. The replay that makes the whole-stream
+calls deterministic reruns a call serially from a new state over the same input; a push on a
+decoder with history has neither, so it has no workers. An all-intra stream pushed one access
+unit at a time loses picture parallelism, not the bands. docs/inter.md, "Streaming decoder
+(A0)", has the reasoning and what a pool kept across pushes would need.
+
 ## How the threads are split
 
 `max_threads` is the total of live threads of the call, the band threads included.

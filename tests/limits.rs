@@ -600,6 +600,42 @@ fn heap_peak_stays_under_max_alloc_and_no_thread_is_spawned() {
         }
     }
 
+    // The streaming decoder holds the DPB, not the stream: 200 pictures pushed and pulled one at
+    // a time peak no higher than 4 (the same memory plus the allocator's slack), within
+    // `max_alloc`.
+    {
+        let stream_peak = |n: usize| {
+            let s = common::stream(&common::Spec {
+                width: 128,
+                height: 128,
+                pictures: n,
+                ..Default::default()
+            });
+            let aus = common::access_units(&s);
+            let limits = Limits {
+                max_alloc: 8 << 20,
+                max_threads: 1,
+                ..Limits::default()
+            };
+            let (limit, peak) = peaked(|| {
+                let mut d = hevc::Decoder::new(&opts, &limits)?;
+                for (i, au) in aus.iter().enumerate() {
+                    d.push(au, i as u64, &cancel)?;
+                    drop(d.pull());
+                }
+                d.flush()
+            });
+            assert!(!limit);
+            peak
+        };
+        let (few, many) = (stream_peak(4), stream_peak(200));
+        assert!(many <= 8 << 20, "peak {many} over max_alloc");
+        assert!(
+            many <= few + few / 8 + (16 << 10),
+            "the peak grows with the stream: {few} for 4 pictures, {many} for 200"
+        );
+    }
+
     // Threads: the peak during decodes is the test's own, plus the sampler, plus at most
     // max_threads - 1 workers and band threads together (none at max_threads 1). Six pictures,
     // so the workers start; and four real 512x512 pictures, so that a picture run on the calling

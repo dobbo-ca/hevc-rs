@@ -51,6 +51,33 @@
 //! let r = hevc::decode(&[], &Options::default(), &none, &cancel);
 //! assert_eq!(r.unwrap_err(), Error::AllocLimit);
 //! ```
+//!
+//! # Streaming
+//!
+//! [`Decoder`] takes a stream in pieces: push one access unit (an MP4 sample, or the NAL units of
+//! one picture of an Annex B stream), pull the pictures in output order, flush at the end. It
+//! keeps the parameter sets and the pictures waiting for output between calls; its memory is the
+//! DPB plus the pictures you have not pulled, charged to `max_alloc` over its whole life, and
+//! `max_pictures` counts the pictures of one push. Each picture is decoded inside its push, on the
+//! calling thread (deblocking and SAO in up to `max_threads` bands); the pictures are those of
+//! [`decode`] over the whole stream. A failing push drops its access unit and the decoder goes
+//! on. [`Decoder::with_hvcc`] takes MP4 samples.
+//!
+//! ```
+//! use hevc::{Decoder, Limits, Options};
+//! use std::sync::atomic::AtomicBool;
+//!
+//! let cancel = AtomicBool::new(false);
+//! let mut d = Decoder::new(&Options::default(), &Limits::default()).unwrap();
+//! // A sample or an access unit per push; the tag comes back with its pictures.
+//! d.push(&[], 7, &cancel).unwrap();
+//! while let Some((tag, picture)) = d.pull() {
+//!     println!("sample {tag}: picture {}", picture.poc);
+//! }
+//! // The end of the stream: the pictures still waiting come out.
+//! d.flush().unwrap();
+//! assert!(d.pull().is_none());
+//! ```
 
 #![deny(
     unsafe_code,
@@ -104,7 +131,7 @@ mod slice;
 mod transform;
 
 pub use decoder::{
-    decode, decode_hvcc, decode_hvcc_into, decode_into, intra_prefix, probe, probe_hvcc,
+    Decoder, decode, decode_hvcc, decode_hvcc_into, decode_into, intra_prefix, probe, probe_hvcc,
 };
 pub use error::Error;
 pub use heic::{Axis, Clap, HeicImage, Transform, decode_heic, decode_heic_item};

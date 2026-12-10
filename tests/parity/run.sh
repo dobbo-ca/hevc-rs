@@ -284,6 +284,8 @@ full() {
   run hevc-oracle probe $W/in $W/probe
   run hevc-oracle --threads 1 $W/prefix $W/rs1
   run hevc-oracle $W/prefix $W/rsn
+  # G9: the streaming decoder (one access unit per push) gives the same files.
+  run hevc-oracle --threads 1 --stream $W/prefix $W/rss
   run hevc-oracle --threads 1 --no-filters $W/prefix $W/rsnf
   # G8: the lower SIMD tiers give the same files as the default (best) tier, avx512 on the CI
   # hosts.
@@ -399,6 +401,8 @@ EOT
   find $W/rs1 -type f -name '*.info' -exec grep -lw bad {} + 2> /dev/null | sed 's#.*/##; s#\.info$#: hash bad#' | sort > $W/d-hash
   # G5: threads.
   diff -rq $W/rs1 $W/rsn > $W/d-threads
+  # G9: streaming decoder.
+  diff -rq $W/rs1 $W/rss > $W/d-stream
   # G8: SIMD tiers.
   { diff -rq $W/rs1 $W/rs-scalar; diff -rq $W/rs1 $W/rs-avx2; } > $W/d-tiers
   # G7: HEIC, hevc-rs vs libheif; G7t: the same with the transforms applied.
@@ -439,6 +443,7 @@ EOT
   gate "G4 decoded picture hash (no bad)" $W/d-hash soft
   gate "G5 1 thread vs default threads" $W/d-threads
   gate "G8 HEVC_SIMD=scalar and avx2 vs the default tier" $W/d-tiers
+  gate "G9 streaming decoder (--stream) vs decode_into" $W/d-stream
   echo "| G6 (report only) dec265 vs hevc-rs, deblocking and SAO off | $(wc -l < $W/d-nofilters) diff lines |" >> "$REP/summary.md"
   gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
   gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm

@@ -9,6 +9,10 @@
 // Each test crate uses a part of this module.
 #![allow(dead_code)]
 
+mod split;
+#[allow(unused_imports)] // Not every test crate splits streams.
+pub use split::access_units;
+
 /// Which stream [`stream`] builds.
 #[derive(Clone, Copy, Default)]
 pub struct Spec {

@@ -1,16 +1,21 @@
 //! Parity oracle (docs/design.md, "Oracles and parity").
 //!
-//! `oracle [--threads N] [--no-filters] <in-dir> <out-dir>` decodes every `.bit`, `.bin`,
+//! `oracle [--threads N] [--no-filters] [--stream] <in-dir> <out-dir>` decodes every `.bit`, `.bin`,
 //! `.hevc` and `.265` file (Annex B) under in-dir and writes `<name>.yuv`, `<name>.info` and
 //! `<name>.sei` (informational: per picture, the SEI message count and `type:len` list), or
 //! `<name>.err`. `oracle probe <in-dir> <out-dir>` writes `<name>.probe`. `oracle prefix
 //! <in-dir> <out-dir>` writes `<name>.bit`, the NAL units before the first P or B picture.
 //! `<name>` is the path relative to in-dir, without the extension, with `/` replaced by `__`.
+//! `--stream` decodes through `hevc::Decoder` (one access unit per push, a pull after each, a
+//! flush at the end) instead of `decode_into`; the output files are the same (gate G9).
 
-use hevc::{ChromaFormat, Error, Limits, Options, Samples};
+use hevc::{ChromaFormat, Decoder, Error, Limits, Options, Picture, Samples};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+
+#[path = "../tests/common/split.rs"]
+mod split;
 
 const EXTENSIONS: [&str; 4] = ["bit", "bin", "hevc", "265"];
 
@@ -63,15 +68,66 @@ fn chroma(c: ChromaFormat) -> u32 {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: oracle [--threads N] [--no-filters] <in-dir> <out-dir>\n       oracle probe <in-dir> <out-dir>\n       oracle prefix <in-dir> <out-dir>"
+        "usage: oracle [--threads N] [--no-filters] [--stream] <in-dir> <out-dir>\n       oracle probe <in-dir> <out-dir>\n       oracle prefix <in-dir> <out-dir>"
     );
     std::process::exit(2);
 }
 
-fn decode_one(name: &str, data: &[u8], opts: &Options, limits: &Limits, outdir: &Path) {
+/// The pictures of `data` through the streaming decoder: one access unit per push, a pull after
+/// each, a flush at the end (after an error too). The result is that of `decode_into`: `Ok` with
+/// no picture is `NoPicture`.
+fn stream_pictures(
+    data: &[u8],
+    opts: &Options,
+    limits: &Limits,
+) -> (Result<(), Error>, Vec<Picture>) {
     let cancel = AtomicBool::new(false);
     let mut pics = Vec::new();
-    let r = hevc::decode_into(data, opts, limits, &cancel, &mut pics);
+    let mut d = match Decoder::new(opts, limits) {
+        Ok(d) => d,
+        Err(e) => return (Err(e), pics),
+    };
+    let mut r = Ok(());
+    for (i, au) in split::access_units(data).into_iter().enumerate() {
+        if let Err(e) = d.push(au, i as u64, &cancel) {
+            r = Err(e);
+            break;
+        }
+        pics.extend(std::iter::from_fn(|| d.pull()).map(|(_, p)| p));
+    }
+    if let Err(e) = d.flush()
+        && r.is_ok()
+    {
+        r = Err(e);
+    }
+    pics.extend(std::iter::from_fn(|| d.pull()).map(|(_, p)| p));
+    // `decode_into` says NoPicture only when no picture was started; Ok with no output picture
+    // (pic_output_flag 0) stays Ok. Ask it in the empty case.
+    if r.is_ok()
+        && pics.is_empty()
+        && hevc::decode_into(data, opts, limits, &cancel, &mut Vec::new()) == Err(Error::NoPicture)
+    {
+        r = Err(Error::NoPicture);
+    }
+    (r, pics)
+}
+
+fn decode_one(
+    name: &str,
+    data: &[u8],
+    opts: &Options,
+    limits: &Limits,
+    stream: bool,
+    outdir: &Path,
+) {
+    let (r, pics) = if stream {
+        stream_pictures(data, opts, limits)
+    } else {
+        let cancel = AtomicBool::new(false);
+        let mut pics = Vec::new();
+        let r = hevc::decode_into(data, opts, limits, &cancel, &mut pics);
+        (r, pics)
+    };
     // A P or B slice after at least one picture is the end of the intra prefix, not an error.
     let err = match r {
         Err(Error::InterSlice) if !pics.is_empty() => None,
@@ -136,6 +192,7 @@ fn main() {
         check_hash: true,
         ..Options::default()
     };
+    let mut stream = false;
     let mut pos = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -146,6 +203,7 @@ fn main() {
                     .and_then(|v| v.parse().ok())
                     .unwrap_or_else(|| usage())
             }
+            "--stream" => stream = true,
             "--no-filters" => {
                 opts.deblocking = false;
                 opts.sao = false;
@@ -180,7 +238,7 @@ fn main() {
                 // No file: the C oracles have nothing to decode.
                 Err(e) => eprintln!("{name}: no prefix ({e})"),
             },
-            _ => decode_one(&name, &data, &opts, &limits, outdir),
+            _ => decode_one(&name, &data, &opts, &limits, stream, outdir),
         }
     }
 }
