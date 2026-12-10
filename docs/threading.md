@@ -84,8 +84,9 @@ jobs in flight have finished (the front end waits for them).
   - The discard of the DPB (`no_output_of_prior_pics`) and a front-end error wait for the jobs
     in flight first (`Decoder::discard_all`, `Decoder::fail`), so the buffers of the failing NAL
     unit are given back after them.
-  - A reference picture (`RefPic`: the planes of a finished picture, charged until the last
-    holder drops it) that the reference picture set removes from the DPB while jobs are in flight
+  - A reference picture (`RefPic`: the planes of a finished picture and its compressed motion
+    field `col`, charged until the last holder drops it; `Cur::refs` holds `Arc`s of the pictures
+    its slices reference, so they stay alive until the inter picture retires) that the reference picture set removes from the DPB while jobs are in flight
     is not dropped there: it waits in `Run::dropped` with the barrier `next_ticket` and is
     dropped once every earlier picture is retired (`Run::drop_ref`, `apply_late`). A result that
     arrives after its entry was removed waits the same way (`Run::attach`).

@@ -445,28 +445,39 @@ EOT
   gate "G8 HEVC_SIMD=scalar and avx2 vs the default tier" $W/d-tiers
   gate "G9 streaming decoder (--stream) vs decode_into" $W/d-stream
   echo "| G6 (report only) dec265 vs hevc-rs, deblocking and SAO off | $(wc -l < $W/d-nofilters) diff lines |" >> "$REP/summary.md"
-  # A3 (report only): the whole streams, P and B slices included, through the oracle built with
-  # --features unstable-inter. The samples of inter pictures are a placeholder until motion
-  # compensation is wired in, so only the error token of each stream is looked at (a syntax
-  # desync mostly ends in `invalid`). One stream at a time keeps the whole-stream .yuv files off
+  # A3 and A3b (report only): the whole streams, P and B slices included, through the oracle built
+  # with --features unstable-inter, filters off, one run per stream. A3 looks at the error token (a
+  # syntax desync mostly ends in `invalid`); A3b compares the samples with dec265 run with
+  # --disable-deblocking --disable-sao. One stream at a time keeps the whole-stream .yuv files off
   # the disk.
-  : > $W/inter-err
+  : > $W/inter-err; : > $W/inter-nf
   if command -v hevc-oracle-inter > /dev/null; then
     for f in $W/in/*; do
       [ -f "$f" ] || continue
       b=${f##*/}; s=${b%.*}
       rm -rf $W/it-in $W/it-out; mkdir -p $W/it-in
       ln -s "$f" "$W/it-in/$b"
-      if hevc-oracle-inter --threads 1 $W/it-in $W/it-out > /dev/null 2>&1; then
+      if hevc-oracle-inter --threads 1 --no-filters $W/it-in $W/it-out > /dev/null 2>&1; then
         [ -f "$W/it-out/$s.err" ] && echo "$s: $(cat "$W/it-out/$s.err")" >> $W/inter-err
       else
         echo "$s: $(cat "$W/it-out/$s.err" 2> /dev/null || echo oracle failed)" >> $W/inter-err
       fi
+      if [ -f "$W/it-out/$s.err" ] || [ ! -f "$W/it-out/$s.yuv" ]; then
+        echo "$s: hevc-rs-error" >> $W/inter-nf
+      elif ! dec265 -q --disable-deblocking --disable-sao -o "$W/it-de.yuv" "$f" > /dev/null 2>&1; then
+        echo "$s: dec265-failed" >> $W/inter-nf
+      elif cmp -s "$W/it-de.yuv" "$W/it-out/$s.yuv"; then
+        echo "$s: equal" >> $W/inter-nf
+      else
+        echo "$s: differs ($(cmp "$W/it-de.yuv" "$W/it-out/$s.yuv" 2>&1 | head -n 1))" >> $W/inter-nf
+      fi
     done
-    rm -rf $W/it-in $W/it-out
+    rm -rf $W/it-in $W/it-out $W/it-de.yuv
   fi
   echo "| A3 (report only) unstable-inter whole streams: streams with an error / invalid | $(wc -l < $W/inter-err) / $(grep -c ': invalid$' $W/inter-err) |" >> "$REP/summary.md"
+  echo "| A3b (report only) unstable-inter, filters off, vs dec265: equal / differs / hevc-rs error / dec265 failed | $(grep -c ': equal$' $W/inter-nf) / $(grep -c ': differs' $W/inter-nf) / $(grep -c ': hevc-rs-error$' $W/inter-nf) / $(grep -c ': dec265-failed$' $W/inter-nf) |" >> "$REP/summary.md"
   cp $W/inter-err "$REP/inter-errors.txt"
+  cp $W/inter-nf "$REP/inter-nofilters.tsv"
   gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
   gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm
   [ -s $W/ffprobe-failed ] && { echo; echo "ffprobe failed (G1 skips them), first 50:"; echo; head -n 50 $W/ffprobe-failed | sed 's/^/    /'; } >> "$REP/summary.md"
