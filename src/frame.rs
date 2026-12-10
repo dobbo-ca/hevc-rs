@@ -33,6 +33,9 @@ pub(crate) const NO_FILTER_BYPASS: u8 = 2;
 pub(crate) const PRED_SKIP: u8 = 1;
 /// `pred` bit 1: the CU is inter predicted (CuPredMode MODE_INTER).
 pub(crate) const PRED_INTER: u8 = 2;
+/// `pred` bit 2: the cell is in a luma transform block of an inter CU with non-zero coefficients
+/// (cbf_luma 1), for the boundary strength (8.7.2.4).
+pub(crate) const PRED_CODED: u8 = 4;
 
 /// SAO parameters of one CTB (7.3.8.3, 7.4.9.3), per component index (0 = Y, 1 = Cb, 2 = Cr).
 /// For Cb and Cr the syntax sends one `sao_type_idx_chroma` and one `sao_eo_class_chroma`; the
@@ -103,16 +106,16 @@ pub(crate) struct Frame {
     pub intra_mode: Vec<u8>,
     /// [`NO_FILTER_PCM`] | [`NO_FILTER_BYPASS`] per 4x4 cell.
     pub no_filter: Vec<u8>,
-    /// Deblocking boundary strength (0 or 2) of the vertical edge on the left side of each 4x4
+    /// Deblocking boundary strength (0, 1 or 2) of the vertical edge on the left side of each 4x4
     /// cell.
     pub edge_v: Vec<u8>,
-    /// Deblocking boundary strength (0 or 2) of the horizontal edge on the top side of each 4x4
+    /// Deblocking boundary strength (0, 1 or 2) of the horizontal edge on the top side of each 4x4
     /// cell.
     pub edge_h: Vec<u8>,
     /// CtDepth per 4x4 cell (ctxInc of split_cu_flag).
     pub ct_depth: Vec<u8>,
-    /// [`PRED_SKIP`] | [`PRED_INTER`] per 4x4 cell. Empty until the first P or B slice of the
-    /// picture books it ([`Frame::book_inter`]); an intra picture never has it.
+    /// [`PRED_SKIP`] | [`PRED_INTER`] | [`PRED_CODED`] per 4x4 cell. Empty until the first P or B
+    /// slice of the picture books it ([`Frame::book_inter`]); an intra picture never has it.
     pub pred: Vec<u8>,
     /// The motion of each 4x4 cell, set for every prediction unit of an inter CU. Empty until
     /// [`Frame::book_inter`]; read through `pred` bit 1 (a cell of an intra CU keeps NONE).

@@ -11,8 +11,7 @@ pub enum Error {
     /// Valid HEVC that this decoder does not handle (profile, chroma format, range extension
     /// tool); the text says which.
     Unsupported(&'static str),
-    /// A P or B slice: this decoder handles intra pictures only. The `_into` entry points keep
-    /// the pictures decoded before it.
+    /// Not returned since P and B slices decode; kept so that code matching on it still compiles.
     InterSlice,
     /// The stream holds no decodable picture.
     NoPicture,
@@ -37,7 +36,7 @@ impl fmt::Display for Error {
         match self {
             Self::InvalidData(s) => write!(f, "hevc: invalid data: {s}"),
             Self::Unsupported(s) => write!(f, "hevc: unsupported: {s}"),
-            Self::InterSlice => f.write_str("hevc: P or B slice (only intra pictures are decoded)"),
+            Self::InterSlice => f.write_str("hevc: P or B slice (not returned)"),
             Self::NoPicture => f.write_str("hevc: no picture in the stream"),
             Self::WidthLimit => f.write_str("hevc: picture width over the limit"),
             Self::HeightLimit => f.write_str("hevc: picture height over the limit"),

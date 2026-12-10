@@ -1,9 +1,8 @@
-//! P and B pictures from the test encoder in `common` (`Spec::inter`): with the `unstable-inter`
-//! feature the decoder derives their motion and predicts their samples, the result does not
-//! depend on `max_threads` or on how the access units are pushed, and the pictures of `Skip` and
-//! `Shift` streams equal an independent reconstruction (the loop filters are off: the encoder
-//! writes random SAO parameters, and bS is not derived yet); without the feature the first P
-//! picture ends the decode (docs/inter.md, "Feature gate").
+//! P and B pictures from the test encoder in `common` (`Spec::inter`): the decoder derives their
+//! motion and predicts their samples, the result does not depend on `max_threads` or on how the
+//! access units are pushed, and the pictures of `Skip` and `Shift` streams equal an independent
+//! reconstruction (deblocking on: every inter edge of these streams has bS 0; SAO off, the
+//! encoder writes random SAO parameters). `intra_prefix` still cuts at the first P picture.
 
 mod common;
 
@@ -30,7 +29,6 @@ fn spec(width: u32, height: u32, pictures: usize, mode: Inter) -> Spec {
     }
 }
 
-#[cfg(feature = "unstable-inter")]
 #[test]
 fn skip_and_amvp_streams_parse() {
     use hevc::Decoder;
@@ -69,20 +67,17 @@ fn skip_and_amvp_streams_parse() {
     }
 }
 
-#[cfg(not(feature = "unstable-inter"))]
 #[test]
-fn inter_streams_stop_at_the_first_p_picture() {
+fn intra_prefix_cuts_at_the_first_p_picture() {
     let opts = Options::default();
     for mode in [Inter::Skip, Inter::Amvp, Inter::Shift] {
         let s = common::stream(&spec(64, 64, 5, mode));
-        let mut out = Vec::new();
-        let r = hevc::decode_into(&s, &opts, &limits(1), &NO, &mut out);
-        assert_eq!(r, Err(hevc::Error::InterSlice), "{mode:?}");
-        assert_eq!(out.len(), 1, "{mode:?}");
-        // The intra prefix is the IDR picture alone, and decodes to the same picture.
+        let first = hevc::decode(&s, &opts, &limits(1), &NO).unwrap();
+        // The intra prefix is the IDR picture alone, and decodes to the first picture.
         let prefix = hevc::intra_prefix(&s, &limits(1)).unwrap();
         let kept = hevc::decode(&prefix, &opts, &limits(1), &NO).unwrap();
-        assert!(kept == out, "{mode:?}");
+        assert_eq!(kept.len(), 1, "{mode:?}");
+        assert!(kept[0] == first[0], "{mode:?}");
     }
 }
 
@@ -92,7 +87,6 @@ fn inter_streams_stop_at_the_first_p_picture() {
 /// I0 I1 P2 (I0 goes to a worker, P2 waits for it) and I0 I1 P2 I3 I4 P5 (the pool starts at I3,
 /// P5 waits for I3 and I4), with P and with B pictures; the output pictures are the same at 1, 2
 /// and 8 threads and when the access units are pushed one at a time.
-#[cfg(feature = "unstable-inter")]
 #[test]
 fn mixed_i_p_b_streams_do_not_depend_on_threads() {
     use hevc::Decoder;
@@ -139,19 +133,17 @@ fn mixed_i_p_b_streams_do_not_depend_on_threads() {
     }
 }
 
-/// Options without the loop filters: the encoder writes random SAO parameters, and a skipped CU
-/// marks no deblocking edge (bS comes with a later step), so only the prediction is compared.
-#[cfg(feature = "unstable-inter")]
-fn unfiltered() -> Options {
+/// Options without SAO: the encoder writes random SAO parameters. Deblocking stays on: every
+/// edge of the inter pictures in the tests below has bS 0, so the pictures must still equal the
+/// predictions.
+fn no_sao() -> Options {
     Options {
-        deblocking: false,
         sao: false,
         ..Options::default()
     }
 }
 
 /// The samples of a plane.
-#[cfg(feature = "unstable-inter")]
 fn samples(p: &hevc::Plane) -> Vec<i32> {
     match &p.samples {
         hevc::Samples::U8(v) => v.iter().map(|&s| i32::from(s)).collect(),
@@ -163,7 +155,6 @@ fn samples(p: &hevc::Plane) -> Vec<i32> {
 /// list of such a stream (spatial, temporal and zero) has the vector 0, so each picture is the
 /// previous one, and the first (an IDR picture) is what they all equal. With temporal
 /// prediction too (ColPic is the previous picture, whose compressed motion field is read).
-#[cfg(feature = "unstable-inter")]
 #[test]
 fn skip_pictures_copy_their_reference() {
     for tmvp in [false, true] {
@@ -174,7 +165,7 @@ fn skip_pictures_copy_their_reference() {
             });
             for threads in [1, 3] {
                 let what = format!("{w}x{h} tmvp {tmvp}, {threads} threads");
-                let pics = hevc::decode(&s, &unfiltered(), &limits(threads), &NO)
+                let pics = hevc::decode(&s, &no_sao(), &limits(threads), &NO)
                     .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                 assert_eq!(pics.len(), 5, "{what}");
                 for (i, p) in pics.iter().enumerate() {
@@ -186,7 +177,6 @@ fn skip_pictures_copy_their_reference() {
 }
 
 /// `x + dx` and `y + dy` clamped into the plane, as the reference fetch of 8.5.3.3.3.1 pads it.
-#[cfg(feature = "unstable-inter")]
 fn shifted(src: &[i32], (w, h): (usize, usize), (dx, dy): (i32, i32)) -> Vec<i32> {
     let at = |v: usize, d: i32, n: usize| {
         usize::try_from((v as i32 + d).clamp(0, n as i32 - 1)).unwrap()
@@ -205,14 +195,13 @@ fn shifted(src: &[i32], (w, h): (usize, usize), (dx, dy): (i32, i32)) -> Vec<i32
 /// `mv >> 3` chroma samples with the edges repeated, and a B picture (both lists name the
 /// previous picture) is the rounded average of two such shifts, `(a + b + 1) >> 1`. The vectors
 /// reach 200 samples outside the picture.
-#[cfg(feature = "unstable-inter")]
 #[test]
 fn shift_pictures_are_clamped_shifts_of_the_previous_one() {
     for (w, h) in [(64, 64), (96, 64)] {
         let s = common::stream(&spec(w, h, 5, Inter::Shift));
         for threads in [1, 4] {
             let what = format!("{w}x{h}, {threads} threads");
-            let pics = hevc::decode(&s, &unfiltered(), &limits(threads), &NO)
+            let pics = hevc::decode(&s, &no_sao(), &limits(threads), &NO)
                 .unwrap_or_else(|e| panic!("{what}: {e:?}"));
             assert_eq!(pics.len(), 5, "{what}");
             for i in 1..5 {
@@ -242,7 +231,6 @@ fn shift_pictures_are_clamped_shifts_of_the_previous_one() {
 
 /// A P picture whose reference was flushed out of the DPB: the lists of its slice name a picture
 /// that is not there ("missing reference picture", docs/inter.md).
-#[cfg(feature = "unstable-inter")]
 #[test]
 fn missing_reference_after_flush() {
     let s = common::stream(&spec(64, 64, 2, Inter::Skip));

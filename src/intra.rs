@@ -1,7 +1,7 @@
 //! Intra sample prediction (8.4.4.2) for ChromaArrayType 0 and 1.
 
 use crate::error::{Error, Result};
-use crate::frame::{Avail, Frame};
+use crate::frame::{Avail, Frame, PRED_INTER};
 use crate::ps::Active;
 use crate::simd::{self, Tier};
 
@@ -303,7 +303,18 @@ fn gather(
     };
     let line = p.r.get_mut(..4 * n + 1).ok_or_else(bad)?;
     let mut cur = Avail::new(frame, act, x0 * sub, y0 * sub);
-    let mut avail = |x: usize, y: usize| cur.as_mut().is_some_and(|a| a.at(x * sub, y * sub));
+    // 8.4.4.2.1: with constrained_intra_pred_flag a sample of a non-intra CU is not available
+    // for intra prediction. `pred` is empty in a picture without P or B slices (every CU is
+    // intra). One question per run, as for 6.4.1: a min-TB run lies in one CU
+    // (MinTbLog2SizeY < MinCbLog2SizeY).
+    let cip = act.pps.constrained_intra_pred;
+    let mut avail = |x: usize, y: usize| {
+        cur.as_mut().is_some_and(|a| a.at(x * sub, y * sub))
+            && !(cip
+                && frame
+                    .pred_at(x * sub, y * sub)
+                    .is_some_and(|p| p & PRED_INTER != 0))
+    };
     // log2 of the component samples per min-TB cell along an edge.
     let ul = act
         .sps
@@ -995,7 +1006,15 @@ mod tests {
                 .ok()
                 .zip(usize::try_from(yn).ok())
                 .and_then(|(x, y)| frame.sample(c, x, y));
-            if let Some(v) = sample.filter(|_| frame.available(act, xt * s, yt * s, xn * s, yn * s))
+            // 8.4.4.2.1: with constrained_intra_pred_flag a non-intra sample is not available.
+            let inter = act.pps.constrained_intra_pred
+                && usize::try_from(xn * s)
+                    .ok()
+                    .zip(usize::try_from(yn * s).ok())
+                    .and_then(|(x, y)| frame.pred_at(x, y))
+                    .is_some_and(|p| p & PRED_INTER != 0);
+            if let Some(v) =
+                sample.filter(|_| frame.available(act, xt * s, yt * s, xn * s, yn * s) && !inter)
             {
                 avail[i] = true;
                 p.r[i] = i32::from(v);
@@ -1049,8 +1068,8 @@ mod tests {
     /// The run-based gather against the per-sample 6.4.1 definition on random pictures: CTB 16 or
     /// 32, min TB 4 or 8, 1 to 3 tile columns and rows, random slice segments (independent and
     /// dependent) over a random prefix of the tile scan with some CTBs never started, and random
-    /// blocks (aligned or not, sizes 4 to 32, luma and chroma). constrained_intra_pred_flag is not
-    /// varied: in an intra-only decoder every neighbour is intra, so it never removes a sample.
+    /// blocks (aligned or not, sizes 4 to 32, luma and chroma), constrained_intra_pred_flag at
+    /// random and, with the inter grids booked, random 8x8 inter blocks (CU granularity).
     #[test]
     fn gather_matches_per_sample_random() {
         let l = ledger();
@@ -1072,9 +1091,20 @@ mod tests {
             }
             let most = sps.pic_width_in_ctbs_y.min(sps.pic_height_in_ctbs_y).min(3);
             let tiles = 1 + rng.below(most as usize) as u32;
-            let pps = parse_pps(&pps_bits(tiles)).unwrap();
+            let mut pps = parse_pps(&pps_bits(tiles)).unwrap();
+            pps.constrained_intra_pred = rng.below(2) == 0;
             let act = activate(Arc::new(sps), Arc::new(pps), &Limits::default(), &l).unwrap();
             let mut f = Frame::new(&act, &l).unwrap();
+            if rng.below(4) != 0 {
+                f.book_inter(&l).unwrap();
+                for y in (0..h as usize).step_by(8) {
+                    for x in (0..w as usize).step_by(8) {
+                        if rng.below(3) == 0 {
+                            f.fill_pred(x, y, 8, 8, PRED_INTER).unwrap();
+                        }
+                    }
+                }
+            }
             let done = 1 + rng.below(act.ts_to_rs.len());
             let (mut addr, mut seg) = (0, None);
             for &rs in act.ts_to_rs.iter().take(done) {

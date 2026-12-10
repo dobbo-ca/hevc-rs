@@ -135,8 +135,8 @@ impl Wp {
                 });
             }
         };
-        // wpOffsetHalfRangeC is 128: high_precision_offsets_enabled_flag is not supported here
-        // (the slice layer is to reject it for P/B slices).
+        // wpOffsetHalfRangeC is 128: `Store::slice_header` rejects high_precision_offsets_enabled_flag
+        // for P and B slices.
         let w = (1 << denom) + dw;
         Ok(Self {
             denom,

@@ -40,7 +40,12 @@ calling thread.
 
 ## Pictures in parallel
 
-All pictures are intra, so they share no samples. A call is split in two parts.
+Intra pictures share no samples and run on workers. A picture with a P or B slice is a barrier: at
+submit the front end collects every job in flight, resolves `Cur::refs` from the tickets, then
+runs the job inline with the filters in bands; `more` (the flag that starts the workers) is
+false when the next picture's first slice is P or B, so an I P P stream starts no worker. Output
+and errors stay equal for every `max_threads` (G5; docs/inter.md, "Threading"). A call is split
+in two parts.
 
 - Front end (the calling thread): the NAL loop, parameter sets, slice headers, POC, the
   DPB / C.5.2 bumping, SEI. A slice segment NAL is parsed and queued in the current picture
@@ -92,7 +97,7 @@ jobs in flight have finished (the front end waits for them).
     arrives after its entry was removed waits the same way (`Run::attach`).
   The parallel run also holds the pictures finished out of order a little longer than needed;
   that costs memory, never a different result.
-- An error in the front end (for example `InterSlice` after the intra prefix): the submitted
+- An error in the front end (for example a missing reference picture): the submitted
   jobs finish first (a failure there is the case above), then the received slice segments of
   the partial picture are decoded inline (an error there replaces the front-end error, as
   eager decoding would have raised it first), the finished pictures are output, and the error

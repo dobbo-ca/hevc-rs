@@ -22,7 +22,11 @@ once. Allocation uses `try_reserve_exact`; a refusal inside the limit is `Error:
 Charged: the unescaped RBSP of each NAL unit, the sample planes and metadata grids of a picture,
 the output pictures (planes and their SEI messages), the buffer of `intra_prefix`, the slice
 records of a picture (by `Vec` capacity, which grows to 4 and then doubles), the box and
-bookkeeping entry of each picture, and the PPS copy that `activate` makes for a Main profile.
+bookkeeping entry of each picture, the PPS copy that `activate` makes for a Main profile, the
+reference pictures in the DPB (the planes moved into `RefPic` and its `col` motion field, charged
+until the last holder drops them), the inter grids of a picture with a P or B slice (`pred` and
+`mv`, 11 bytes per 4x4 luma cell, booked at its first P or B slice) and its per-slice reference
+lists. A `max_alloc` below what the DPB needs is `AllocLimit` at that allocation.
 Parameter set NAL units over 1 MiB are
 `Error::InvalidData`.
 

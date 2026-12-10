@@ -1,13 +1,13 @@
-//! HEVC (ITU-T H.265) decoding for intra pictures only, bit-exact, under strict resource limits.
+//! HEVC (ITU-T H.265) decoding of I, P and B pictures, bit-exact, under strict resource limits.
 //!
 //! The crate decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12
-//! bits) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record. P and B
-//! slices are rejected with [`Error::InterSlice`]. [`decode_heic`] decodes the primary image of a
-//! HEIC file. The build spec is `docs/design.md`.
+//! bits) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record. A P or B
+//! slice of an SPS with `high_precision_offsets_enabled_flag` is [`Error::Unsupported`].
+//! [`decode_heic`] decodes the main image of a HEIC file. The build spec is `docs/design.md`.
 //!
-//! Status: intra decoding works. Every I picture is decoded (CABAC, intra prediction, residual,
-//! deblocking, SAO), checked against the decoded picture hash SEI when `Options::check_hash` is set, and output in
-//! order with the conformance window applied.
+//! Status: decoding works. Every picture is decoded (CABAC, intra and inter prediction, residual,
+//! deblocking, SAO), checked against the decoded picture hash SEI when `Options::check_hash` is
+//! set, and output in order with the conformance window applied.
 //!
 //! # Resource limits
 //!

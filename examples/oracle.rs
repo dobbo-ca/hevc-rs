@@ -128,13 +128,7 @@ fn decode_one(
         let r = hevc::decode_into(data, opts, limits, &cancel, &mut pics);
         (r, pics)
     };
-    // A P or B slice after at least one picture is the end of the intra prefix, not an error.
-    let err = match r {
-        Err(Error::InterSlice) if !pics.is_empty() => None,
-        Err(e) => Some(e),
-        Ok(()) => None,
-    };
-    if let Some(e) = err {
+    if let Err(e) = r {
         std::fs::write(outdir.join(format!("{name}.err")), token(&e)).unwrap();
         return;
     }

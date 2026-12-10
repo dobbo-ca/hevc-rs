@@ -2,9 +2,9 @@
 
 This is the build spec of the crate. It is binding for every module, oracle and workflow.
 
-hevc-rs is a new crate, not a port: an HEVC (ITU-T H.265) decoder for intra pictures only,
-bit-exact. HEIC stills and video keyframes are intra, so there is no inter prediction (no P/B
-slices, no motion compensation, no reference picture handling beyond parsing).
+hevc-rs is a new crate, not a port: an HEVC (ITU-T H.265) decoder for I, P and B pictures,
+bit-exact. Inter prediction (reference picture handling, motion vector derivation, motion
+compensation, weighted prediction, deblocking bS from motion) is specified in `docs/inter.md`.
 
 ## Hard rules
 
@@ -32,18 +32,22 @@ differ); tiles, wavefront (entry_coding_sync), dependent slice segments, multipl
 transform skip (4x4); sign data hiding; scaling lists (SPS and PPS, prediction, defaults);
 cu_qp_delta; pps/slice chroma QP offsets; deblocking; SAO; conformance window cropping;
 decoded picture hash SEI (MD5, CRC, checksum) checked when present and `Options::check_hash` is true.
+Inter: P and B slices (short-term and long-term reference picture sets, list construction and
+modification, merge, AMVP, TMVP, AMP, 8-tap and 4-tap interpolation, bi-prediction, explicit
+weighted prediction), constrained intra prediction, and deblocking bS 0, 1 and 2 on transform
+and prediction block edges (docs/inter.md, "Scope").
 
 Rejected with a distinct error:
 
-- Any P or B slice: `Error::InterSlice`. Pictures before it are still returned by the `_into`
-  entry points (see API).
+- A P or B slice of an SPS with high_precision_offsets_enabled_flag: `Error::Unsupported`.
 - separate_colour_plane_flag = 1, chroma_format_idc 2 or 3: `Error::Unsupported`.
 - Range extension tools (sps_range_extension / pps_range_extension flags):
   transform_skip_rotation, transform_skip_context, implicit_rdpcm, explicit_rdpcm,
   extended_precision_processing, intra_smoothing_disabled, persistent_rice_adaptation,
   cabac_bypass_alignment, log2_max_transform_skip_block_size_minus2 != 0,
   cross_component_prediction, chroma_qp_offset_list_enabled: `Error::Unsupported`.
-  Accepted: high_precision_offsets_enabled (inter only), log2_sao_offset_scale_luma/chroma
+  Accepted: high_precision_offsets_enabled (in the SPS; a P or B slice of such an SPS is
+  `Unsupported`), log2_sao_offset_scale_luma/chroma
   (one shift in SAO).
 - sps_multilayer/3d/scc extension flags, pps multilayer/3d/scc extension flags:
   `Error::Unsupported`. NAL units with nuh_layer_id > 0 are skipped.
@@ -124,7 +128,7 @@ pub struct Picture {
     pub sei: Vec<SeiMessage>,
 }
 
-/// Annex B byte stream (start codes). Every intra picture, in output order.
+/// Annex B byte stream (start codes). Every picture, in output order.
 pub fn decode(stream: &[u8], opts: &Options, limits: &Limits, cancel: &AtomicBool)
     -> Result<Vec<Picture>, Error>;
 /// Same, but pictures output before an error stay in `out` (the DPB is flushed into `out`
@@ -181,12 +185,12 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>, Error>;
 ```rust
 InvalidData(&'static str),  // malformed bitstream (any syntax or semantic violation)
 Unsupported(&'static str),  // valid HEVC outside the scope above
-InterSlice,                 // a P or B slice
+InterSlice,                 // never returned (kept for compatibility)
 NoPicture,                  // decode: the stream has no decodable picture (and no other error)
 WidthLimit, HeightLimit, PixelLimit, PictureLimit, AllocLimit, OutOfMemory, Cancelled,
 ```
 
-Parity error tokens (examples/oracle.rs): `invalid`, `unsupported`, `inter`, `nopicture`,
+Parity error tokens (examples/oracle.rs): `invalid`, `unsupported`, `nopicture`,
 `limit`, `cancelled`.
 
 Threading: with `max_threads` above 1 the pictures of one call are decoded in parallel, and
@@ -359,7 +363,7 @@ pub(crate) struct SliceHeader {
 /// Parses one slice segment header. `prev` is the header of the previous independent slice
 /// segment of the same picture (dependent segments copy its fields). P and B headers are parsed
 /// and checked in full (docs/inter.md, "Slice header fields"); `Store::slice_header` then returns
-/// Err(InterSlice) for slice_type != 2.
+/// Err(Unsupported) for a P or B slice of an SPS with high_precision_offsets_enabled_flag.
 pub(crate) fn parse(rbsp: &[u8], nal_kind: u8, sps_of: impl Fn(u32)->..., ... ) -> Result<SliceHeader>;
 ```
 
@@ -478,7 +482,7 @@ pub(crate) struct Frame {
     pub qp_y: Vec<i8>,              // QpY per 4x4
     pub intra_mode: Vec<u8>,        // IntraPredModeY per 4x4
     pub no_filter: Vec<u8>,         // bit0: pcm with pcm_loop_filter_disabled, bit1: cu_transquant_bypass
-    pub edge_v: Vec<u8>, pub edge_h: Vec<u8>, // deblocking bS (0 or 2) at the left / top edge of each 4x4
+    pub edge_v: Vec<u8>, pub edge_h: Vec<u8>, // deblocking bS (0, 1 or 2) at the left / top edge of each 4x4
     pub ct_depth: Vec<u8>,          // CtDepth per 4x4 (for split_cu_flag ctxInc)
     // Per CTB:
     pub slice_idx: Vec<u16>,        // index into `slices`
@@ -532,8 +536,12 @@ pub(crate) fn reconstruct(frame: &mut Frame, act: &Active, c_idx: usize, x0: usi
 Run once per picture after all slices are decoded (the picture is complete before the filters
 read across slice and tile edges). Deblocking 8.7.2: all vertical edges of the picture first
 (8x8 luma grid, 8x8 chroma-sample grid i.e. 16 luma for 4:2:0, bS from `edge_v`, chroma only
-where bS == 2), then all horizontal edges on the result. bS is 2 on every transform-block and
-coding-block edge on the 8x8 grid (all blocks are intra); filterEdgeFlag 0 at picture edges,
+where bS == 2), then all horizontal edges on the result. bS (8.7.2.3, 8.7.2.4) is 2 where p0 or
+q0 is in an intra CU, else 1 on a transform-block edge with a luma transform block that has
+non-zero coefficients on either side, else 1 when the motion differs (other reference pictures,
+another number of vectors, or vectors 4 or more quarter samples apart), else 0; edges are the
+transform-block, prediction-block and coding-block edges on the 8x8 grid;
+filterEdgeFlag 0 at picture edges,
 at tile edges when loop_filter_across_tiles_enabled_flag = 0, at slice edges when
 slice_loop_filter_across_slices_enabled_flag of the slice that contains q0 is 0 (and per the
 spec text for the upper/left slice boundary), and for every edge of a coding unit in a slice
@@ -579,8 +587,8 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   enters the DPB as a short-term reference picture and keeps its uncropped planes (`RefPic`,
   charged) until a later set drops it; the end of the stream (and `flush`) outputs the waiting
   pictures and marks the rest unused. When the DPB is full and nothing waits for output the
-  picture is `InvalidData("DPB overflow")`. P and B slices still return `InterSlice`, so
-  the reference lists (8.3.4, `refs::ref_lists`) are exercised by unit tests only. EOS (type 36)
+  picture is `InvalidData("DPB overflow")`. The reference lists (8.3.4, `refs::ref_lists`) are
+  built at every P or B slice. EOS (type 36)
   does not flush: the
   next IRAP applies C.5.2.2 (CRA after EOS discards); EOB (37) and end of stream flush.
 - A picture is complete when the next picture starts, at EOS/EOB, or at the end of the stream.
@@ -602,17 +610,19 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   `*.bit` / `*.bin` / `*.hevc` / `*.265` file (Annex B) and writes `<name>.yuv` (all output
   pictures, planes Y then Cb then Cr, cropped, 1 byte per sample at bit depth 8 else 2 bytes
   little-endian) plus `<name>.info` (one line per picture: `poc W H chroma depthY depthC hash`
-  where hash is ok/bad/none), or `<name>.err` (token). `InterSlice` after at least one picture
-  is not an error: the pictures before it are the output. `oracle probe <in> <out>` writes
+  where hash is ok/bad/none), or `<name>.err` (token). `oracle probe <in> <out>` writes
   `<name>.probe` (Info fields). `oracle prefix <in> <out>` writes, per stream, the Annex B
   prefix that holds every NAL unit before the first picture with a P or B slice (parameter
-  sets included, nuh_layer_id > 0 dropped): the input of the C oracles.
+  sets included, nuh_layer_id > 0 dropped): the input of the parity-ref and parity-arm64 jobs
+  (no NEON inter kernels yet); the other gates decode the whole streams.
 - libde265 v1.0.15 `dec265` (built from the tag in CI) and Debian bookworm ffmpeg
-  (`-f rawvideo`, native pix_fmt, `-fps_mode passthrough`) decode the same prefix files.
+  (`-f rawvideo`, native pix_fmt, `-fps_mode passthrough`) decode the same whole streams.
 - Gates (`tests/parity/run.sh`, see `docs/parity.md`): G1 `probe` vs `ffprobe`; G2 every stream
   hevc-rs decodes is confirmed (equal to dec265, or equal to ffmpeg, or every picture hash
   ok); G4 no decoded picture hash is bad; G5 `--threads 1` == default; G6 report only: with
-  `--no-filters` against dec265 with deblocking and SAO disabled. G2 and G4 are soft: they gate
+  `--no-filters` against dec265 with deblocking and SAO disabled; G8 every SIMD tier equals the
+  default; G9 the streaming decoder equals `decode_into`. All run on whole streams, one stream
+  at a time. G2 and G4 are soft: they gate
   when `PARITY_DECODE=1` (the default).
 - Corpus: JCT-VC HEVC_v1 conformance streams (all 147, since every one starts with an intra
   picture); RExt streams for rejection classes and public HEIC samples are planned; fuzz-grown

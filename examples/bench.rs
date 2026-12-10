@@ -1,9 +1,8 @@
 //! `bench [--threads N] <stream>`: decodes one Annex B file once (`bench --tier` prints the SIMD
-//! tier and exits). Exit status 0 when it yields a
-//! picture (`InterSlice` after a picture is not a failure), 1 otherwise, 2 on bad usage. The
+//! tier and exits). Exit status 0 when it yields a picture, 1 otherwise, 2 on bad usage. The
 //! timing is done by `tests/parity/bench.sh` around the process.
 
-use hevc::{Error, Limits, Options};
+use hevc::{Limits, Options};
 use std::sync::atomic::AtomicBool;
 
 fn main() {
@@ -33,7 +32,7 @@ fn main() {
         &AtomicBool::new(false),
         &mut out,
     );
-    let ok = matches!(r, Ok(()) | Err(Error::InterSlice)) && !out.is_empty();
+    let ok = r.is_ok() && !out.is_empty();
     std::process::exit(i32::from(!ok));
 }
 
