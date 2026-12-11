@@ -1956,7 +1956,8 @@ fn run<'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// `out`.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors
@@ -1979,7 +1980,8 @@ pub fn decode_into(
 /// conformance window.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors
@@ -2037,7 +2039,8 @@ pub fn decode_hvcc_into(
 /// NAL units. Every picture, in output order.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors

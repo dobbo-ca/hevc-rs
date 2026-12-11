@@ -21,7 +21,7 @@
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
 //! | `max_pictures` | 4096 | decoded pictures per call | [`Error::PictureLimit`] |
-//! | `max_metadata` | 1 MiB | bytes of SEI messages kept per picture | no error; the message is dropped |
+//! | `max_metadata` | 1 MiB | bytes of SEI messages kept per picture | no error; the message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
 //!
 //! `max_alloc` is charged before each allocation and released on drop. `max_threads = 1` spawns
 //! no thread; a larger value lets the tiles of a HEIC grid, the pictures of a call that holds
@@ -327,7 +327,7 @@ pub struct Picture {
     pub hash_ok: Option<bool>,
     /// Every SEI message of the picture's access unit (prefix ones before its first VCL NAL
     /// unit, suffix ones after), in bitstream order, raw. Empty when [`Options::metadata`] is
-    /// false. Messages past [`Limits::max_metadata`] are dropped.
+    /// false. Messages past [`Limits::max_metadata`] are dropped (see [`Options::strict_sei`]).
     pub sei: Vec<SeiMessage>,
 }
 

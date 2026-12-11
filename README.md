@@ -51,7 +51,7 @@ There is no unlimited entry point. Every call takes a `Limits`.
 | `max_height` | 16384 | luma rows | `Error::HeightLimit` |
 | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | `Error::PixelLimit` |
 | `max_pictures` | 4096 | decoded pictures per call | `Error::PictureLimit` |
-| `max_metadata` | 1 MiB | bytes of SEI messages kept per picture (payload plus the message struct) | no error; the message is dropped |
+| `max_metadata` | 1 MiB | bytes of SEI messages kept per picture (payload plus the message struct) | no error; the message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
 
 - `max_alloc` is the enforced peak working memory of one call, all threads together, including the nested isobmff-rs parse: allocations are charged before they are made and released on drop. 64 KiB is booked up front for small fixed allocations, so a `max_alloc` below that is `Error::AllocLimit` at once (docs/limits.md).
 - `max_threads = 1` spawns no thread. With more, HEIC grid tiles, the pictures of a call that holds several, and the deblocking and SAO bands of a big picture run on up to `max_threads - 1` scoped threads; the output and the errors do not depend on the value. No thread pool: a shared pool gave no clear gain. Thread stacks are not charged to `max_alloc` (docs/threading.md).

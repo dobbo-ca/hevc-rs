@@ -25,7 +25,9 @@ pub struct Limits {
     pub max_pictures: usize,
     /// Most bytes of SEI messages kept per picture (default 1 MiB): the payload bytes plus
     /// `size_of::<SeiMessage>()` for each message. A message that would pass it is dropped, with
-    /// no error. The kept bytes are charged to `max_alloc` like the planes.
+    /// no error; a decoded picture hash is the exception, see
+    /// [`Options::strict_sei`](crate::Options::strict_sei). The kept bytes are charged to
+    /// `max_alloc` like the planes.
     pub max_metadata: usize,
 }
 

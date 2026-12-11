@@ -187,7 +187,7 @@ pub fn intra_prefix(stream: &[u8], limits: &Limits) -> Result<Vec<u8>, Error>;
 | `max_height: u32` | 16384 | `Error::HeightLimit` |
 | `max_pixels: u64` | `1 << 28` (coded width x height) | `Error::PixelLimit` |
 | `max_pictures: usize` | 4096 (decoded pictures per call) | `Error::PictureLimit` |
-| `max_metadata: usize` | 1 MiB (SEI bytes kept per picture, payload plus message struct) | no error; the message is dropped |
+| `max_metadata: usize` | 1 MiB (SEI bytes kept per picture, payload plus message struct) | no error; the message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
 
 `Error` (src/error.rs), `#[non_exhaustive]`, `Clone + PartialEq + Eq + Debug + Display + Error`:
 
@@ -673,7 +673,8 @@ Implemented:
   limits only the number of repeats), the hash of a skipped RASL picture, and a suffix SEI in the
   `hvcC` record, which has no picture and is not read.
 - `Limits::max_metadata` (default 1 MiB): payload bytes plus `size_of::<SeiMessage>()` per
-  message kept per picture; a message that would pass it is dropped, no error. The bytes are
+  message kept per picture; a message that would pass it is dropped, no error (a picture hash under
+  `strict_sei`: above). The bytes are
   charged to the ledger when collected and stay booked with the output picture, like its planes
   (the ledger refusing is `Error::AllocLimit`).
 

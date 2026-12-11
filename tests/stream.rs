@@ -561,6 +561,9 @@ fn strict_refuses_a_hash_without_a_picture() {
     only_strict_refuses("first", &[&sei[..], &pic].concat(), &limits(1), 1);
     let s = [&pic[..], &eos, &sei].concat();
     only_strict_refuses("after an end of sequence", &s, &limits(1), 1);
+    // The same for a malformed suffix SEI: payloadType 5, payloadSize 9, one byte.
+    let cut = [0, 0, 0, 1, 40 << 1, 1, 5, 9, 1, 0x80];
+    only_strict_refuses("malformed", &[&cut[..], &pic].concat(), &limits(1), 1);
     let strict = Options {
         strict_sei: true,
         ..Options::default()
