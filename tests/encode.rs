@@ -507,7 +507,6 @@ fn options_without_effect() {
         (opts(|o| o.quality = 100), false),
         (opts(|o| o.speed = Speed::Slow), false),
         (opts(|o| o.speed = Speed::Fast), false),
-        (opts(|o| o.intra_only = false), false),
         (EncodeOptions::default(), true),
     ];
     for (i, (o, force)) in cases.iter().enumerate() {
@@ -533,6 +532,7 @@ fn invalid_input_is_an_error() {
             ("matrix 0", |a| a.color.matrix_coeffs = 0),
             ("location 6", |a| a.color.chroma_sample_loc = Some(6)),
             ("quality 101", |a| a.opts.quality = 101),
+            ("intra_only false", |a| a.opts.intra_only = false),
             ("timescale 0", |a| a.timing.timescale = 0),
             ("min_gap 0", |a| a.timing.min_gap = Some(0)),
         ];
@@ -800,4 +800,58 @@ fn threads_same_bytes() {
             assert_eq!(&out, want, "{w}x{h}, {max_threads} threads");
         }
     }
+}
+
+#[test]
+fn idr_after_flush() {
+    let cancel = AtomicBool::new(false);
+    let mut enc = plain(64, 64, 8);
+    for tag in TAGS {
+        let input = Input::new(gradient(64, 64, 8), tag);
+        input.push(&mut enc, &cancel).unwrap();
+        enc.flush(&cancel).unwrap();
+        let unit = enc.pull().unwrap();
+        assert!(enc.pull().is_none());
+        assert_eq!(unit.tag, tag);
+        assert!(unit.idr && unit.intra && unit.referenced, "tag {tag}");
+    }
+    // The tag order goes on across a flush.
+    let late = Input::new(gradient(64, 64, 8), TAGS[0]);
+    let r = late.push(&mut enc, &cancel);
+    assert!(matches!(r, Err(Error::InvalidInput(_))));
+}
+
+/// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes.
+fn stream_hash() -> u64 {
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            acc = (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    for (w, h) in [(130, 70), (512, 512)] {
+        let mut enc = plain(w as u32, h as u32, 8);
+        eat(enc.hvcc());
+        let pics = [gradient(w, h, 8), noise(5, w, h, 8)];
+        for (pic, tag) in pics.into_iter().zip(TAGS) {
+            let input = Input::new(pic, tag);
+            input.push(&mut enc, &cancel).unwrap();
+            let unit = enc.pull().unwrap();
+            eat(&unit.data);
+            eat(&unit.tag.to_le_bytes());
+            eat(&unit.decode_time.to_le_bytes());
+        }
+    }
+    acc
+}
+
+/// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
+/// aarch64, with the default tier and with HEVC_SIMD=scalar).
+const STREAM_HASH: u64 = 0;
+
+#[test]
+fn same_bytes_on_every_architecture() {
+    let h = stream_hash();
+    assert_eq!(h, STREAM_HASH, "stream hash {h:#018x}");
 }

@@ -80,8 +80,9 @@ pub struct EncodeOptions {
     pub quality: u8,
     /// Has no effect yet.
     pub speed: Speed,
-    /// Every picture an IDR (default true). Has no effect yet, every picture is an IDR; with
-    /// `false` a later version may hold frames until `flush`, so do not rely on a unit per push.
+    /// Every picture an IDR (default true). `false` (inter pictures) is `Error::InvalidInput` in
+    /// this version; when it is allowed, frames may wait until `flush`, so do not rely on a unit
+    /// per push.
     pub intra_only: bool,
     /// The highest `general_level_idc` the caller accepts (default 153, level 5.1). A stream that
     /// needs more is `Error::LevelLimit`.
@@ -167,6 +168,9 @@ impl Encoder {
         if opts.quality > 100 {
             return Err(Error::InvalidInput("quality"));
         }
+        if !opts.intra_only {
+            return Err(Error::InvalidInput("intra_only"));
+        }
         let level_idc = choose_level(width, height, timing, limits)?;
         if level_idc > opts.max_level_idc {
             return Err(Error::LevelLimit);
@@ -228,7 +232,8 @@ impl Encoder {
     }
 
     /// Ends the input: nothing waits in this version, so every access unit can be pulled already.
-    /// `push` may follow; the tag order goes on.
+    /// `push` may follow; the tag order goes on, and the first picture after a flush is an IDR
+    /// (as if `force_idr` were set), so nothing after it refers to a picture before it.
     pub fn flush(&mut self, cancel: &AtomicBool) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
