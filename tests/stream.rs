@@ -526,9 +526,8 @@ fn uncropped_output_holds_the_conformance_window() {
     let cropped = hevc::decode(&s, &Options::default(), &limits(1), &NO).unwrap();
     let full = hevc::decode(&s, &whole, &limits(1), &NO).unwrap();
     assert_eq!((cropped.len(), full.len()), (2, 2));
-    let sizes = |p: &Picture| -> Vec<(u32, u32)> {
-        p.planes.iter().map(|q| (q.width, q.height)).collect()
-    };
+    let sizes =
+        |p: &Picture| -> Vec<(u32, u32)> { p.planes.iter().map(|q| (q.width, q.height)).collect() };
     for (c, f) in cropped.iter().zip(&full) {
         assert_eq!(c.info, f.info);
         assert_eq!(c.info.conformance_window, [2, 6, 4, 8]);
