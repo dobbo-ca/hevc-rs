@@ -2,8 +2,6 @@
 //! (ISO/IEC 14496-15, 8.3.3.1). Every tool the encoder uses is fixed here; `PsConfig` holds what
 //! varies.
 
-#![allow(dead_code)]
-
 use super::bitwriter::BitWriter;
 use super::nal::{PPS_NUT, SPS_NUT, VPS_NUT, nal_unit};
 use crate::error::{Error, Result};
@@ -15,8 +13,9 @@ pub(crate) const LOG2_MAX_POC_LSB: u32 = 8;
 pub(crate) const LOG2_CTB: u32 = 6;
 /// sps_max_dec_pic_buffering_minus1: also the most pictures in a reference picture set.
 pub(crate) const MAX_DEC_PIC_BUFFERING_MINUS1: u32 = 4;
-/// sps_max_num_reorder_pics.
-const MAX_NUM_REORDER_PICS: u32 = 2;
+/// sps_max_num_reorder_pics and vps_max_num_reorder_pics: the most pictures that precede a picture
+/// in decoding order and follow it in output order.
+pub const MAX_NUM_REORDER_PICS: u32 = 2;
 /// The PPS has init_qp_minus26 0, so SliceQpY is `INIT_QP + slice_qp_delta` (7.4.7.1).
 pub(crate) const INIT_QP: i32 = 26;
 /// Most short-term reference picture sets in an SPS (7.4.3.2.1).
@@ -27,10 +26,27 @@ const MAX_SPS_RPS: usize = 64;
 /// bits and general_inbld_flag 0.
 const CONSTRAINT_FLAGS: [u8; 6] = [0x90, 0, 0, 0, 0, 0];
 
-const PS_TOO_LARGE: Error = Error::InvalidData("parameter set over 64 KiB");
+const PS_TOO_LARGE: Error = Error::InvalidInput("parameter set over 64 KiB");
 
 pub(crate) fn bad<T>(what: &'static str) -> Result<T> {
-    Err(Error::InvalidData(what))
+    Err(Error::InvalidInput(what))
+}
+
+/// Refuses a luma size that is odd or outside 8 to 8192.
+pub(crate) fn check_size(width: u32, height: u32) -> Result<()> {
+    let size_ok = |v: u32| v.is_multiple_of(2) && (8..=8192).contains(&v);
+    if size_ok(width) && size_ok(height) {
+        Ok(())
+    } else {
+        bad("picture size")
+    }
+}
+
+/// pic_width_in_luma_samples and pic_height_in_luma_samples: the size rounded up to a multiple
+/// of MinCbSizeY, 8 (7.4.3.2.1).
+pub(crate) fn coded_size(width: u32, height: u32) -> (u32, u32) {
+    let round8 = |v: u32| v.saturating_add(7) & !7;
+    (round8(width), round8(height))
 }
 
 /// What the parameter sets and slice headers of one stream vary with.
@@ -61,24 +77,25 @@ pub(crate) struct PsConfig {
 }
 
 impl PsConfig {
-    /// pic_width_in_luma_samples and pic_height_in_luma_samples: the size rounded up to a
-    /// multiple of MinCbSizeY, 8 (7.4.3.2.1).
+    /// pic_width_in_luma_samples and pic_height_in_luma_samples, see `coded_size`.
     pub(crate) fn coded_size(&self) -> (u32, u32) {
-        let round8 = |v: u32| v.saturating_add(7) & !7;
-        (round8(self.width), round8(self.height))
+        coded_size(self.width, self.height)
     }
 
-    /// Refuses a configuration that the writers cannot express.
+    /// Refuses a size, bit depth, chroma location or matrix outside the range of the encoder, and
+    /// reference picture sets that are too many, too long or have lists of different lengths. The
+    /// order of the pictures in a set is checked by `st_ref_pic_set` when the set is written.
     pub(crate) fn validate(&self) -> Result<()> {
-        let size_ok = |v: u32| v.is_multiple_of(2) && (8..=8192).contains(&v);
-        if !size_ok(self.width) || !size_ok(self.height) {
-            return bad("picture size");
-        }
+        check_size(self.width, self.height)?;
         if !matches!(self.bit_depth, 8 | 10) {
             return bad("bit depth");
         }
         if self.chroma_sample_loc.is_some_and(|t| t > 5) {
             return bad("chroma_sample_loc_type");
+        }
+        // matrix_coeffs 0 (identity) is allowed only with chroma_format_idc 3 (E.3.1).
+        if self.matrix_coeffs == 0 {
+            return bad("matrix_coeffs 0 needs 4:4:4");
         }
         if self.rps_sets.len() > MAX_SPS_RPS {
             return bad("num_short_term_ref_pic_sets");
@@ -694,5 +711,33 @@ pub(crate) mod tests {
         let mut c = config();
         c.rps_sets = vec![rps(&[-1], &[], &[true, true])];
         assert!(sps_nal(&c).is_err());
+    }
+
+    #[test]
+    fn matrix_coeffs_zero_is_refused() {
+        let want = Error::InvalidInput("matrix_coeffs 0 needs 4:4:4");
+        let mut c = config();
+        c.matrix_coeffs = 0;
+        assert_eq!(vps_nal(&c).unwrap_err(), want);
+        assert_eq!(sps_nal(&c).unwrap_err(), want);
+        assert_eq!(pps_nal(&c).unwrap_err(), want);
+        assert_eq!(hvcc_record(&c).unwrap_err(), want);
+        for m in [2, 8, 9] {
+            c.matrix_coeffs = m;
+            assert!(hvcc_record(&c).is_ok());
+        }
+    }
+
+    #[test]
+    fn sizes_are_checked_and_rounded() {
+        for (w, h) in [(8, 8), (8192, 8192), (10, 8)] {
+            assert!(check_size(w, h).is_ok());
+        }
+        for (w, h) in [(7, 8), (8, 8194), (0, 8), (8, 6), (9, 8), (8, 10_000)] {
+            assert_eq!(check_size(w, h), Err(Error::InvalidInput("picture size")));
+        }
+        assert_eq!(coded_size(8, 8), (8, 8));
+        assert_eq!(coded_size(10, 66), (16, 72));
+        assert_eq!(coded_size(u32::MAX, 1), (u32::MAX & !7, 8));
     }
 }

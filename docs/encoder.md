@@ -1,8 +1,8 @@
 # Encoder design and plan
 
-Status: design, before code. This file is the design note (sections 1 to 11) and the
-implementation plan (section 12) of an HEVC encoder in this crate. It is written before any
-encoder code; each plan task is one PR.
+Status: E4 is in: the API of section 3, the first IDR and the levels. This file is the design
+note (sections 1 to 11) and the implementation plan (section 12) of an HEVC encoder in this crate;
+each plan task is one PR.
 
 Every rule of [design.md](design.md) and [inter.md](inter.md) stays binding: pure Rust, no C, no
 FFI, no codec crate; every entry point takes `&Limits` and the cancel flag; no panic, `unwrap`,
@@ -140,20 +140,24 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   one message per item, in the given order. Allowed payload types: 5 (user data unregistered),
   136 (time code), 137 (mastering display colour volume), 144 (content light level), 147
   (alternative transfer characteristics), 148 (ambient viewing environment). Any other type is
-  `InvalidInput`. The bytes are not interpreted, apart from the fixed sizes of 137 (24) and 144
-  (4).
+  `InvalidInput`. The bytes are not interpreted, apart from the sizes: 137 is 24 bytes, 144 is 4,
+  147 is 1, 148 is 8 and 5 has at least 16.
 - The NAL writer keeps a slot for NAL units after the slices of an access unit (a later task adds
   a pass-in of Dolby Vision RPUs as NAL type 62, emulation prevention applied).
 - Errors: the decoder's `Error`, plus three variants: `InvalidInput(&'static str)` (sizes, bit
   depth, a sample above `(1 << bit_depth) - 1`, a short plane, a stride below width, quality above
-  100, a tag order, gap or decode delay as above, a disallowed SEI type, SEI bytes above
+  100, a tag order, gap or decode delay as above, a timescale or `min_gap` of 0, `matrix_coeffs`
+  0 (it needs 4:4:4), a chroma location above 5, an image whose size or bit depth differs from
+  `new`, a disallowed SEI type or an SEI payload of the wrong size, SEI bytes above
   `max_metadata`, an `rpu` before its task), `LevelLimit` (no level up to
   `max_level_idc` fits), `RateCap` (a picture breaks the level's CPB or access-unit limit at QP
-  51). `Error` is `#[non_exhaustive]`, so callers that match it do not break.
+  51; the variant exists from E4 and E12 returns it). `Error` is `#[non_exhaustive]`, so callers
+  that match it do not break.
 - The decoder's public API and the default `Options` behaviour do not change (other crates pin
   them).
 - `Limits` is the decoder's struct. `max_alloc` is the peak of the encoder over its life (DPB,
-  look-ahead frames, per-thread scratch, the access units not pulled yet). `max_threads` caps the
+  look-ahead frames, per-thread scratch, the access units not pulled yet). `max_pictures` is not
+  read by the encoder. `max_threads` caps the
   threads of every `push` and `flush`. `max_metadata` caps the SEI bytes of one frame (payloads
   plus `size_of::<Sei>()` per item); above it is `InvalidInput`, never a silent drop, so no HDR
   message is lost.
@@ -307,8 +311,10 @@ parity jobs prove it).
 
 ## 7. Levels and the bitrate cap
 
-`choose_level` checks the size against `Limits` first, then walks the Main-tier levels from 1 up
-and returns the first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
+`choose_level` checks the size (even, 8 to 8192: `InvalidInput`), the timescale and `min_gap`,
+then the coded size against `Limits`, before anything is allocated. Then it walks the levels from
+1 up (the table has the 17 levels of H.265 V9 from 1 to 7.2: 8192x8192 needs 6.3) and returns the
+first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
 width and height rounded up to multiples of 8, `ts` the timescale and `g_min` the smallest gap in
 ticks:
 
@@ -318,7 +324,9 @@ ticks:
 - `sps_max_dec_pic_buffering_minus1 + 1 <= MaxDpbSize` (A.4.1); at levels 5 and up `CtbSizeY` is
   32 or 64 (it is always 64 here).
 
-A level above `max_level_idc` (default 153, level 5.1) is `LevelLimit`. The tables are H.265 V9
+`choose_level` has no `max_level_idc`: it returns `LevelLimit` only when no row of the table fits,
+and `Encoder::new` returns `LevelLimit` for a level above `max_level_idc` (default 153, level 5.1).
+Both DPB and CtbSizeY rules hold at every level here, so the code only comments them. The tables are H.265 V9
 (09/2023) A.8 to A.10; the code cites them. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3; 1920x1080
 at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
 
@@ -406,7 +414,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   units, written separately from `rate.rs`, passes on every stream; a synthetic noise stream at
   quality 100 must raise the QP or return `RateCap`, never break the cap.
 - **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
-  at 1, 2 and 4 threads; cancel per CTU row returns `Cancelled`.
+  at 1 thread (E4); cancel per CTU returns `Cancelled`.
 - **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
   (round trip and no panic); one differential target per new SIMD kernel (tier against scalar).
 
@@ -528,8 +536,10 @@ Global rules for every task:
 ### E4 First valid IDR and the API
 
 - The whole API of section 3 with `intra_only` only: every CU 64x64 (split at the picture edge),
-  DC luma and DM chroma, `rqt_root`/cbf 0, SAO type 0 in every CTB, deblocking on (the recon
-  runs the decoder's filters). `Active` is built by parsing the encoder's own SPS and PPS with
+  DC luma and DM chroma, every cbf 0, SAO type 0 in every CTB, SliceQpY 26, deblocking on (the
+  recon runs the decoder's filters). `quality`, `speed`, `force_idr` and `intra_only: false` are
+  accepted and change nothing yet. The recon is flat grey: the stream round trip proves the
+  syntax, and a unit test compares the decoder's grids with the encoder's. `Active` is built by parsing the encoder's own SPS and PPS with
   the decoder's `parse_sps`, `parse_pps` and `activate`, so the recon sees exactly what a
   decoder sees.
 - `level.rs`: `choose_level` with the size and rate rules of section 7, `LevelLimit`, the level
@@ -610,7 +620,8 @@ Global rules for every task:
 
 - `tests/fuzz/fuzz_targets/encode.rs`; the SIMD kernel targets; `docs/limits.md`,
   `docs/threading.md`, `docs/safety.md`, `docs/parity.md`, `docs/benchmarks.md` sections for the
-  encoder; no `#![allow(dead_code)]` left in `src/enc`.
+  encoder (`docs/limits.md` has its encoder section since E4); no `#![allow(dead_code)]` left in
+  `src/enc`.
 
 ### Later: Dolby Vision RPU pass-in
 

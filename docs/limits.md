@@ -9,8 +9,8 @@ Every entry point takes `&Limits` (`src/limits.rs`); there is no unlimited call.
 | `max_width` | 16384 | `Error::WidthLimit` |
 | `max_height` | 16384 | `Error::HeightLimit` |
 | `max_pixels` | `1 << 28` | `Error::PixelLimit` |
-| `max_pictures` | 4096 | `Error::PictureLimit` |
-| `max_metadata` | 1 MiB | no error; the SEI message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
+| `max_pictures` | 4096 | `Error::PictureLimit`; the encoder does not read it |
+| `max_metadata` | 1 MiB | no error; the SEI message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei`; the encoder returns `Error::InvalidInput` (see "Encoder") |
 
 ## Charging
 
@@ -113,3 +113,32 @@ started in one `push`, not in the decoder's life (a count per decoder would stop
 after 68 s at the default). A `max_alloc` below the small reserve is `AllocLimit` from
 `Decoder::new`; one below a picture is `AllocLimit` from the push. docs/inter.md, "Streaming
 decoder (A0)".
+
+## Encoder
+
+`hevc::Encoder` keeps one ledger for its whole life, like the decoder: `max_alloc` is the peak of
+everything it holds at once. `max_pictures` is not read. `max_width`, `max_height` and
+`max_pixels` apply to the coded size (the size rounded up to a multiple of 8) in `Encoder::new`
+and `choose_level`, after the size itself is checked (even, 8 to 8192, else `InvalidInput`).
+Nothing is allocated before these checks and the ones of `push` (`InvalidInput`, `Cancelled`)
+have passed.
+
+| Buffer | Booked | Released |
+|---|---|---|
+| parameter sets, `hvcC`, small state | the small reserve of 64 KiB, by `Encoder::new` | never |
+| the tables of the active parameter sets | `Encoder::new` | never |
+| the picture being coded | `push` | the end of the `push` |
+| the CABAC output, NAL unit and SEI scratch | `push` | the end of the `push` |
+| the data of a coded access unit | `push` | `pull` |
+| the queue of access units (its capacity) | `push` | never |
+
+A `max_alloc` below the small reserve is `AllocLimit` from `Encoder::new`; one below the tables
+or a picture is `AllocLimit` from `new` or from the push. A caller that never pulls gets
+`Error::AllocLimit`. A failed `push` changes nothing a caller can see: no access unit is queued
+and the same tag may be pushed again.
+
+`max_metadata` has two meanings. The decoder drops an SEI message that would pass it, with no
+error. The encoder counts the payload bytes plus `size_of::<Sei>()` of each SEI message of a
+frame and returns `Error::InvalidInput("SEI bytes over max_metadata")` for a frame over it. The
+cancel flag is read at the start of `push`, per row of the sample check, before each CTU, in
+deblocking and SAO, and in `flush`.

@@ -2,6 +2,8 @@
 
 HEVC (H.265) decoding of I, P and B pictures under strict resource limits, in Rust. It decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12 bits per component) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record, bit-exact with the spec and with libde265 and ffmpeg on the JCT-VC conformance streams in CI (whole streams, docs/parity.md). Every picture is decoded (CABAC, intra and inter prediction, residual, deblocking, SAO). It is a new crate written from the H.265 spec, not a port. Pure Rust, one dependency (isobmff-rs, for HEIC), `unsafe` only in the SIMD dispatch and load/store helpers (docs/safety.md). Apache-2.0; see `NOTICE`.
 
+Encoding (`hevc::Encoder`, docs/encoder.md) is in progress: the API is in place and codes one IDR picture per frame, flat grey, without the content of the input yet.
+
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 
 **PATENT CAUTION:** HEVC is covered by patent pools. Users must check the licensing that applies to their use.
@@ -64,4 +66,4 @@ There is no unlimited entry point. Every call takes a `Limits`.
 
 ## Docs
 
-[design](docs/design.md) (the build spec, HEIC), [encoder](docs/encoder.md) (design and plan, before code), [limits](docs/limits.md) (charging, errors), [threading](docs/threading.md), [safety](docs/safety.md) (the `unsafe` inventory, hostile input), [dependencies](docs/dependencies.md) (isobmff-rs), [parity](docs/parity.md) (oracles, corpus, gates), [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md).
+[design](docs/design.md) (the build spec, HEIC), [encoder](docs/encoder.md) (design and plan), [limits](docs/limits.md) (charging, errors), [threading](docs/threading.md), [safety](docs/safety.md) (the `unsafe` inventory, hostile input), [dependencies](docs/dependencies.md) (isobmff-rs), [parity](docs/parity.md) (oracles, corpus, gates), [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md).

@@ -2,8 +2,6 @@
 //! a picture: IDR_N_LP, TRAIL_R or TRAIL_N, slice type I, P or B. The fields that the SPS and PPS
 //! of `ps.rs` switch off are not written.
 
-#![allow(dead_code)]
-
 use super::bitwriter::BitWriter;
 use super::nal::{IDR_N_LP, TRAIL_N, TRAIL_R, nal_unit};
 use super::ps::{INIT_QP, LOG2_CTB, LOG2_MAX_POC_LSB, PsConfig, bad, st_ref_pic_set};
@@ -12,6 +10,7 @@ use crate::ps::StRps;
 
 /// slice_type (7.4.7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "only the tests construct P and B")]
 pub(crate) enum SliceType {
     B = 0,
     P = 1,
@@ -20,6 +19,7 @@ pub(crate) enum SliceType {
 
 /// The short-term reference picture set of a slice that is not IDR (7.3.6.1).
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code, reason = "only the tests construct a set")]
 pub(crate) enum SliceRps<'a> {
     /// short_term_ref_pic_set_idx: the set of that index in `PsConfig::rps_sets`.
     Sps(usize),

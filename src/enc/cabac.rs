@@ -11,8 +11,6 @@
 //! alignment bit (a 1) and then zero bits up to the byte boundary, so [`Enc::restart`] can begin
 //! the next substream at a byte position.
 
-#![allow(dead_code)]
-
 use crate::cabac::Ctx;
 use crate::error::{Error, Result};
 
@@ -51,9 +49,17 @@ impl Enc {
         }
     }
 
+    /// An encoder whose output has room for `n` bytes. The caller books them.
+    pub(crate) fn with_capacity(n: usize) -> Result<Self> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
+        Ok(Self { out, ..Self::new() })
+    }
+
     /// Starts a new substream (tile or WPP row): pads the
     /// output with zero bits to a byte boundary (none after a flush) and resets the arithmetic
     /// state as at the start of slice segment data. The caller resets its contexts.
+    #[allow(dead_code, reason = "used by the tests only")]
     pub(crate) fn restart(&mut self) {
         self.pad_to_byte();
         self.low = 0;
@@ -64,12 +70,14 @@ impl Enc {
 
     /// Bits written, not counting the zero padding of the last flush: after a terminate bin
     /// equal to 1 this is the position the decoder's reader has reached.
+    #[allow(dead_code, reason = "used by the tests only")]
     pub(crate) fn bit_len(&self) -> usize {
         let bits = self.out.len().saturating_mul(8) + self.used as usize;
         bits.saturating_sub(self.pad as usize)
     }
 
     /// Whole bytes written: after a flush, the offset of the next substream.
+    #[allow(dead_code, reason = "used by the tests only")]
     pub(crate) fn byte_len(&self) -> usize {
         self.out.len()
     }

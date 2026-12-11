@@ -1,8 +1,6 @@
 //! NAL unit writer: the NAL header (7.3.1.2), emulation prevention (7.4.2), the 4-byte length
 //! framing of ISO/IEC 14496-15 and the assembly of one access unit.
 
-#![allow(dead_code)]
-
 use crate::error::{Error, Result};
 
 pub(crate) const TRAIL_N: u8 = 0;
@@ -13,9 +11,10 @@ pub(crate) const SPS_NUT: u8 = 33;
 pub(crate) const PPS_NUT: u8 = 34;
 pub(crate) const PREFIX_SEI_NUT: u8 = 39;
 /// Unspecified NAL unit type 62, for the NAL units after the slices of an access unit.
+#[allow(dead_code, reason = "only the tests use it")]
 pub(crate) const UNSPEC62_NUT: u8 = 62;
 
-const TOO_LARGE: Error = Error::InvalidData("NAL unit over 4 GiB");
+const TOO_LARGE: Error = Error::InvalidInput("NAL unit over 4 GiB");
 
 pub(crate) fn reserve(v: &mut Vec<u8>, n: usize) -> Result<()> {
     v.try_reserve(n).map_err(|_| Error::OutOfMemory)
@@ -33,21 +32,26 @@ fn needs_epb(zeros: &mut u32, b: u8) -> bool {
     hit
 }
 
+/// Most bytes of a NAL unit with `rbsp_len` RBSP bytes: the 2-byte header, the RBSP and at most
+/// one 03 byte per two RBSP bytes, plus the final one.
+pub(crate) fn nal_bound(rbsp_len: usize) -> Result<usize> {
+    let t = rbsp_len.checked_add(2).ok_or(Error::AllocLimit)?;
+    t.checked_add(t / 2).ok_or(Error::AllocLimit)
+}
+
 /// One NAL unit: the 2-byte header (nuh_layer_id 0, TemporalId 0) and the RBSP, given in pieces
 /// that are joined, with emulation prevention (7.4.2). An RBSP whose last byte is 00 gets a final
 /// 03 byte.
 pub(crate) fn nal_unit(kind: u8, parts: &[&[u8]]) -> Result<Vec<u8>> {
     if kind > 63 {
-        return Err(Error::InvalidData("nal_unit_type"));
+        return Err(Error::InvalidInput("nal_unit_type"));
     }
-    let mut total = 2usize;
+    let mut rbsp_len = 0usize;
     for p in parts {
-        total = total.checked_add(p.len()).ok_or(Error::AllocLimit)?;
+        rbsp_len = rbsp_len.checked_add(p.len()).ok_or(Error::AllocLimit)?;
     }
-    // At most one 03 byte per two RBSP bytes, plus the final one.
-    let cap = total.checked_add(total / 2).ok_or(Error::AllocLimit)?;
     let mut out = Vec::new();
-    reserve(&mut out, cap)?;
+    reserve(&mut out, nal_bound(rbsp_len)?)?;
     out.extend_from_slice(&[kind << 1, 1]);
     let mut zeros = 0u32;
     for part in parts {
@@ -68,6 +72,7 @@ pub(crate) fn nal_unit(kind: u8, parts: &[&[u8]]) -> Result<Vec<u8>> {
 /// (7.4.7.1). It is the size of a substream inside a slice segment as long as the substreams
 /// before it end in a non-zero byte (they do: the last byte holds the 1 bit of the byte
 /// alignment). The final 03 of an RBSP that ends in 00 is not counted.
+#[allow(dead_code, reason = "only the tests use it")]
 pub(crate) fn escaped_len(rbsp: &[u8]) -> usize {
     let mut zeros = 0u32;
     let mut n = 0usize;
@@ -86,18 +91,34 @@ pub(crate) fn push_framed(out: &mut Vec<u8>, nal: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Bytes of `access_unit` for the same arguments: every NAL unit and its 4-byte length.
+pub(crate) fn access_unit_len(
+    prefix_sei: &[Vec<u8>],
+    slices: &[Vec<u8>],
+    after_slices: &[Vec<u8>],
+) -> Result<usize> {
+    if slices.is_empty() {
+        return Err(Error::InvalidInput("access unit without a slice"));
+    }
+    let mut n = 0usize;
+    for nal in prefix_sei.iter().chain(slices).chain(after_slices) {
+        let framed = nal.len().checked_add(4).ok_or(Error::AllocLimit)?;
+        n = n.checked_add(framed).ok_or(Error::AllocLimit)?;
+    }
+    Ok(n)
+}
+
 /// One access unit as an MP4 sample: the prefix SEI NAL units, the slice NAL units, then the NAL
 /// units that follow the slices, each with its 4-byte length. Every NAL unit is complete (header
-/// and emulation prevention done by `nal_unit`).
+/// and emulation prevention done by `nal_unit`). The capacity of the result is its length.
 pub(crate) fn access_unit(
     prefix_sei: &[Vec<u8>],
     slices: &[Vec<u8>],
     after_slices: &[Vec<u8>],
 ) -> Result<Vec<u8>> {
-    if slices.is_empty() {
-        return Err(Error::InvalidData("access unit without a slice"));
-    }
+    let len = access_unit_len(prefix_sei, slices, after_slices)?;
     let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
     for nal in prefix_sei.iter().chain(slices).chain(after_slices) {
         push_framed(&mut out, nal)?;
     }
@@ -213,5 +234,35 @@ mod tests {
         let mut out = Vec::new();
         push_framed(&mut out, &[]).unwrap();
         assert_eq!(out, [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn access_unit_capacity_is_its_length() {
+        let slice = nal_unit(IDR_N_LP, &[&[0, 0, 1, 2, 3]]).unwrap();
+        let slices = [slice.clone()];
+        let sei = nal_unit(PREFIX_SEI_NUT, &[&[5, 1, 9, 0x80]]).unwrap();
+        for n in [0, 1, 3] {
+            let seis = vec![sei.clone(); n];
+            let want = 4 * (n + 1) + slice.len() + n * sei.len();
+            let len = access_unit_len(&seis, &slices, &[]).unwrap();
+            assert_eq!(len, want);
+            let au = access_unit(&seis, &slices, &[]).unwrap();
+            assert_eq!((au.len(), au.capacity()), (want, want));
+        }
+        assert!(access_unit_len(&[], &[], &[]).is_err());
+    }
+
+    #[test]
+    fn nal_bound_holds_and_checks_overflow() {
+        assert_eq!(nal_bound(0).unwrap(), 3);
+        assert_eq!(nal_bound(10).unwrap(), 18);
+        assert_eq!(nal_bound(usize::MAX), Err(Error::AllocLimit));
+        assert_eq!(nal_bound(usize::MAX - 2), Err(Error::AllocLimit));
+        let mut all = patterns();
+        all.push(vec![0; 9]);
+        for p in all {
+            let len = nal_unit(PPS_NUT, &[&p]).unwrap().len();
+            assert!(len <= nal_bound(p.len()).unwrap());
+        }
     }
 }
