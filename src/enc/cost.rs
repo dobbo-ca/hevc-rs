@@ -1,0 +1,146 @@
+//! Bin costs for rate estimation, in 1/256 bit, from the CABAC context state.
+//!
+//! Definition. For a state `pStateIdx` the probability of the least probable symbol is the mean,
+//! over the four `qRangeIdx` 0..=3, of `rangeTabLps[pStateIdx][qRangeIdx] / (288 + 64 * q)`,
+//! where 288 + 64 * q is the middle of the interval of ivlCurrRange that `qRangeIdx` stands for
+//! (256..=319, 320..=383, 384..=447, 448..=510). Then
+//!
+//! - the cost of an LPS bin is `-log2(p_lps)`,
+//! - the cost of an MPS bin is `-log2(1 - p_lps)`,
+//!
+//! each rounded to the nearest 1/256 bit. A bypass bin costs exactly one bit ([`BYPASS_COST`]).
+//!
+//! The table is built at compile time with integers only: `p_lps` as a 32-bit fraction, and
+//! `log2` by repeated squaring of the mantissa (16 fraction bits, so the error is far below the
+//! 1/256 rounding).
+
+#![allow(dead_code)]
+
+use crate::cabac::{Ctx, RANGE_TAB_LPS};
+
+/// The cost of a bypass bin, 1 bit.
+pub(crate) const BYPASS_COST: u32 = 256;
+
+/// `-log2(v / 2^32)` in 1/65536 bit, for `0 < v <= 2^32`.
+const fn neg_log2_q16(v: u64) -> u32 {
+    // v = 2^n * m with m in [1, 2); n is at most 32. The mantissa has 30 fraction bits, so its
+    // square fits 64 bits.
+    let n = 63 - v.leading_zeros();
+    let mut m = if n >= 30 {
+        v >> (n - 30)
+    } else {
+        v << (30 - n)
+    };
+    // Each squaring gives the next bit of log2(m): m^2 is at least 2 when that bit is 1.
+    let mut frac = 0u32;
+    let mut i = 0;
+    while i < 16 {
+        m = (m * m) >> 30;
+        frac <<= 1;
+        if m >= 1 << 31 {
+            frac |= 1;
+            m >>= 1;
+        }
+        i += 1;
+    }
+    ((32 - n) << 16) - frac
+}
+
+/// p_lps of the state as a fraction of 2^32 (see the module doc).
+#[allow(clippy::indexing_slicing)] // evaluated at compile time
+const fn p_lps_q32(state: usize) -> u64 {
+    let mut sum = 0u64;
+    let mut q = 0;
+    while q < 4 {
+        sum += ((RANGE_TAB_LPS[state][q] as u64) << 32) / (288 + 64 * q as u64);
+        q += 1;
+    }
+    sum / 4
+}
+
+/// Index `pStateIdx << 1 | is_lps`; the value is the cost in 1/256 bit.
+#[allow(clippy::indexing_slicing)] // evaluated at compile time
+const fn build() -> [u16; 128] {
+    let mut t = [0u16; 128];
+    let mut s = 0;
+    while s < 64 {
+        let p = p_lps_q32(s);
+        t[s << 1] = ((neg_log2_q16((1 << 32) - p) + 128) >> 8) as u16;
+        t[(s << 1) | 1] = ((neg_log2_q16(p) + 128) >> 8) as u16;
+        s += 1;
+    }
+    t
+}
+
+static COST: [u16; 128] = build();
+
+/// The cost in 1/256 bit of coding `bin` with `ctx`, which is not updated.
+pub(crate) fn bin_cost(ctx: Ctx, bin: bool) -> u32 {
+    // The packed state is pStateIdx << 1 | valMps, so this is pStateIdx << 1 | is_lps.
+    let i = usize::from(ctx.s ^ u8::from(bin));
+    COST.get(i).map_or(0, |&c| u32::from(c))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_is_the_rounded_definition() {
+        let near = |a: u16, b: f64| (f64::from(a) - b).abs() <= 1.0;
+        for s in 0..=62usize {
+            let mut sum = 0.0;
+            for (q, &r) in RANGE_TAB_LPS[s].iter().enumerate() {
+                sum += f64::from(r) / (288.0 + 64.0 * q as f64);
+            }
+            let p = sum / 4.0;
+            let lps = -p.log2() * 256.0;
+            let mps = -(1.0 - p).log2() * 256.0;
+            assert!(near(COST[2 * s + 1], lps), "state {s} lps");
+            assert!(near(COST[2 * s], mps), "state {s} mps");
+        }
+    }
+
+    #[test]
+    fn costs_are_monotonic_in_the_state() {
+        for s in 0..62usize {
+            assert!(COST[2 * s] >= COST[2 * s + 2], "mps state {s}");
+            assert!(COST[2 * s + 1] <= COST[2 * s + 3], "lps state {s}");
+        }
+        // An LPS always costs more than an MPS (p_lps is below one half).
+        for s in 0..64usize {
+            assert!(COST[2 * s] < COST[2 * s + 1], "state {s}");
+        }
+    }
+
+    #[test]
+    fn values_by_hand() {
+        // State 0: p_lps = (128/288 + 176/352 + 208/416 + 240/480) / 4 = 0.4861, so an LPS
+        // costs 1.0406 bits (266.4) and an MPS 0.9605 bits (245.9).
+        assert_eq!(COST[1], 266);
+        assert_eq!(COST[0], 246);
+        assert_eq!(BYPASS_COST, 256);
+    }
+
+    #[test]
+    fn bin_cost_follows_the_context_state() {
+        // valMps 1, pStateIdx 0 for initValue 154.
+        let mut c = Ctx::init(154, 30);
+        assert!(c.mps());
+        assert_eq!(bin_cost(c, true), u32::from(COST[0]));
+        assert_eq!(bin_cost(c, false), u32::from(COST[1]));
+        let mut prev = bin_cost(c, true);
+        for _ in 0..62 {
+            c.update(true);
+            let now = bin_cost(c, true);
+            assert!(now <= prev);
+            prev = now;
+        }
+        // pStateIdx 62 after enough MPS bins.
+        assert_eq!(bin_cost(c, true), u32::from(COST[124]));
+        assert_eq!(bin_cost(c, false), u32::from(COST[125]));
+        // After an LPS the cost of the old MPS goes up.
+        c.update(false);
+        assert!(bin_cost(c, true) > prev);
+    }
+}

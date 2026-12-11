@@ -1522,7 +1522,7 @@ impl Dec<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cabac::tests::Enc;
+    use crate::enc::cabac::Enc;
 
     #[test]
     fn chroma_qp_table_8_10() {
@@ -1569,7 +1569,8 @@ mod tests {
         let mut e = Enc::new();
         enc(&mut e, &mut ctx);
         e.terminate(true);
-        (e.bytes(), e.bits.len(), ctx)
+        let nbits = e.bit_len();
+        (e.into_bytes().unwrap(), nbits, ctx)
     }
 
     /// Decodes with `dec` the stream that `encode` made: the contexts must end in the encoder's
