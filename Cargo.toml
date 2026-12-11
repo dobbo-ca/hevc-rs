@@ -9,7 +9,7 @@ publish = false
 exclude = ["tests/fuzz", "tests/parity"]
 
 [dependencies]
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "58821143c1080482782ff5498778bcc2efb9c0bd" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "058f9e3a6b8a96bc55dcf3d829bd1fad8acba93e" }
 
 # The tests decode whole streams; keep them fast enough under `cargo test`.
 [profile.dev]
