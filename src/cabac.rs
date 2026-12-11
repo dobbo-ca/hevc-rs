@@ -16,7 +16,7 @@ use crate::bits::BitReader;
 use crate::error::{Error, Result};
 
 /// Table 9-52: rangeTabLps[pStateIdx][qRangeIdx].
-const RANGE_TAB_LPS: [[u8; 4]; 64] = [
+pub(crate) const RANGE_TAB_LPS: [[u8; 4]; 64] = [
     [128, 176, 208, 240],
     [128, 167, 197, 227],
     [128, 158, 187, 216],
@@ -120,7 +120,7 @@ static NEXT_LPS: [u8; 128] = build_next().1;
 /// packed as `pStateIdx << 1 | valMps`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ctx {
-    s: u8,
+    pub(crate) s: u8,
 }
 
 impl Ctx {
@@ -139,14 +139,13 @@ impl Ctx {
     }
 
     /// valMps.
-    fn mps(self) -> bool {
+    pub(crate) fn mps(self) -> bool {
         self.s & 1 == 1
     }
 
-    /// The state transition of 9.3.4.3.2.2 after decoding `bin` (the engine inlines this; the
-    /// tests' encoder and reference decoder use it).
-    #[cfg(test)]
-    fn update(&mut self, bin: bool) {
+    /// The state transition of 9.3.4.3.2.2 after coding `bin` (the decoding engine inlines
+    /// this; the encoder and the tests' reference decoder use it).
+    pub(crate) fn update(&mut self, bin: bool) {
         let t = if bin == self.mps() {
             &NEXT_MPS
         } else {
@@ -156,7 +155,7 @@ impl Ctx {
     }
 
     /// rangeTabLps[pStateIdx][qRangeIdx] (9-65).
-    fn lps_range(self, q_range_idx: u32) -> u32 {
+    pub(crate) fn lps_range(self, q_range_idx: u32) -> u32 {
         RANGE_TAB_LPS
             .get(usize::from((self.s >> 1) & 63))
             .and_then(|row| row.get(q_range_idx as usize))
@@ -613,8 +612,9 @@ const GREATER1: [[u8; 24]; 3] = [
 ];
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
+    use crate::enc::cabac::Enc;
 
     fn ctx_of(state: u8, mps: u8) -> Ctx {
         Ctx {
@@ -807,7 +807,7 @@ pub(crate) mod tests {
             e.bypass(false);
             e.bypass(true);
             e.terminate(true);
-            let data = e.bytes();
+            let data = e.into_bytes().unwrap();
             for max in [0u32, 5, 16, 32, 40] {
                 let mut rf = RefCabac::new(BitReader::new(&data)).unwrap();
                 let mut nw = Cabac::new(BitReader::new(&data)).unwrap();
@@ -815,114 +815,6 @@ pub(crate) mod tests {
                 assert_eq!(rf.r.bit_pos(), nw.spec_pos(), "run {run} max {max}");
                 assert_eq!(rf.bypass(), nw.bypass(), "run {run} max {max}");
             }
-        }
-    }
-
-    /// The arithmetic encoder of 9.3.5 (informative), writing bits into a `Vec<bool>`.
-    pub(crate) struct Enc {
-        pub(crate) bits: Vec<bool>,
-        low: u32,
-        range: u32,
-        first: bool,
-        outstanding: u32,
-    }
-
-    impl Enc {
-        pub(crate) fn new() -> Self {
-            Self {
-                bits: Vec::new(),
-                low: 0,
-                range: 510,
-                first: true,
-                outstanding: 0,
-            }
-        }
-
-        /// PutBit (Figure 9-12).
-        fn put_bit(&mut self, b: bool) {
-            if self.first {
-                self.first = false;
-            } else {
-                self.bits.push(b);
-            }
-            while self.outstanding > 0 {
-                self.bits.push(!b);
-                self.outstanding -= 1;
-            }
-        }
-
-        /// RenormE (Figure 9-11).
-        fn renorm(&mut self) {
-            while self.range < 256 {
-                if self.low < 256 {
-                    self.put_bit(false);
-                } else if self.low >= 512 {
-                    self.low -= 512;
-                    self.put_bit(true);
-                } else {
-                    self.low -= 256;
-                    self.outstanding += 1;
-                }
-                self.range <<= 1;
-                self.low <<= 1;
-            }
-        }
-
-        /// EncodeDecision (Figure 9-10).
-        pub(crate) fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
-            let lps = ctx.lps_range((self.range >> 6) & 3);
-            self.range -= lps;
-            if bin != ctx.mps() {
-                self.low += self.range;
-                self.range = lps;
-            }
-            ctx.update(bin);
-            self.renorm();
-        }
-
-        /// EncodeBypass (Figure 9-13).
-        pub(crate) fn bypass(&mut self, bin: bool) {
-            self.low <<= 1;
-            if bin {
-                self.low += self.range;
-            }
-            if self.low >= 1024 {
-                self.put_bit(true);
-                self.low -= 1024;
-            } else if self.low < 512 {
-                self.put_bit(false);
-            } else {
-                self.low -= 512;
-                self.outstanding += 1;
-            }
-        }
-
-        /// EncodeTerminate (Figure 9-14) with EncodeFlush (Figure 9-15) for bin 1.
-        pub(crate) fn terminate(&mut self, bin: bool) {
-            self.range -= 2;
-            if bin {
-                self.low += self.range;
-                self.range = 2;
-                self.renorm();
-                self.put_bit((self.low >> 9) & 1 == 1);
-                let v = ((self.low >> 7) & 3) | 1;
-                self.bits.push(v & 2 != 0);
-                self.bits.push(v & 1 != 0);
-            } else {
-                self.renorm();
-            }
-        }
-
-        /// The written bits packed MSB first, zero padded to whole bytes.
-        pub(crate) fn bytes(&self) -> Vec<u8> {
-            self.bits
-                .chunks(8)
-                .map(|c| {
-                    c.iter()
-                        .enumerate()
-                        .fold(0u8, |b, (i, &x)| if x { b | (0x80 >> i) } else { b })
-                })
-                .collect()
         }
     }
 
@@ -968,7 +860,8 @@ pub(crate) mod tests {
                 }
             }
             e.terminate(true);
-            let data = e.bytes();
+            let nbits = e.bit_len();
+            let data = e.into_bytes().unwrap();
             let mut d = Cabac::new(BitReader::new(&data)).unwrap();
             for op in &ops {
                 match *op {
@@ -980,8 +873,9 @@ pub(crate) mod tests {
             assert_eq!(dctx, ectx);
             assert!(d.terminate().unwrap(), "seed {seed}");
             // The decoder has read exactly the bits the encoder wrote, the last one being 1.
-            assert_eq!(d.reader().bit_pos(), e.bits.len(), "seed {seed}");
-            assert_eq!(e.bits.last(), Some(&true));
+            assert_eq!(d.reader().bit_pos(), nbits, "seed {seed}");
+            let last = nbits - 1;
+            assert_eq!((data[last / 8] >> (7 - last % 8)) & 1, 1);
         }
     }
 
@@ -992,7 +886,7 @@ pub(crate) mod tests {
             e.bypass(b);
         }
         e.terminate(true);
-        let data = e.bytes();
+        let data = e.into_bytes().unwrap();
         let mut d = Cabac::new(BitReader::new(&data)).unwrap();
         assert_eq!(d.bypass_bits(5).unwrap(), 0b10110);
         assert!(d.bypass_bits(33).is_err());
@@ -1005,13 +899,13 @@ pub(crate) mod tests {
         let mut e = Enc::new();
         e.decision(&mut ctx_a, true);
         e.terminate(true);
-        let mut data = e.bytes();
-        let first_bits = e.bits.len();
+        let first_bits = e.bit_len();
+        let mut data = e.into_bytes().unwrap();
         let mut e2 = Enc::new();
         let mut ctx_b = Ctx::init(154, 30);
         e2.decision(&mut ctx_b, false);
         e2.terminate(true);
-        data.extend(e2.bytes());
+        data.extend(e2.into_bytes().unwrap());
         let mut d = Cabac::new(BitReader::new(&data)).unwrap();
         let mut c = Ctx::init(154, 30);
         assert!(d.decode(&mut c).unwrap());

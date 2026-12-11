@@ -504,7 +504,7 @@ Global rules for every task:
 
 - `cabac.rs` (engine per H.265 9.3.4.3 inverse: `low`, `range`, outstanding bits, `put_bit`,
   terminate and flush), `cost.rs` (the const-built cost table).
-- In the decoder's `cabac.rs`: `Ctx::update` (now test-only), `mps`, `lps_range` and
+- In the decoder's `cabac.rs`: the state of `Ctx`, `update` (now test-only), `mps`, `lps_range` and
   `RANGE_TAB_LPS` become `pub(crate)` for the encoder. The existing test-only encoder there is
   replaced by the new engine. This touches the decode hot path: the PR carries the decode A/B
   of E1 (no regression above 1%), with the parity jobs green.
