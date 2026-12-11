@@ -81,7 +81,15 @@ pub(crate) fn cu_edge_flags(
 ) -> (bool, bool) {
     let mask = act.sps.ctb_size_y as usize - 1;
     let across = |xn: usize, yn: usize| {
-        edge_across(frame, act, xn, yn, rs, loop_filter_across_slices, slice_addr_rs)
+        edge_across(
+            frame,
+            act,
+            xn,
+            yn,
+            rs,
+            loop_filter_across_slices,
+            slice_addr_rs,
+        )
     };
     let left = x0 != 0 && (x0 & mask != 0 || across(x0 - 1, y0));
     let top = y0 != 0 && (y0 & mask != 0 || across(x0, y0 - 1));
