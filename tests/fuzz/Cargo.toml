@@ -11,7 +11,7 @@ cargo-fuzz = true
 libfuzzer-sys = "0.4"
 hevc = { path = "../.." }
 # For `isobmff::parse` before `decode_heic_item` (the rev of the root Cargo.toml).
-isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "2722b3f79327766a9dad38603db0ac7eeec3b885" }
+isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "58821143c1080482782ff5498778bcc2efb9c0bd" }
 
 # Not part of the root package: only this crate may depend on libfuzzer-sys.
 [workspace]

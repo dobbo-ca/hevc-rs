@@ -12,4 +12,4 @@ dependencies = [
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=2722b3f79327766a9dad38603db0ac7eeec3b885#2722b3f79327766a9dad38603db0ac7eeec3b885"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=58821143c1080482782ff5498778bcc2efb9c0bd#58821143c1080482782ff5498778bcc2efb9c0bd"
