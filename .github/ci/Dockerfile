@@ -268,12 +268,16 @@ RUN --mount=type=cache,id=hevc-rs-target-bench,sharing=locked,target=/src/target
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
     && cp target/release/examples/bench /usr/local/bin/hevc-bench \
     && cp target/release/examples/heic /usr/local/bin/hevc-heic
+# x86_64 only: on aarch64 (the arm64 A/B cells) there is no v4 build, and bench.sh skips the v4
+# columns because the host has no AVX-512.
 RUN --mount=type=cache,id=hevc-rs-target-bench-v4,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + \
-    && RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+false-deps-tzcnt,+false-deps-bls" \
-       cargo build --locked --release --example bench --example heic \
-    && cp target/release/examples/bench /usr/local/bin/hevc-bench-v4 \
-    && cp target/release/examples/heic /usr/local/bin/hevc-heic-v4
+    if [ "$(uname -m)" = x86_64 ]; then \
+      find src examples tests -name '*.rs' -exec touch {} + \
+      && RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+false-deps-tzcnt,+false-deps-bls" \
+         cargo build --locked --release --example bench --example heic \
+      && cp target/release/examples/bench /usr/local/bin/hevc-bench-v4 \
+      && cp target/release/examples/heic /usr/local/bin/hevc-heic-v4; \
+    fi
 # A/B mode (bench.yml input `base`): the base source in base/, default build, own target cache.
 # Offline: its Cargo.lock must equal this one's, so the fetched dependencies serve it.
 RUN --mount=type=cache,id=hevc-rs-target-bench-base,sharing=locked,target=/src/base/target \
