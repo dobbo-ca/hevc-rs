@@ -158,7 +158,11 @@ pub struct Options {
     pub metadata: bool,
     /// With `metadata`, refuse a malformed SEI NAL unit with [`Error::MalformedSei`] instead of
     /// dropping its messages from the fault on (default false). For a caller that copies the SEI
-    /// messages, where a dropped message is lost data.
+    /// messages, where a dropped message is lost data. It also refuses a decoded picture hash
+    /// (payloadType 132 in a suffix SEI) that a check of the picture could not use: a reserved
+    /// `hash_type`, a payload that is not one value per plane, a second hash of one `hash_type`
+    /// with other values on the picture, a hash without a picture, and one that
+    /// [`Limits::max_metadata`] would drop. Hashes of different types on one picture are valid.
     pub strict_sei: bool,
     /// Check the decoded picture hash SEI (default false). true: [`Picture::hash_ok`] is `Some`
     /// for a picture that has the SEI. false: it is `None` and no MD5, CRC or checksum is

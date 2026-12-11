@@ -113,6 +113,30 @@ fn parse_hash(p: &[u8]) -> Option<PictureHash> {
     })
 }
 
+/// `Options::strict_sei`: the decoded picture hash payload `p` of a picture of `planes` planes,
+/// kept in `seen` (one of each kind). H.265 allows several on one picture, of different kinds
+/// too. Malformed: a reserved hash_type, a payload that is not one value per plane, and a second
+/// hash of one kind with other values.
+pub(crate) fn strict_hash(
+    p: &[u8],
+    planes: usize,
+    seen: &mut [Option<PictureHash>; 3],
+) -> Result<()> {
+    let h = parse_hash(p)
+        .filter(|h| h.components == planes)
+        .ok_or(Error::MalformedSei)?;
+    let [md5, crc, checksum] = seen;
+    let slot = match h.kind {
+        HashKind::Md5 => md5,
+        HashKind::Crc => crc,
+        HashKind::Checksum => checksum,
+    };
+    match slot.replace(h) {
+        Some(old) if old != h => Err(Error::MalformedSei),
+        _ => Ok(()),
+    }
+}
+
 /// Hash of the decoded (uncropped) picture per D.3.19. `planes[c]` is plane `c` with
 /// `widths[c]` x `heights[c]` samples, tightly packed. Components beyond the shortest input
 /// slice are left zero. `cancel` is read once per row; when set, the result is

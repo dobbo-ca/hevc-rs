@@ -197,7 +197,7 @@ Unsupported(&'static str),  // valid HEVC outside the scope above
 InterSlice,                 // never returned (kept for compatibility)
 NoPicture,                  // decode: the stream has no decodable picture (and no other error)
 WidthLimit, HeightLimit, PixelLimit, PictureLimit, AllocLimit, OutOfMemory, Cancelled,
-MalformedSei,               // with Options::strict_sei, a malformed SEI NAL unit (7.3.2.4, 7.3.5)
+MalformedSei,               // with Options::strict_sei, a malformed SEI NAL unit (7.3.2.4, 7.3.5) or hash
 ```
 
 Parity error tokens (examples/oracle.rs): `invalid` (`MalformedSei` too), `unsupported`,
@@ -665,6 +665,13 @@ Implemented:
   `Options::strict_sei` (default false), fails the decode with `Error::MalformedSei`, so a
   caller copying the messages never loses the ones after it without knowing. Without it, it is
   not an error (the photo paths stay lenient; the decoded picture hash is optional).
+- `Options::strict_sei` with `metadata` also refuses, with the same error, a decoded picture hash
+  (132 in a suffix SEI) that a check could not use: a reserved hash_type (D.3.20), a payload that
+  is not one value per plane, a second hash of one hash_type with other values on the picture, a
+  hash with no picture (before the first slice of a call, or after an end of sequence), and a hash
+  that `max_metadata` would drop. Valid: several hash_types on one picture and repeats (D.3.1
+  limits only the number of repeats), the hash of a skipped RASL picture, and a suffix SEI in the
+  `hvcC` record, which has no picture and is not read.
 - `Limits::max_metadata` (default 1 MiB): payload bytes plus `size_of::<SeiMessage>()` per
   message kept per picture; a message that would pass it is dropped, no error. The bytes are
   charged to the ledger when collected and stay booked with the output picture, like its planes
