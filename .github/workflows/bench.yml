@@ -8,7 +8,7 @@ on:
         type: boolean
         default: false
       base:
-        description: A/B mode, a commit or branch built and timed beside this ref (1 thread, same host); its Cargo.lock must equal this ref's
+        description: A/B mode, a commit or branch built and timed beside this ref (x86_64 and arm64, 1 and 4 threads, same host per cell); its Cargo.lock must equal this ref's
         default: ''
 permissions:
   contents: read
@@ -21,7 +21,13 @@ jobs:
   # container, so the ratio compares the same machine.
   bench:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: ubuntu-24.04
+    name: bench ${{ matrix.arch }} ${{ matrix.threads }}t
+    runs-on: ${{ matrix.runner }}
+    # A/B mode (base set): x86_64 and arm64, 1 and 4 threads, one job each. Else the single x86_64 job
+    # as before.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(inputs.base != '' && '{"include":[{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":1},{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":4},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":1},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":4}]}' || '{"include":[{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":1}]}') }}
     timeout-minutes: 90
     steps:
       # The CPU model and its AVX-512 subsets, in the job summary (hosted runners are Intel with
@@ -31,7 +37,7 @@ jobs:
         env: { REQ: "${{ inputs.require_avx512 }}" }
         run: |
           model=$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ *//')
-          flags=$(grep -m1 '^flags' /proc/cpuinfo)
+          flags=$(grep -m1 '^flags' /proc/cpuinfo) || true
           sub=$(echo "$flags" | tr ' ' '\n' | grep '^avx512' | sort | tr '\n' ' ')
           echo "CPU: $model, $(nproc) CPUs. AVX-512: ${sub:-none}" | tee -a "$GITHUB_STEP_SUMMARY"
           echo >> "$GITHUB_STEP_SUMMARY"
@@ -67,8 +73,9 @@ jobs:
           build-args: |
             BENCH_RUN=${{ github.run_id }}
             CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
-          cache-from: type=gha,scope=hevc-rs-bench
-          cache-to: type=gha,mode=max,scope=hevc-rs-bench
+            BENCH_THREADS=${{ matrix.threads }}
+          cache-from: type=gha,scope=hevc-rs-bench${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=hevc-rs-bench${{ matrix.scope }}
           secrets: |
             gh_token=${{ steps.app.outputs.token }}
       - if: always()
@@ -76,7 +83,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bench
+          name: ${{ inputs.base != '' && format('bench-{0}-{1}', matrix.arch, matrix.threads) || 'bench' }}
           path: bench-out
           if-no-files-found: ignore
       - run: exit "$(cat bench-out/status)"

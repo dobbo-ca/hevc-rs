@@ -250,13 +250,18 @@ RUN for t in transform_tiers intra_tiers sao_tiers deblock_tiers; do \
       cargo +nightly fuzz build --fuzz-dir tests/fuzz $t || exit 1; \
     done
 
+# perf and valgrind, for the profile job and the instruction counts of the A/B bench.
+FROM ffmpeg-oracle AS profile-tools
+RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind \
+    && rm -rf /var/lib/apt/lists/*
+
 # Benchmark (bench.yml, tests/parity/bench.sh): libde265 (dec265), ffmpeg, libheif (heic-oracle)
 # and hevc-rs on the same corpus, in one container, so the ratios compare the same machine.
 # hevc-rs is built twice: the default build (runtime SIMD dispatch) and the x86-64-v4 build with
 # the Zen 4/5 false-dependency features of the release binaries, with its
 # own cache mount since RUSTFLAGS changes every artifact. BENCH_RUN changes per run, so a cache
 # hit of the same source does not reuse an old timing.
-FROM ffmpeg-oracle AS bench
+FROM profile-tools AS bench
 COPY --from=c-oracle /usr/local/bin/dec265 /usr/local/bin/dec265
 COPY --from=heic-oracle /usr/local/bin/heic-oracle /usr/local/bin/heic-oracle
 COPY --from=data /data.list /data.list
@@ -268,12 +273,16 @@ RUN --mount=type=cache,id=hevc-rs-target-bench,sharing=locked,target=/src/target
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
     && cp target/release/examples/bench /usr/local/bin/hevc-bench \
     && cp target/release/examples/heic /usr/local/bin/hevc-heic
+# x86_64 only: on aarch64 (the arm64 A/B cells) there is no v4 build, and bench.sh skips the v4
+# columns because the host has no AVX-512.
 RUN --mount=type=cache,id=hevc-rs-target-bench-v4,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + \
-    && RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+false-deps-tzcnt,+false-deps-bls" \
-       cargo build --locked --release --example bench --example heic \
-    && cp target/release/examples/bench /usr/local/bin/hevc-bench-v4 \
-    && cp target/release/examples/heic /usr/local/bin/hevc-heic-v4
+    if [ "$(uname -m)" = x86_64 ]; then \
+      find src examples tests -name '*.rs' -exec touch {} + \
+      && RUSTFLAGS="-C target-cpu=x86-64-v4 -C target-feature=+false-deps-tzcnt,+false-deps-bls" \
+         cargo build --locked --release --example bench --example heic \
+      && cp target/release/examples/bench /usr/local/bin/hevc-bench-v4 \
+      && cp target/release/examples/heic /usr/local/bin/hevc-heic-v4; \
+    fi
 # A/B mode (bench.yml input `base`): the base source in base/, default build, own target cache.
 # Offline: its Cargo.lock must equal this one's, so the fetched dependencies serve it.
 RUN --mount=type=cache,id=hevc-rs-target-bench-base,sharing=locked,target=/src/base/target \
@@ -284,6 +293,8 @@ RUN --mount=type=cache,id=hevc-rs-target-bench-base,sharing=locked,target=/src/b
       && cp target/release/examples/heic /usr/local/bin/hevc-heic-base; \
     fi
 ARG BENCH_RUN=0
+# Threads of the A/B columns (bench.yml matrix; read by bench.sh as BENCH_THREADS).
+ARG BENCH_THREADS=1
 RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
     --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
     echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh /report; echo $? > /report/status; }
@@ -295,10 +306,6 @@ COPY --from=bench /report /
 # the fallback when the host does not allow perf events) on the bench example built with line
 # debug info, and on dec265 for comparison, over the intra prefix of every corpus stream. The
 # prefix files are made here and kept in the image, since `docker run` has no cache mount.
-FROM ffmpeg-oracle AS profile-tools
-RUN apt-get update && apt-get install -y --no-install-recommends linux-perf valgrind \
-    && rm -rf /var/lib/apt/lists/*
-
 FROM profile-tools AS profile
 COPY --from=c-oracle /usr/local/bin/dec265 /usr/local/bin/dec265
 COPY --from=data /data.list /data.list

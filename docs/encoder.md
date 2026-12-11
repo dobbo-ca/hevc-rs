@@ -438,6 +438,19 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
+- **Decoder changes that keep the output and are not made for speed** (moved or shared code).
+  Instruction counts decide, times are a check. All of it holds on the final head, with the
+  parity jobs green:
+  - Counts (callgrind, 1 thread, a fixed subset, in the A/B mode of `bench.yml`): the class totals
+    are at most +0.1% against the base for the streams and for the HEIC files, on x86_64 and on
+    arm64. A cell that failed is not a pass. Above +0.1%, the per-function table shows where the
+    work is; an `#[inline(always)]` needs a count that shows the need.
+  - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
+    threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
+    does not merge before a review of the per-function counts.
+  - HEIC times on x86_64 are information only. With the same source on both sides they moved by
+    up to 3.0% (4 threads) and 0.7% (1 thread) on the hosted runners, while the counts of the
+    same source agreed to 0.001% in the class totals (first runs, with another HEIC subset).
 
 ## 12. Implementation plan
 
@@ -489,7 +502,7 @@ Global rules for every task:
   (Table 8-10, the chroma QP of `TuParams`), `chroma_pred_mode` (8.4.3), the MPM list derivation
   (now inline in `intra_modes`), the scan tables and the ctxInc helpers of `residual.rs`.
 - The decoder calls them. Output is bit-identical: the `parity`, `parity-arm64` and `test` jobs
-  green. Decode A/B in the PR: no regression above 1% on x86_64 and arm64, at 1 and 4 threads.
+  green. Decode A/B in the PR, by the rule of section 11 for changes that keep the output.
 
 ### E2 Writers
 
@@ -507,7 +520,7 @@ Global rules for every task:
 - In the decoder's `cabac.rs`: the state of `Ctx`, `update` (now test-only), `mps`, `lps_range` and
   `RANGE_TAB_LPS` become `pub(crate)` for the encoder. The existing test-only encoder there is
   replaced by the new engine. This touches the decode hot path: the PR carries the decode A/B
-  of E1 (no regression above 1%), with the parity jobs green.
+  by the rule of section 11 for changes that keep the output.
 - Tests: 10^5 pseudo-random bins over many contexts, bypass runs and terminates, decoded by the
   decoder's `Cabac` to the same bins; the cost table equals `-log2` of the state probability within
   1/256 bit.
@@ -579,8 +592,8 @@ Global rules for every task:
 ### E13a Row views (shared code)
 
 - A short design section in this file first (sent for review before code), then the change of
-  section 5 "Row ownership". Decoder output bit-identical (parity jobs green), decode A/B with
-  no regression above 1% on x86_64 and arm64 at 1 and 4 threads.
+  section 5 "Row ownership". Decoder output bit-identical (parity jobs green), decode A/B by the
+  rule of section 11 for changes that keep the output.
 
 ### E13 WPP
 

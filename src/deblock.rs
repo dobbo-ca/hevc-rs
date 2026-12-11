@@ -16,11 +16,186 @@
 //! dEq, strong or normal) are made in the vectors from its lines 0 and 3 and applied with masks.
 
 use crate::error::{Error, Result};
-use crate::frame::{Frame, band_rows, par_bands, plane_cuts};
+use crate::frame::{Frame, PRED_CODED, PRED_INTER, band_rows, par_bands, plane_cuts};
+use crate::mv::{self, PuMv};
 use crate::ps::Active;
 use crate::simd::{self, Tier};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// 8.7.2.4: the boundary strength of the edge segment between luma p0 at `p` and q0 at `q`, q in
+/// the inter CU being decoded. p is always decoded before q (left or above, also across slices
+/// and tiles), so its grids are final. `transform`: the edge is also a transform block edge
+/// (8.7.2.2).
+pub(crate) fn edge_bs(
+    f: &Frame,
+    act: &Active,
+    p: (usize, usize),
+    q: (usize, usize),
+    transform: bool,
+) -> Result<u8> {
+    let flags = |(x, y): (usize, usize)| f.pred_at(x, y).unwrap_or(0);
+    let (fp, fq) = (flags(p), flags(q));
+    if fp & fq & PRED_INTER == 0 {
+        return Ok(2);
+    }
+    if transform && (fp | fq) & PRED_CODED != 0 {
+        return Ok(1);
+    }
+    // The motion of a cell and the slots of the lists of its own slice (p can be in another one).
+    let motion = |(x, y): (usize, usize)| -> Option<(PuMv, [Option<usize>; 2])> {
+        let m = f.mv_at(x, y)?;
+        let ctb = Frame::ctb_addr(act, i32::try_from(x).ok()?, i32::try_from(y).ok()?)?;
+        let r = f
+            .slice_refs
+            .get(usize::try_from(*f.slice_idx.get(ctb)?).ok()?)?;
+        Some((
+            m,
+            [0usize, 1].map(|l| m.ref_idx.get(l).and_then(|&i| r.slot_of(l, i))),
+        ))
+    };
+    let bad = || Error::InvalidData("deblocking edge");
+    let ((mp, sp), (mq, sq)) = (motion(p).ok_or_else(bad)?, motion(q).ok_or_else(bad)?);
+    Ok(mv::motion_bs(&mp, sp, &mq, sq))
+}
+
+/// The tile of CTB `rs` (raster scan address), from the tile scan tables of `act`.
+#[inline]
+pub(crate) fn tile_of(act: &Active, rs: usize) -> Option<u32> {
+    let ts = *act.rs_to_ts.get(rs)? as usize;
+    act.tile_id.get(ts).copied()
+}
+
+/// 8.7.2.1 filterLeftCbEdgeFlag / filterTopCbEdgeFlag for a CU at (x0, y0) in the CTB `rs` of
+/// the slice `slice_addr_rs`, whose slice_loop_filter_across_slices_enabled_flag is
+/// `loop_filter_across_slices`.
+#[inline]
+pub(crate) fn cu_edge_flags(
+    frame: &Frame,
+    act: &Active,
+    x0: usize,
+    y0: usize,
+    rs: usize,
+    loop_filter_across_slices: bool,
+    slice_addr_rs: u32,
+) -> (bool, bool) {
+    let mask = act.sps.ctb_size_y as usize - 1;
+    let across = |xn: usize, yn: usize| {
+        edge_across(
+            frame,
+            act,
+            xn,
+            yn,
+            rs,
+            loop_filter_across_slices,
+            slice_addr_rs,
+        )
+    };
+    let left = x0 != 0 && (x0 & mask != 0 || across(x0 - 1, y0));
+    let top = y0 != 0 && (y0 & mask != 0 || across(x0, y0 - 1));
+    (left, top)
+}
+
+/// Whether the CTB edge between the CTB `rs` and the neighbouring luma sample (xn, yn) may be
+/// filtered: tile boundary with loop_filter_across_tiles_enabled_flag 0 and slice boundary with
+/// the current slice's (`slice_addr_rs`) slice_loop_filter_across_slices_enabled_flag
+/// (`loop_filter_across_slices`) 0 stop it.
+#[inline]
+pub(crate) fn edge_across(
+    frame: &Frame,
+    act: &Active,
+    xn: usize,
+    yn: usize,
+    rs: usize,
+    loop_filter_across_slices: bool,
+    slice_addr_rs: u32,
+) -> bool {
+    let Some(nb) = Frame::ctb_addr(act, xn as i32, yn as i32) else {
+        return false;
+    };
+    if !act.pps.loop_filter_across_tiles_enabled && tile_of(act, nb) != tile_of(act, rs) {
+        return false;
+    }
+    if !loop_filter_across_slices {
+        return frame
+            .ctb_slice(nb)
+            .is_some_and(|s| s.slice_addr_rs == slice_addr_rs);
+    }
+    true
+}
+
+/// What the edge marking needs of a coding unit. It is passed by reference, so that a value is
+/// only read on the path that uses it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CuEdges {
+    pub x0: usize,
+    pub y0: usize,
+    /// CuPredMode is MODE_INTER (cu_skip_flag 1 or pred_mode_flag 0).
+    pub inter: bool,
+    /// filterLeftCbEdgeFlag, filterTopCbEdgeFlag (8.7.2.1).
+    pub filter_left: bool,
+    pub filter_top: bool,
+}
+
+/// 8.7.2.2 for a leaf transform block (or a PCM CU) at (x, y) of the CU `cu`: marks its left and
+/// top edges on the 8x8 grid with bS (8.7.2.4).
+#[inline]
+pub(crate) fn mark_tb(
+    frame: &mut Frame,
+    act: &Active,
+    cu: &CuEdges,
+    x: usize,
+    y: usize,
+    log2: u32,
+) -> Result<()> {
+    let n = 1usize << log2;
+    if x & 7 == 0 && (x != cu.x0 || cu.filter_left) {
+        mark_edge(frame, act, cu, x, y, n, true, true)?;
+    }
+    if y & 7 == 0 && (y != cu.y0 || cu.filter_top) {
+        mark_edge(frame, act, cu, x, y, n, false, true)?;
+    }
+    Ok(())
+}
+
+/// Sets bS on the `n` luma samples of the left (`vertical`) or top edge of the block at
+/// (x, y) of the CU `cu`, one value per 4-sample segment; an intra CU is 2 throughout (8.7.2.4,
+/// q0 intra). `transform`: the edge is also a transform block edge.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(crate) fn mark_edge(
+    frame: &mut Frame,
+    act: &Active,
+    cu: &CuEdges,
+    x: usize,
+    y: usize,
+    n: usize,
+    vertical: bool,
+    transform: bool,
+) -> Result<()> {
+    if !cu.inter {
+        return if vertical {
+            frame.fill_edge_v(x, y, 4, n, 2)
+        } else {
+            frame.fill_edge_h(x, y, n, 4, 2)
+        };
+    }
+    let bad = || Error::InvalidData("deblocking edge");
+    for k in (0..n).step_by(4) {
+        let (q, p) = if vertical {
+            ((x, y + k), (x.checked_sub(1).ok_or_else(bad)?, y + k))
+        } else {
+            ((x + k, y), (x + k, y.checked_sub(1).ok_or_else(bad)?))
+        };
+        let bs = edge_bs(frame, act, p, q, transform)?;
+        if vertical {
+            frame.fill_edge_v(q.0, q.1, 4, 4, bs)?;
+        } else {
+            frame.fill_edge_h(q.0, q.1, 4, 4, bs)?;
+        }
+    }
+    Ok(())
+}
 
 /// beta' of Table 8-12, indexed by Q = 0..=51.
 const BETA_TAB: [u8; 52] = [

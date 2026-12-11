@@ -1,6 +1,7 @@
 # Benchmarks
 
-Information only: there is no speed bar and no CI gate. Nothing is run locally.
+There is no speed bar and no CI gate here. The merge rule for changes to a hot path is in section 11 of
+[encoder.md](encoder.md). Nothing is run locally.
 
 `examples/bench.rs`: `bench [--threads N] <stream>` decodes one Annex B file once and exits 0
 when it yields a picture (`bench --tier` prints the SIMD tier). `tests/parity/bench.sh` times
@@ -21,10 +22,13 @@ stream and on every file of the HEIC corpus. `.github/workflows/bench.yml` runs 
   4:0:0), `heic`.
 
 A/B mode: `gh workflow run bench.yml --ref <branch> -f base=<ref>` also builds `<ref>` (default
-build; its `Cargo.lock` must equal the branch's) and times it at 1 thread right after the branch's
-default build, on the same host. The summary then has an "A/B" table with one row per class (base,
-this, change, inputs faster), and column 14 of `all.tsv` / `heic.tsv` is the base time. The base
-runs right after the branch's build, which gives a small bias against the branch.
+build; its `Cargo.lock` must equal the branch's) and times it right after the branch's default
+build, on the same host, in four jobs: x86_64 and arm64, at 1 and 4 threads. Each summary then has
+an "A/B" table with one row per class (base, this, change, inputs faster); columns 14 and 15 of
+`all.tsv` / `heic.tsv` are the base time and the branch's time. The base runs right after the
+branch's build, which gives a small bias against the branch. The 1-thread jobs also count the
+instructions of both builds (callgrind, a fixed subset of the inputs) per class and per function.
+An input that only one of the builds decodes, or a count that fails, fails the job.
 
 `.github/workflows/profile.yml` (dispatch only) prints where hevc-rs and dec265 spend their time
 (`tests/parity/profile.sh`: perf, or callgrind when the host allows no perf events; callgrind
