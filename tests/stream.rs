@@ -493,13 +493,14 @@ fn a_malformed_sei_is_an_error_only_when_strict() {
     let got = hevc::decode(&s, &kept, &limits(1), &NO).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].planes, want[0].planes);
-    assert!(
-        got[0]
-            .sei
-            .iter()
-            .any(|m| m.payload_type == 144 && m.payload == [7])
+    assert_eq!(
+        got[0].sei,
+        [hevc::SeiMessage {
+            suffix: false,
+            payload_type: 144,
+            payload: vec![7],
+        }]
     );
-    assert!(!got[0].sei.iter().any(|m| m.payload_type == 137));
     // Without metadata, strict_sei has no effect.
     let bare = Options {
         metadata: false,

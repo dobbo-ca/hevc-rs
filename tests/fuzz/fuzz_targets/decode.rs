@@ -72,7 +72,8 @@ fn check_stream(one: &Result<(), Error>, pictures: &[Picture], data: &[u8], opts
 // Whatever the stream is, every picture that comes back has the planes its Info says. The low
 // 5 bits of the last byte pick deblocking, SAO, metadata, the hash check and strict SEI; the
 // stream is the whole input. The result and the pictures must not depend on max_threads (3
-// against 1), and the stream pushed one access unit at a time gives the same pictures (`check_stream`).
+// against 1), and the stream pushed one access unit at a time gives the same pictures
+// (`check_stream`).
 fuzz_target!(|data: &[u8]| {
     let bits = data.last().copied().unwrap_or(0);
     let opts = Options {
