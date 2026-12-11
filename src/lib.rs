@@ -111,6 +111,7 @@ mod crop;
 mod ctu;
 mod deblock;
 mod decoder;
+mod enc;
 mod error;
 mod frame;
 mod heic;
