@@ -1,4 +1,5 @@
-//! HEVC (ITU-T H.265) decoding of I, P and B pictures, bit-exact, under strict resource limits.
+//! HEVC (ITU-T H.265) decoding of I, P and B pictures, bit-exact, and encoding of IDR pictures,
+//! under strict resource limits.
 //!
 //! The crate decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12
 //! bits) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record. A P or B
@@ -21,7 +22,7 @@
 //! | `max_height` | 16384 | luma rows | [`Error::HeightLimit`] |
 //! | `max_pixels` | 268 435 456 (`1 << 28`) | coded width x height | [`Error::PixelLimit`] |
 //! | `max_pictures` | 4096 | decoded pictures per call | [`Error::PictureLimit`] |
-//! | `max_metadata` | 1 MiB | bytes of SEI messages kept per picture | no error; the message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
+//! | `max_metadata` | 1 MiB | bytes of SEI messages kept per picture | no error; the message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` (the encoder returns [`Error::InvalidInput`]) |
 //!
 //! `max_alloc` is charged before each allocation and released on drop. `max_threads = 1` spawns
 //! no thread; a larger value lets the tiles of a HEIC grid, the pictures of a call that holds
@@ -79,6 +80,50 @@
 //! d.flush().unwrap();
 //! assert!(d.pull().is_none());
 //! ```
+//!
+//! # Encoding
+//!
+//! [`Encoder`] takes frames in presentation order and gives access units (MP4 samples) in decode
+//! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). Every push codes one IDR
+//! picture. The content of the image is not coded yet: every picture is flat grey, of the size and
+//! bit depth that were asked for, with the colour values and SEI messages that were given. The
+//! image is checked in full all the same. The encoder shares the decoder's `Limits`:
+//! `max_alloc` is its peak over its whole life, the access units not pulled yet included, and
+//! a frame over `max_metadata` is [`Error::InvalidInput`]. `quality`, `speed` and `force_idr`
+//! have no effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
+//!
+//! ```
+//! use hevc::{ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Options};
+//! use hevc::VideoTiming;
+//! use std::sync::atomic::AtomicBool;
+//!
+//! let color = ColorInfo {
+//!     colour_primaries: 1,
+//!     transfer_characteristics: 1,
+//!     matrix_coeffs: 1,
+//!     full_range: false,
+//!     chroma_sample_loc: None,
+//! };
+//! let timing = VideoTiming { timescale: 30, min_gap: Some(1), decode_delay: 0 };
+//! let (opts, limits) = (EncodeOptions::default(), Limits::default());
+//! let mut enc = Encoder::new(16, 16, 8, &color, &timing, &opts, &limits).unwrap();
+//! let (luma, chroma) = (vec![128u16; 16 * 16], vec![128u16; 8 * 8]);
+//! let image = Image {
+//!     width: 16,
+//!     height: 16,
+//!     bit_depth: 8,
+//!     layout: Layout::Yuv420,
+//!     planes: [&luma, &chroma, &chroma],
+//!     strides: [16, 8, 8],
+//! };
+//! let frame = FrameIn { image: &image, tag: 0, force_idr: false, sei: &[], rpu: None };
+//! let cancel = AtomicBool::new(false);
+//! enc.push(&frame, &cancel).unwrap();
+//! let unit = enc.pull().unwrap();
+//! let pictures =
+//!     hevc::decode_hvcc(enc.hvcc(), &unit.data, &Options::default(), &limits, &cancel).unwrap();
+//! assert_eq!((pictures.len(), pictures[0].info.width), (1, 16));
+//! ```
 
 #![deny(
     unsafe_code,
@@ -134,6 +179,10 @@ mod transform;
 
 pub use decoder::{
     Decoder, decode, decode_hvcc, decode_hvcc_into, decode_into, intra_prefix, probe, probe_hvcc,
+};
+pub use enc::{
+    AccessUnit, ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, MAX_NUM_REORDER_PICS,
+    Sei, Speed, VideoTiming, choose_level,
 };
 pub use error::Error;
 pub use heic::{Axis, Clap, HeicImage, Transform, decode_heic, decode_heic_item};
@@ -378,4 +427,11 @@ pub mod __fuzz_deblock {
     pub fn tiers(data: &[u8]) -> bool {
         crate::deblock::fuzz_tiers(data)
     }
+}
+
+/// Test access to the encoder's reconstruction; not part of the API.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub use crate::enc::encode_debug;
 }

@@ -4,9 +4,10 @@
 /// cancel flag. The defaults are finite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Peak working memory of one call, in bytes, all threads together (default 1 GiB). Every
-    /// buffer that scales with the input is charged before it is allocated and released when it
-    /// is dropped. More is [`Error::AllocLimit`](crate::Error::AllocLimit).
+    /// Peak working memory of one call, or of the life of a `Decoder` or an `Encoder`, in bytes,
+    /// all threads together (default 1 GiB). Every buffer that scales with the input is charged
+    /// before it is allocated and released when it is dropped. More is
+    /// [`Error::AllocLimit`](crate::Error::AllocLimit).
     pub max_alloc: usize,
     /// Most OS threads of one call, the calling thread included (default
     /// `std::thread::available_parallelism`). 1 spawns no thread; 0 is treated as 1.
@@ -21,13 +22,15 @@ pub struct Limits {
     /// [`Error::PixelLimit`](crate::Error::PixelLimit).
     pub max_pixels: u64,
     /// Most pictures decoded in one call (default 4096). More is
-    /// [`Error::PictureLimit`](crate::Error::PictureLimit).
+    /// [`Error::PictureLimit`](crate::Error::PictureLimit). The encoder does not read it.
     pub max_pictures: usize,
     /// Most bytes of SEI messages kept per picture (default 1 MiB): the payload bytes plus
     /// `size_of::<SeiMessage>()` for each message. A message that would pass it is dropped, with
     /// no error; with `strict_sei` a decoded picture hash is the exception, see
     /// [`Options::strict_sei`](crate::Options::strict_sei). The kept bytes are charged to
-    /// `max_alloc` like the planes.
+    /// `max_alloc` like the planes. The encoder counts the payload bytes plus `size_of::<Sei>()`
+    /// of each SEI message of a frame and returns
+    /// [`Error::InvalidInput`](crate::Error::InvalidInput) for a frame over it.
     pub max_metadata: usize,
 }
 

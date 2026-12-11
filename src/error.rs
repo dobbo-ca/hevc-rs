@@ -34,6 +34,13 @@ pub enum Error {
     /// rbsp_trailing_bits. The messages before the fault are kept. Also a decoded picture hash
     /// that `Options::strict_sei` refuses.
     MalformedSei,
+    /// The encoder refuses the caller's input (size, bit depth, sample value, tag, SEI, option);
+    /// the text says which.
+    InvalidInput(&'static str),
+    /// No H.265 level up to `EncodeOptions::max_level_idc` fits the picture size and frame timing.
+    LevelLimit,
+    /// A picture breaks the bitrate cap of its level at the highest QP. Not returned yet.
+    RateCap,
 }
 
 impl fmt::Display for Error {
@@ -51,6 +58,9 @@ impl fmt::Display for Error {
             Self::OutOfMemory => f.write_str("hevc: out of memory"),
             Self::Cancelled => f.write_str("hevc: cancelled"),
             Self::MalformedSei => f.write_str("hevc: malformed SEI message"),
+            Self::InvalidInput(s) => write!(f, "hevc: invalid input: {s}"),
+            Self::LevelLimit => f.write_str("hevc: no level fits the size and the frame timing"),
+            Self::RateCap => f.write_str("hevc: picture over the bitrate cap of the level"),
         }
     }
 }

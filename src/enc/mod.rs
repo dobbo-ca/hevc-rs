@@ -1,14 +1,25 @@
-//! The HEVC encoder: the syntax writers (bit writer, NAL units, parameter sets, slice segment
-//! header, SEI) and the CABAC encoder with its bin cost table. Nothing here is public API.
+//! The HEVC encoder: the public API (`Encoder` and its types), the picture coder and the syntax
+//! writers (bit writer, NAL units, parameter sets, slice segment header, SEI) with the CABAC
+//! encoder and its bin cost table. Only the API types are public.
 //!
-//! The writers refuse input that H.265 does not allow with an existing `Error`: `InvalidData`
-//! for a value out of range and `Unsupported` for an SEI payload type that is not written. A
-//! variant for invalid caller input arrives with the public encoder API.
+//! The writers and the API refuse input that H.265 or the encoder does not allow with
+//! `Error::InvalidInput`, `Error::LevelLimit` or one of the limit errors; the text of an
+//! `InvalidInput` says which input.
 
+mod api;
 mod bitwriter;
 pub(crate) mod cabac;
 pub(crate) mod cost;
+mod level;
 mod nal;
+mod pic;
 mod ps;
 mod sei;
 mod slice;
+
+#[cfg(feature = "fuzzing")]
+pub use api::encode_debug;
+pub use api::{AccessUnit, ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Speed};
+pub use level::{VideoTiming, choose_level};
+pub use ps::MAX_NUM_REORDER_PICS;
+pub use sei::Sei;

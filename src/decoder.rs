@@ -497,7 +497,7 @@ fn hash_matches(frame: &Frame, sps: &Sps, h: &PictureHash, cancel: &AtomicBool) 
 /// row, one per 64 Ki luma samples, and 64 (so the per-band bookkeeping stays within the small
 /// reserve), so that a small picture is filtered on the calling thread
 /// (a thread scope costs more than it saves there).
-fn filter_workers(threads: usize, act: &Active) -> usize {
+pub(crate) fn filter_workers(threads: usize, act: &Active) -> usize {
     let sps = &act.sps;
     let by_size =
         usize::try_from((u64::from(sps.width) * u64::from(sps.height)) >> 16).unwrap_or(usize::MAX);

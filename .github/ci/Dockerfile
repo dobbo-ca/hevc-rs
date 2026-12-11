@@ -45,14 +45,18 @@ RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets -- -D warnings
+# The default build and the build with the test hooks of the encoder must both be free of warnings.
+RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets --features fuzzing -- -D warnings
 # The NEON modules are not all compiled for x86_64, so lint the aarch64 target too.
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
+    find src examples tests -name '*.rs' -exec touch {} + && cargo clippy --locked --all-targets --target aarch64-unknown-linux-gnu -- -D warnings \
+    && cargo clippy --locked --all-targets --features fuzzing --target aarch64-unknown-linux-gnu -- -D warnings
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast \
+    find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast --features fuzzing \
     && cargo test --locked --lib -- --nocapture tier_is_detected_or_forced
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
-    find src examples tests -name '*.rs' -exec touch {} + && HEVC_SIMD=scalar cargo test --locked --no-fail-fast
+    find src examples tests -name '*.rs' -exec touch {} + && HEVC_SIMD=scalar cargo test --locked --no-fail-fast --features fuzzing
 # The second run forces the scalar tier through HEVC_SIMD=scalar for every test that decodes through
 # simd::tier(); the cross-tier tests compare every tier in simd::available() whatever HEVC_SIMD is.
 # The examples are built too, so the cross linker runs (a lib alone is not linked).
@@ -72,7 +76,9 @@ RUN --mount=type=cache,id=hevc-rs-target-arm64,sharing=locked,target=/src/target
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ \
     && cargo test --locked --target aarch64-unknown-linux-gnu --lib -- --nocapture tier_is_detected_or_forced \
-    && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_
+    && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ \
+    && cargo test --locked --target aarch64-unknown-linux-gnu --features fuzzing --test encode \
+    && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --features fuzzing --test encode
 
 # libde265 oracle (CI only, never linked into the crate): dec265 built from the tag, static
 # libde265. LGPL: it is a test tool here, nothing of it is copied into the crate.

@@ -1,7 +1,5 @@
 //! Bit writer for RBSP syntax (H.265 7.2, 9.2): the inverse of the decoder's `BitReader`.
 
-#![allow(dead_code)]
-
 /// Writes bits, most significant bit first, into a byte vector.
 #[derive(Debug, Default)]
 pub(crate) struct BitWriter {
@@ -72,6 +70,7 @@ impl BitWriter {
         self.rbsp_trailing_bits();
     }
 
+    #[allow(dead_code, reason = "only the tests use it")]
     pub fn byte_aligned(&self) -> bool {
         self.used == 0
     }

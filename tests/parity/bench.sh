@@ -226,6 +226,10 @@ files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
       END { split("main main10 rext all heic", K, " ")
         for (j = 1; j <= 5; j++) if (N[K[j]] > 0) row(K[j]) }'
   fi
+  if [ "$AB" = 1 ]; then
+    sb=$(wc -c < "$(command -v hevc-bench-base)"); sh=$(wc -c < "$(command -v hevc-bench)")
+    echo; echo "Size of the decoder binary (examples/bench, release): base $sb bytes, this $sh bytes."
+  fi
   if [ -s $W/ic.tsv ]; then
     echo; echo "### A/B: instructions, base build vs this build (callgrind, 1 thread, fixed subset)"; echo
     echo "| class | n | base M | this M | change | largest change of one input |"

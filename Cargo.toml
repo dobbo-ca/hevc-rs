@@ -4,9 +4,13 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "Apache-2.0"
-description = "HEVC (H.265) decoder with strict resource limits, bit-exact. Written for dobbo-ca; not a port."
+description = "HEVC (H.265) decoder and encoder with strict resource limits; the decoder is bit-exact. Written for dobbo-ca; not a port."
 publish = false
 exclude = ["tests/fuzz", "tests/parity"]
+
+[features]
+# Test access to the encoder's reconstruction (`hevc::fuzzing`); not part of the API.
+fuzzing = []
 
 [dependencies]
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "058f9e3a6b8a96bc55dcf3d829bd1fad8acba93e" }

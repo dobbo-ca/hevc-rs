@@ -1,8 +1,8 @@
 # Encoder design and plan
 
-Status: design, before code. This file is the design note (sections 1 to 11) and the
-implementation plan (section 12) of an HEVC encoder in this crate. It is written before any
-encoder code; each plan task is one PR.
+Status: E4 is in: the API of section 3, the first IDR and the levels. This file is the design
+note (sections 1 to 11) and the implementation plan (section 12) of an HEVC encoder in this crate;
+each plan task is one PR.
 
 Every rule of [design.md](design.md) and [inter.md](inter.md) stays binding: pure Rust, no C, no
 FFI, no codec crate; every entry point takes `&Limits` and the cancel flag; no panic, `unwrap`,
@@ -88,7 +88,7 @@ pub const MAX_NUM_REORDER_PICS: u32 = 2;   // sps_max_num_reorder_pics of every 
 pub struct EncodeOptions {
     pub quality: u8,                       // 0..=100, default 85 (default QP set in E9)
     pub speed: Speed,
-    pub intra_only: bool,                  // every picture an IDR (default true until E10)
+    pub intra_only: bool,                  // every picture an IDR (default true; false: InvalidInput until E10)
     pub max_level_idc: u8,                 // highest level the caller accepts (default 153 = 5.1)
 }
 pub struct Sei<'a> { pub payload_type: u32, pub payload: &'a [u8] }   // prefix SEI, as given
@@ -135,25 +135,32 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   `i64::MAX`, or a decode time outside `i64`, is `InvalidInput` (checked arithmetic).
 - `force_idr` closes the open mini-GOP: every frame pushed before it is coded before it
   (section 6). A caller forces an IDR at each fragment start and where a persisting SEI message
-  changes.
+  changes. `flush` also closes it: the first picture pushed after a `flush` is an IDR, as if
+  `force_idr` were set, so nothing after a flush refers to a picture before it; the tag order goes
+  on across a flush.
 - `Sei` items are written as prefix SEI NAL units (type 39) before the slices of that access unit,
   one message per item, in the given order. Allowed payload types: 5 (user data unregistered),
   136 (time code), 137 (mastering display colour volume), 144 (content light level), 147
   (alternative transfer characteristics), 148 (ambient viewing environment). Any other type is
-  `InvalidInput`. The bytes are not interpreted, apart from the fixed sizes of 137 (24) and 144
-  (4).
+  `InvalidInput`. The bytes are not interpreted, apart from the sizes: 137 is 24 bytes, 144 is 4,
+  147 is 1, 148 is 8, 5 has at least 16 and 136 at least 1.
 - The NAL writer keeps a slot for NAL units after the slices of an access unit (a later task adds
   a pass-in of Dolby Vision RPUs as NAL type 62, emulation prevention applied).
 - Errors: the decoder's `Error`, plus three variants: `InvalidInput(&'static str)` (sizes, bit
   depth, a sample above `(1 << bit_depth) - 1`, a short plane, a stride below width, quality above
-  100, a tag order, gap or decode delay as above, a disallowed SEI type, SEI bytes above
+  100, `intra_only` false before E10, a tag order, gap or decode delay as above, a timescale or
+  `min_gap` of 0, `matrix_coeffs`
+  0 (it needs 4:4:4), a chroma location above 5, an image whose size or bit depth differs from
+  `new`, a disallowed SEI type or an SEI payload of the wrong size, SEI bytes above
   `max_metadata`, an `rpu` before its task), `LevelLimit` (no level up to
   `max_level_idc` fits), `RateCap` (a picture breaks the level's CPB or access-unit limit at QP
-  51). `Error` is `#[non_exhaustive]`, so callers that match it do not break.
+  51; the variant exists from E4 and E12 returns it). `Error` is `#[non_exhaustive]`, so callers
+  that match it do not break.
 - The decoder's public API and the default `Options` behaviour do not change (other crates pin
   them).
 - `Limits` is the decoder's struct. `max_alloc` is the peak of the encoder over its life (DPB,
-  look-ahead frames, per-thread scratch, the access units not pulled yet). `max_threads` caps the
+  look-ahead frames, per-thread scratch, the access units not pulled yet). `max_pictures` is not
+  read by the encoder. `max_threads` caps the
   threads of every `push` and `flush`. `max_metadata` caps the SEI bytes of one frame (payloads
   plus `size_of::<Sei>()` per item); above it is `InvalidInput`, never a silent drop, so no HDR
   message is lost.
@@ -307,8 +314,11 @@ parity jobs prove it).
 
 ## 7. Levels and the bitrate cap
 
-`choose_level` checks the size against `Limits` first, then walks the Main-tier levels from 1 up
-and returns the first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
+`choose_level` checks the size (even, 8 to 8192: `InvalidInput`), the timescale and `min_gap`,
+then the coded size against `Limits`, before anything is allocated. Then it walks the levels from
+1 up (the table has the levels 1 to 6.2; above 6.2, for example 8192x8192, is `LevelLimit`) and
+returns the
+first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
 width and height rounded up to multiples of 8, `ts` the timescale and `g_min` the smallest gap in
 ticks:
 
@@ -318,8 +328,13 @@ ticks:
 - `sps_max_dec_pic_buffering_minus1 + 1 <= MaxDpbSize` (A.4.1); at levels 5 and up `CtbSizeY` is
   32 or 64 (it is always 64 here).
 
-A level above `max_level_idc` (default 153, level 5.1) is `LevelLimit`. The tables are H.265 V9
-(09/2023) A.8 to A.10; the code cites them. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3; 1920x1080
+`choose_level` has no `max_level_idc`: it returns `LevelLimit` only when no row of the table fits,
+and `Encoder::new` returns `LevelLimit` for a level above `max_level_idc` (default 153, level 5.1).
+Both DPB and CtbSizeY rules hold at every level here, so the code only comments them. The tables
+are H.265 A.8 to A.10; MaxLumaPs and MaxLumaSr of levels 1 to 6.2 are checked against the level
+tables of FFmpeg (libavcodec/h265_profile_level.c) and x265 (source/encoder/level.cpp). Levels
+6.3 to 7.2 come in a later change, once two sources confirm them. Examples: 640x360 at 30 fps is
+2.1, at 60 fps 3; 1920x1080
 at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
 
 The bitrate cap (E12) applies to every access unit, at the chosen level:
@@ -392,7 +407,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
   this crate to the encoder's reconstruction, sample for sample, at every speed, 8 and 10 bit, odd
   CTU fractions (sizes that are not multiples of 64 or of 8 before padding), 1 and several threads.
 - **Same bytes.** A hash of the output for fixed inputs, equal for every `max_threads` and both
-  SIMD tiers, on x86_64 and aarch64.
+  SIMD tiers, on x86_64 and aarch64: one constant in `tests/encode.rs`, which the x86_64 and the
+  aarch64 jobs both compare with (from E4).
 - **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` writes each
   synthetic input's Annex B stream and reconstruction; libde265 `dec265` and ffmpeg decode each
   stream; each output is compared byte for byte with the reconstruction. A minimum file count
@@ -406,7 +422,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   units, written separately from `rate.rs`, passes on every stream; a synthetic noise stream at
   quality 100 must raise the QP or return `RateCap`, never break the cap.
 - **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
-  at 1, 2 and 4 threads; cancel per CTU row returns `Cancelled`.
+  at 1 thread (E4); cancel per CTU returns `Cancelled`.
 - **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
   (round trip and no panic); one differential target per new SIMD kernel (tier against scalar).
 
@@ -445,6 +461,12 @@ and by browsers. These hold from task E4 and are tested in this crate:
     are at most +0.1% against the base for the streams and for the HEIC files, on x86_64 and on
     arm64. A cell that failed is not a pass. Above +0.1%, the per-function table shows where the
     work is; an `#[inline(always)]` needs a count that shows the need.
+  - A decoder function that the encoder also calls on a hot path gets one instance per caller:
+    a const generic parameter (`ENC: bool`, false for the decoder) on it and on the functions it
+    calls that were inlined when the decoder was their only caller. Every function of the
+    decoder's instance then has one caller again and is compiled as before; the encoder runs
+    the same source. The count run proves it (first case: `intra::predict`, `predict_in` and
+    `gather`, then `frame::Avail::at`, in E4). Forced inlining level by level is not used for this.
   - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
     threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
     does not merge before a review of the per-function counts.
@@ -528,8 +550,10 @@ Global rules for every task:
 ### E4 First valid IDR and the API
 
 - The whole API of section 3 with `intra_only` only: every CU 64x64 (split at the picture edge),
-  DC luma and DM chroma, `rqt_root`/cbf 0, SAO type 0 in every CTB, deblocking on (the recon
-  runs the decoder's filters). `Active` is built by parsing the encoder's own SPS and PPS with
+  DC luma and DM chroma, every cbf 0, SAO type 0 in every CTB, SliceQpY 26, deblocking on (the
+  recon runs the decoder's filters). `intra_only: false` is `InvalidInput("intra_only")`. `quality`, `speed` and `force_idr` are
+  accepted and change nothing yet. The recon is flat grey: the stream round trip proves the
+  syntax, and a unit test compares the decoder's grids with the encoder's. `Active` is built by parsing the encoder's own SPS and PPS with
   the decoder's `parse_sps`, `parse_pps` and `activate`, so the recon sees exactly what a
   decoder sees.
 - `level.rs`: `choose_level` with the size and rate rules of section 7, `LevelLimit`, the level
@@ -544,6 +568,9 @@ Global rules for every task:
   `residual.rs` (last position, sub-block flags, significance, greater1/greater2, remaining
   levels with Rice parameter, signs; sign hiding off).
 - Recon through `transform::reconstruct`. Tests: round trip on noise images at QP 0, 22, 37, 51.
+- `split_cu_flag`: its ctxInc (9.3.4.2.2) is inline in `ctu.rs`, and E4 has a second copy in
+  `enc/pic.rs`. This task (or E13a, whichever changes `ctu.rs` first) moves it into one shared
+  function that both call, under the count rule of section 11.
 
 ### E6 Oracle and bench jobs
 
@@ -574,7 +601,9 @@ Global rules for every task:
 
 - `gop.rs`: mini-GOP of section 6, `force_idr`, RPS in the SPS, POC, reference lists through the
   decoder's `refs.rs`, slice header inter fields, `TRAIL_R` / `TRAIL_N`, the DPB. CUs in P and B
-  pictures: intra or merge (candidate 0 only) for now; `intra_only: false` becomes the default.
+  pictures: intra or merge (candidate 0 only) for now; `intra_only: false` is accepted (the refusal
+  of E4 goes) and becomes the default. The first picture after a `flush` is an IDR:
+  `idr_after_flush` then pushes a picture that would otherwise not be one.
 - Tests: round trips with forced IDRs at every mini-GOP position; reorder never above 2; decode
   order and tags as section 3.
 
@@ -610,7 +639,8 @@ Global rules for every task:
 
 - `tests/fuzz/fuzz_targets/encode.rs`; the SIMD kernel targets; `docs/limits.md`,
   `docs/threading.md`, `docs/safety.md`, `docs/parity.md`, `docs/benchmarks.md` sections for the
-  encoder; no `#![allow(dead_code)]` left in `src/enc`.
+  encoder (`docs/limits.md` has its encoder section since E4); no `#![allow(dead_code)]` left in
+  `src/enc`.
 
 ### Later: Dolby Vision RPU pass-in
 

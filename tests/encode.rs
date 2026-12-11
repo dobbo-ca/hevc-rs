@@ -1,0 +1,859 @@
+//! The encoder through its public API: the stream it writes is decoded again, bad input is refused
+//! without a single allocation, the limits are checked before memory is taken, and the bytes do
+//! not depend on the number of threads.
+//!
+//! Every picture of this version is flat grey whatever the input is, so the round trip proves the
+//! syntax, not the content; the grids that the syntax depends on are compared with the decoder's
+//! in the unit tests of the picture coder.
+//!
+//! The counters of the allocator are per thread, so the tests may run in parallel.
+
+#![cfg(feature = "fuzzing")]
+
+use hevc::{
+    AccessUnit, ColorInfo, EncodeOptions, Encoder, Error, FrameIn, Image, Layout, Limits, Options,
+    Samples, Sei, Speed, VideoTiming,
+};
+use std::alloc::{GlobalAlloc, Layout as MemLayout, System};
+use std::cell::Cell;
+use std::sync::atomic::AtomicBool;
+
+struct Counting;
+
+thread_local! {
+    static COUNT: Cell<usize> = const { Cell::new(0) };
+    static LIVE: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
+}
+
+fn add(size: usize) {
+    let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+    let _ = LARGEST.try_with(|c| c.set(c.get().max(size)));
+    let _ = LIVE.try_with(|l| {
+        let now = l.get() + size;
+        l.set(now);
+        let _ = PEAK.try_with(|p| p.set(p.get().max(now)));
+    });
+}
+
+fn sub(size: usize) {
+    let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(size)));
+}
+
+// The wrapper only forwards to `System` and counts bytes; the test crate is not the library
+// (which is `deny(unsafe_code)`).
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: MemLayout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed through unchanged.
+        let p = unsafe { System.alloc(l) };
+        if !p.is_null() {
+            add(l.size());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: MemLayout) {
+        sub(l.size());
+        // SAFETY: the caller's contract is passed through unchanged.
+        unsafe { System.dealloc(p, l) }
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: MemLayout, new: usize) -> *mut u8 {
+        // SAFETY: the caller's contract is passed through unchanged.
+        let q = unsafe { System.realloc(p, l, new) };
+        if !q.is_null() {
+            sub(l.size());
+            add(new);
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static A: Counting = Counting;
+
+/// The allocations of this thread during one call.
+#[derive(Debug, Clone, Copy)]
+struct Stats {
+    /// Allocations and reallocations.
+    count: usize,
+    /// The most bytes live at once above the bytes live before the call.
+    peak: usize,
+    /// The largest single request.
+    largest: usize,
+}
+
+/// Runs `f` and returns its result with the allocations of this thread during it. Not nested.
+fn measure<T>(f: impl FnOnce() -> T) -> (T, Stats) {
+    let base = LIVE.get();
+    COUNT.set(0);
+    PEAK.set(base);
+    LARGEST.set(0);
+    let out = f();
+    let stats = Stats {
+        count: COUNT.get(),
+        peak: PEAK.get().saturating_sub(base),
+        largest: LARGEST.get(),
+    };
+    (out, stats)
+}
+
+/// The tags of the frames of a test: a gap of 40 ticks, as `timing` says.
+const TAGS: [u64; 3] = [100, 140, 180];
+
+/// Width and height of plane `c` of a 4:2:0 picture of `w` x `h` luma samples.
+fn plane_size(c: usize, w: usize, h: usize) -> (usize, usize) {
+    let shift = usize::from(c > 0);
+    (w >> shift, h >> shift)
+}
+
+/// A picture with rows 3 samples longer than the plane is wide; the padding is 0xFFFF, a value no
+/// sample can have, so reading it would be seen.
+struct Pic {
+    w: usize,
+    h: usize,
+    depth: u8,
+    planes: [Vec<u16>; 3],
+    strides: [usize; 3],
+}
+
+fn make(w: usize, h: usize, depth: u8, mut f: impl FnMut(usize, usize, usize) -> u16) -> Pic {
+    let strides = [w + 3, w / 2 + 3, w / 2 + 3];
+    let planes = std::array::from_fn(|c| {
+        let (pw, ph) = plane_size(c, w, h);
+        let mut v = vec![0xFFFF; strides[c] * ph];
+        for y in 0..ph {
+            for x in 0..pw {
+                v[y * strides[c] + x] = f(c, x, y);
+            }
+        }
+        v
+    });
+    Pic {
+        w,
+        h,
+        depth,
+        planes,
+        strides,
+    }
+}
+
+fn gradient(w: usize, h: usize, depth: u8) -> Pic {
+    let top = 1usize << depth;
+    let f = |c: usize, x: usize, y: usize| ((3 * x + 5 * y + 40 * c) % top) as u16;
+    make(w, h, depth, f)
+}
+
+fn noise(seed: u64, w: usize, h: usize, depth: u8) -> Pic {
+    let mut s = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mask = (1u64 << depth) - 1;
+    let f = move |_: usize, _: usize, _: usize| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 24) & mask) as u16
+    };
+    make(w, h, depth, f)
+}
+
+fn flat(w: usize, h: usize, depth: u8, v: u16) -> Pic {
+    make(w, h, depth, move |_, _, _| v)
+}
+
+impl Pic {
+    fn image(&self) -> Image<'_> {
+        Image {
+            width: self.w as u32,
+            height: self.h as u32,
+            bit_depth: self.depth,
+            layout: Layout::Yuv420,
+            planes: [
+                self.planes[0].as_slice(),
+                self.planes[1].as_slice(),
+                self.planes[2].as_slice(),
+            ],
+            strides: self.strides,
+        }
+    }
+
+    /// The shortest length of plane `c` that holds it.
+    fn len(&self, c: usize) -> usize {
+        let (pw, ph) = plane_size(c, self.w, self.h);
+        self.strides[c] * (ph - 1) + pw
+    }
+
+    /// Cuts every plane to its shortest length.
+    fn trim(&mut self) {
+        let lens = [self.len(0), self.len(1), self.len(2)];
+        for (plane, n) in self.planes.iter_mut().zip(lens) {
+            plane.truncate(n);
+        }
+    }
+
+    /// Cuts plane `c` one sample below its shortest length.
+    fn cut(&mut self, c: usize) {
+        let n = self.len(c) - 1;
+        self.planes[c].truncate(n);
+    }
+
+    /// Sets the last sample of plane `c`.
+    fn put(&mut self, c: usize, v: u16) {
+        let n = self.len(c) - 1;
+        self.planes[c][n] = v;
+    }
+}
+
+/// Bytes for the SEI messages that are `'static`.
+static BYTES: [u8; 64] = [1; 64];
+
+fn sei_of(payload_type: u32, payload: &[u8]) -> Sei<'_> {
+    Sei {
+        payload_type,
+        payload,
+    }
+}
+
+/// Gives `i` one SEI message of `n` bytes.
+fn sei_in(i: &mut Input, payload_type: u32, n: usize) {
+    i.sei = vec![sei_of(payload_type, &BYTES[..n])];
+}
+
+/// A frame to push, with the parts that a test changes.
+struct Input {
+    pic: Pic,
+    tag: u64,
+    force: bool,
+    rpu: Option<&'static [u8]>,
+    sei: Vec<Sei<'static>>,
+}
+
+impl Input {
+    fn new(pic: Pic, tag: u64) -> Self {
+        Self {
+            pic,
+            tag,
+            force: false,
+            rpu: None,
+            sei: Vec::new(),
+        }
+    }
+
+    /// Allocates nothing itself.
+    fn push(&self, enc: &mut Encoder, cancel: &AtomicBool) -> Result<(), Error> {
+        let image = self.pic.image();
+        let frame = FrameIn {
+            image: &image,
+            tag: self.tag,
+            force_idr: self.force,
+            sei: &self.sei,
+            rpu: self.rpu,
+        };
+        enc.push(&frame, cancel)
+    }
+}
+
+/// The arguments of `Encoder::new`: 64x64, 8 bit, 25 frames per second.
+struct NewArgs {
+    w: u32,
+    h: u32,
+    depth: u8,
+    color: ColorInfo,
+    timing: VideoTiming,
+    opts: EncodeOptions,
+}
+
+fn color() -> ColorInfo {
+    ColorInfo {
+        colour_primaries: 9,
+        transfer_characteristics: 16,
+        matrix_coeffs: 9,
+        full_range: true,
+        chroma_sample_loc: Some(2),
+    }
+}
+
+/// Ticks of 1 ms, a frame every 40 ticks, a decode delay of two frames.
+fn timing() -> VideoTiming {
+    VideoTiming {
+        timescale: 1000,
+        min_gap: Some(40),
+        decode_delay: 80,
+    }
+}
+
+fn base() -> NewArgs {
+    NewArgs {
+        w: 64,
+        h: 64,
+        depth: 8,
+        color: color(),
+        timing: timing(),
+        opts: EncodeOptions::default(),
+    }
+}
+
+impl NewArgs {
+    fn build(&self, limits: &Limits) -> Result<Encoder, Error> {
+        let (c, t, o) = (&self.color, &self.timing, &self.opts);
+        Encoder::new(self.w, self.h, self.depth, c, t, o, limits)
+    }
+}
+
+fn plain(w: u32, h: u32, depth: u8) -> Encoder {
+    let mut a = base();
+    (a.w, a.h, a.depth) = (w, h, depth);
+    a.build(&Limits::default()).unwrap()
+}
+
+fn lim(edit: fn(&mut Limits)) -> Limits {
+    let mut l = Limits::default();
+    edit(&mut l);
+    l
+}
+
+fn opts(edit: fn(&mut EncodeOptions)) -> EncodeOptions {
+    let mut o = EncodeOptions::default();
+    edit(&mut o);
+    o
+}
+
+type Out = Vec<(AccessUnit, Vec<Samples>)>;
+
+/// Encodes `pics` with the tags of `TAGS`, `first` as the SEI messages of the first frame.
+fn debug(enc: &mut Encoder, pics: &[Pic], first: &[Sei<'_>]) -> Out {
+    let images: Vec<Image> = pics.iter().map(Pic::image).collect();
+    let mut frames = Vec::new();
+    for (i, (image, tag)) in images.iter().zip(TAGS).enumerate() {
+        frames.push(FrameIn {
+            image,
+            tag,
+            force_idr: false,
+            sei: if i == 0 { first } else { &[] },
+            rpu: None,
+        });
+    }
+    let cancel = AtomicBool::new(false);
+    hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap()
+}
+
+/// The NAL units of an MP4 sample (4-byte lengths).
+fn nals(sample: &[u8]) -> Vec<&[u8]> {
+    let mut out = Vec::new();
+    let mut rest = sample;
+    while !rest.is_empty() {
+        let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+        out.push(&rest[4..4 + len]);
+        rest = &rest[4 + len..];
+    }
+    out
+}
+
+/// The NAL unit types of an MP4 sample.
+fn kinds(sample: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for nal in nals(sample) {
+        out.push((nal[0] >> 1) & 0x3F);
+    }
+    out
+}
+
+/// An Annex B stream: the parameter sets of the `hvcC` record, then the samples.
+fn annex_b(hvcc: &[u8], samples: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut pos = 23;
+    for _ in 0..hvcc[22] {
+        let n = u16::from_be_bytes([hvcc[pos + 1], hvcc[pos + 2]]);
+        pos += 3;
+        for _ in 0..n {
+            let len = u16::from_be_bytes([hvcc[pos], hvcc[pos + 1]]) as usize;
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(&hvcc[pos + 2..pos + 2 + len]);
+            pos += 2 + len;
+        }
+    }
+    for sample in samples {
+        for nal in nals(sample) {
+            out.extend_from_slice(&[0, 0, 0, 1]);
+            out.extend_from_slice(nal);
+        }
+    }
+    out
+}
+
+/// `n` bytes that are never 0, so that no emulation prevention is needed.
+fn bytes(n: usize, k: u8) -> Vec<u8> {
+    (0..n).map(|i| (i as u8) * 7 + k).collect()
+}
+
+#[test]
+fn round_trip_odd_sizes() {
+    let sizes = [
+        (8, 8),
+        (10, 8),
+        (8, 10),
+        (62, 66),
+        (64, 64),
+        (66, 64),
+        (64, 66),
+        (130, 70),
+        (72, 200),
+        (258, 130),
+    ];
+    let (limits, opts) = (Limits::default(), Options::default());
+    let cancel = AtomicBool::new(false);
+    for depth in [8u8, 10] {
+        for (w, h) in sizes {
+            let what = format!("{w}x{h} {depth} bit");
+            let pics = [
+                gradient(w, h, depth),
+                noise(1, w, h, depth),
+                noise(2, w, h, depth),
+            ];
+            let (p5, p137, p144) = (bytes(20, 1), bytes(24, 2), bytes(4, 3));
+            let sei = [sei_of(5, &p5), sei_of(137, &p137), sei_of(144, &p144)];
+            let mut enc = plain(w as u32, h as u32, depth);
+            let out = debug(&mut enc, &pics, &sei);
+
+            // Both container forms decode to the encoder's own pictures.
+            let mut joined = Vec::new();
+            let mut samples = Vec::new();
+            for (unit, _) in &out {
+                joined.extend_from_slice(&unit.data);
+                samples.push(unit.data.as_slice());
+            }
+            let by_hvcc = hevc::decode_hvcc(enc.hvcc(), &joined, &opts, &limits, &cancel);
+            let stream = annex_b(enc.hvcc(), &samples);
+            let by_annex_b = hevc::decode(&stream, &opts, &limits, &cancel);
+            for decoded in [by_hvcc.unwrap(), by_annex_b.unwrap()] {
+                assert_eq!(decoded.len(), 3, "{what}");
+                for (p, (_, recon)) in decoded.iter().zip(&out) {
+                    let got: Vec<&Samples> = p.planes.iter().map(|pl| &pl.samples).collect();
+                    let want: Vec<&Samples> = recon.iter().collect();
+                    assert_eq!(got, want, "{what}");
+                    let size = (p.planes[0].width as usize, p.planes[0].height as usize);
+                    assert_eq!(size, (w, h), "{what}");
+                }
+                // The SEI messages come back on the first picture only, as given.
+                let want = [(5, &p5), (137, &p137), (144, &p144)];
+                assert_eq!(decoded[0].sei.len(), 3, "{what}");
+                for (m, (t, payload)) in decoded[0].sei.iter().zip(want) {
+                    assert!(!m.suffix, "{what}");
+                    assert_eq!(m.payload_type, t, "{what}");
+                    assert_eq!(&m.payload, payload, "{what}");
+                }
+                assert!(decoded[1].sei.is_empty(), "{what}");
+                assert!(decoded[2].sei.is_empty(), "{what}");
+            }
+
+            // The stream facts.
+            let info = hevc::probe_hvcc(enc.hvcc(), &limits).unwrap();
+            let (cw, ch) = ((w + 7) & !7, (h + 7) & !7);
+            let size = (info.width as usize, info.height as usize);
+            assert_eq!(size, (w, h), "{what}");
+            let coded = (info.coded_width as usize, info.coded_height as usize);
+            assert_eq!(coded, (cw, ch), "{what}");
+            let window = [0, (cw - w) as u32, 0, (ch - h) as u32];
+            assert_eq!(info.conformance_window, window, "{what}");
+            assert_eq!(info.bit_depth_luma, depth, "{what}");
+            assert_eq!(info.bit_depth_chroma, depth, "{what}");
+            let profile = if depth == 8 { 1 } else { 2 };
+            assert_eq!(info.profile_idc, profile, "{what}");
+            assert_eq!(info.level_idc, enc.level_idc(), "{what}");
+            let vui = info.vui.unwrap();
+            assert_eq!(vui.colour_primaries, 9, "{what}");
+            assert_eq!(vui.transfer_characteristics, 16, "{what}");
+            assert_eq!(vui.matrix_coeffs, 9, "{what}");
+            assert!(vui.video_full_range, "{what}");
+            assert_eq!(vui.chroma_sample_loc_type_top, 2, "{what}");
+            assert_eq!(vui.chroma_sample_loc_type_bottom, 2, "{what}");
+
+            // The access units: the SEI first, then one IDR slice, no parameter sets.
+            for (i, (unit, _)) in out.iter().enumerate() {
+                assert_eq!(unit.tag, TAGS[i], "{what}");
+                assert_eq!(unit.decode_time, TAGS[i] as i64 - 80, "{what}");
+                assert!(unit.idr && unit.intra && unit.referenced, "{what}");
+                let got = kinds(&unit.data);
+                let sei_nals = if i == 0 { 3 } else { 0 };
+                assert_eq!(got.len(), sei_nals + 1, "{what}");
+                assert!(got.iter().take(sei_nals).all(|&k| k == 39), "{what}");
+                assert_eq!(got.last(), Some(&20), "{what}");
+            }
+        }
+    }
+}
+
+/// Runs two frames through an encoder with `opts` and returns the `hvcC` and the access units.
+fn run(opts: &EncodeOptions, force: bool) -> (Vec<u8>, Vec<AccessUnit>) {
+    let mut a = base();
+    a.opts = *opts;
+    let mut enc = a.build(&Limits::default()).unwrap();
+    let cancel = AtomicBool::new(false);
+    let pics = [gradient(64, 64, 8), noise(1, 64, 64, 8)];
+    let mut units = Vec::new();
+    for (pic, tag) in pics.into_iter().zip(TAGS) {
+        let mut input = Input::new(pic, tag);
+        input.force = force;
+        input.push(&mut enc, &cancel).unwrap();
+        units.extend(enc.pull());
+    }
+    (enc.hvcc().to_vec(), units)
+}
+
+#[test]
+fn options_without_effect() {
+    // Each later task that gives one of these an effect deletes its line.
+    let want = run(&EncodeOptions::default(), false);
+    let cases: &[(EncodeOptions, bool)] = &[
+        (opts(|o| o.quality = 0), false),
+        (opts(|o| o.quality = 100), false),
+        (opts(|o| o.speed = Speed::Slow), false),
+        (opts(|o| o.speed = Speed::Fast), false),
+        (EncodeOptions::default(), true),
+    ];
+    for (i, (o, force)) in cases.iter().enumerate() {
+        assert_eq!(run(o, *force), want, "case {i}");
+    }
+}
+
+type Edit = fn(&mut Input);
+type ArgsEdit = fn(&mut NewArgs);
+type LimitEdit = fn(&mut Limits);
+
+#[test]
+fn invalid_input_is_an_error() {
+    let cancel = AtomicBool::new(false);
+    // `Encoder::new`: one change at a time.
+    let news: Vec<(&str, NewArgs)> = {
+        let mut v = Vec::new();
+        let edits: &[(&str, ArgsEdit)] = &[
+            ("width 7", |a| a.w = 7),
+            ("width 6", |a| a.w = 6),
+            ("width 8194", |a| (a.w, a.h) = (8194, 8)),
+            ("depth 9", |a| a.depth = 9),
+            ("matrix 0", |a| a.color.matrix_coeffs = 0),
+            ("location 6", |a| a.color.chroma_sample_loc = Some(6)),
+            ("quality 101", |a| a.opts.quality = 101),
+            ("intra_only false", |a| a.opts.intra_only = false),
+            ("timescale 0", |a| a.timing.timescale = 0),
+            ("min_gap 0", |a| a.timing.min_gap = Some(0)),
+        ];
+        for (name, edit) in edits {
+            let mut a = base();
+            edit(&mut a);
+            v.push((*name, a));
+        }
+        v
+    };
+    let limits = Limits::default();
+    for (name, args) in &news {
+        let (r, stats) = measure(|| args.build(&limits));
+        let invalid = matches!(r.err(), Some(Error::InvalidInput(_)));
+        assert!(invalid, "{name}");
+        assert_eq!(stats.count, 0, "{name}");
+    }
+
+    // `push`: after a valid frame (tag 100), one change at a time. The refused push allocates
+    // nothing, queues nothing, and the next valid push gives the bytes of a fresh encoder.
+    let cases: &[(&str, u8, Edit)] = &[
+        ("size 66x64", 8, |i| i.pic = gradient(66, 64, 8)),
+        ("depth 10 into 8", 8, |i| i.pic = gradient(64, 64, 10)),
+        ("stride 63", 8, |i| i.pic.strides[0] = 63),
+        ("stride max", 8, |i| i.pic.strides[0] = usize::MAX),
+        ("luma short", 8, |i| i.pic.cut(0)),
+        ("cb short", 8, |i| i.pic.cut(1)),
+        ("cr short", 8, |i| i.pic.cut(2)),
+        ("sample 256", 8, |i| i.pic.put(2, 256)),
+        ("sample 1024", 10, |i| i.pic.put(2, 1024)),
+        ("rpu", 8, |i| i.rpu = Some(&[])),
+        ("sei type 1", 8, |i| sei_in(i, 1, 4)),
+        ("sei 137 23", 8, |i| sei_in(i, 137, 23)),
+        ("sei 144 5", 8, |i| sei_in(i, 144, 5)),
+        ("sei 5 15", 8, |i| sei_in(i, 5, 15)),
+        ("sei 147 0", 8, |i| sei_in(i, 147, 0)),
+        ("sei 148 3", 8, |i| sei_in(i, 148, 3)),
+        ("tag over i64", 8, |i| i.tag = i64::MAX as u64 + 1),
+        ("tag equal", 8, |i| i.tag = 100),
+        ("tag smaller", 8, |i| i.tag = 99),
+        ("gap 39", 8, |i| i.tag = 139),
+    ];
+    for &(name, depth, edit) in cases {
+        let mut enc = plain(64, 64, depth);
+        let mut want = plain(64, 64, depth);
+        let first = Input::new(gradient(64, 64, depth), 100);
+        first.push(&mut enc, &cancel).unwrap();
+        first.push(&mut want, &cancel).unwrap();
+        assert_eq!(enc.pull(), want.pull(), "{name}");
+        let mut bad = Input::new(gradient(64, 64, depth), 140);
+        edit(&mut bad);
+        let (r, stats) = measure(|| bad.push(&mut enc, &cancel));
+        let invalid = matches!(r, Err(Error::InvalidInput(_)));
+        assert!(invalid, "{name}: {r:?}");
+        assert_eq!(stats.count, 0, "{name}");
+        assert!(enc.pull().is_none(), "{name}");
+        let next = Input::new(noise(2, 64, 64, depth), 140);
+        next.push(&mut enc, &cancel).unwrap();
+        next.push(&mut want, &cancel).unwrap();
+        assert_eq!(enc.pull(), want.pull(), "{name}");
+    }
+
+    // A second frame with no `min_gap`, and a decode delay that no decode time can have.
+    let mut one = base();
+    one.timing.min_gap = None;
+    let mut enc = one.build(&limits).unwrap();
+    let first = Input::new(gradient(64, 64, 8), 100);
+    first.push(&mut enc, &cancel).unwrap();
+    let second = Input::new(gradient(64, 64, 8), 140);
+    let (r, stats) = measure(|| second.push(&mut enc, &cancel));
+    let invalid = matches!(r, Err(Error::InvalidInput(_)));
+    assert!(invalid, "no min_gap: {r:?}");
+    assert_eq!(stats.count, 0);
+    let mut late = base();
+    late.timing.decode_delay = u64::MAX;
+    let mut enc = late.build(&limits).unwrap();
+    let zero = Input::new(gradient(64, 64, 8), 0);
+    let (r, stats) = measure(|| zero.push(&mut enc, &cancel));
+    let invalid = matches!(r, Err(Error::InvalidInput(_)));
+    assert!(invalid, "decode delay: {r:?}");
+    assert_eq!(stats.count, 0);
+
+    // The boundaries that pass: planes of exactly the shortest length, the highest sample value,
+    // a gap of `min_gap`, the highest tag.
+    for depth in [8u8, 10] {
+        let top = (1u16 << depth) - 1;
+        let mut enc = plain(64, 64, depth);
+        let mut first = Input::new(flat(64, 64, depth, top), 100);
+        first.pic.trim();
+        first.push(&mut enc, &cancel).unwrap();
+        let second = Input::new(flat(64, 64, depth, top), 140);
+        second.push(&mut enc, &cancel).unwrap();
+        let mut enc = plain(64, 64, depth);
+        let last = Input::new(gradient(64, 64, depth), i64::MAX as u64);
+        last.push(&mut enc, &cancel).unwrap();
+    }
+}
+
+/// `new` must fail with `want` before it allocates anything.
+fn refused(what: &str, args: &NewArgs, limits: &Limits, want: Error) {
+    let (r, stats) = measure(|| args.build(limits));
+    assert_eq!(r.err(), Some(want), "{what}");
+    assert_eq!(stats.count, 0, "{what}");
+}
+
+#[test]
+fn limits_checked_before_alloc() {
+    let cancel = AtomicBool::new(false);
+    let input = Input::new(gradient(64, 64, 8), 100);
+
+    // The control: a call that works does allocate, and the picture is a real buffer.
+    let defaults = Limits::default();
+    let (enc, stats) = measure(|| base().build(&defaults));
+    let mut enc = enc.unwrap();
+    assert!(stats.count > 0);
+    let (r, stats) = measure(|| input.push(&mut enc, &cancel));
+    r.unwrap();
+    assert!(stats.largest >= 64 * 64 * 2, "{stats:?}");
+
+    // The limits and the level are checked before the first allocation.
+    let by_limit: &[(&str, LimitEdit, Error)] = &[
+        ("max_width", |l| l.max_width = 63, Error::WidthLimit),
+        ("max_height", |l| l.max_height = 63, Error::HeightLimit),
+        ("max_pixels", |l| l.max_pixels = 4095, Error::PixelLimit),
+        ("max_alloc", |l| l.max_alloc = 65535, Error::AllocLimit),
+    ];
+    for (what, edit, want) in by_limit {
+        refused(what, &base(), &lim(*edit), want.clone());
+    }
+    let mut fast = base();
+    (fast.w, fast.h) = (1920, 1080);
+    fast.timing.timescale = 60;
+    fast.timing.min_gap = Some(1);
+    fast.opts.max_level_idc = 120;
+    refused("1080p60", &fast, &Limits::default(), Error::LevelLimit);
+    let mut quick = base();
+    (quick.w, quick.h) = (8, 8);
+    quick.timing.timescale = 301;
+    quick.timing.min_gap = Some(1);
+    refused("301 fps", &quick, &Limits::default(), Error::LevelLimit);
+
+    // The SEI bytes of a frame: one over `max_metadata` is refused, the limit itself passes.
+    let tight = lim(|l| l.max_metadata = 20 + size_of::<Sei>() - 1);
+    let exact = lim(|l| l.max_metadata = 20 + size_of::<Sei>());
+    for (limits, passes) in [(tight, false), (exact, true)] {
+        let mut enc = base().build(&limits).unwrap();
+        let mut with_sei = Input::new(gradient(64, 64, 8), 100);
+        with_sei.sei = vec![sei_of(5, &BYTES[..20])];
+        let (r, stats) = measure(|| with_sei.push(&mut enc, &cancel));
+        if passes {
+            r.unwrap();
+        } else {
+            assert!(matches!(r, Err(Error::InvalidInput(_))), "{r:?}");
+            assert_eq!(stats.count, 0);
+        }
+    }
+
+    // A budget that holds the tables but not the picture: `new` passes, the push is refused
+    // before the luma plane (131072 bytes) is requested.
+    let mut big = base();
+    (big.w, big.h) = (256, 256);
+    let small = lim(|l| l.max_alloc = 100_000);
+    let mut enc = big.build(&small).unwrap();
+    let wide = Input::new(gradient(256, 256, 8), 100);
+    let (r, stats) = measure(|| wide.push(&mut enc, &cancel));
+    assert_eq!(r, Err(Error::AllocLimit));
+    assert!(stats.largest < 131_072, "{stats:?}");
+
+    // The real heap stays within `max_alloc`, whether the call passes or not.
+    let (mut passed, mut failed) = (false, false);
+    for step in 0..24 {
+        let max_alloc = 60_000 + step * 8_000;
+        let limits = Limits {
+            max_alloc,
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let (r, stats) = measure(|| {
+            let mut enc = base().build(&limits)?;
+            input.push(&mut enc, &cancel)
+        });
+        assert!(stats.peak <= max_alloc, "{stats:?} over {max_alloc}");
+        match r {
+            Ok(()) => passed = true,
+            Err(e) => {
+                assert_eq!(e, Error::AllocLimit, "{max_alloc}");
+                failed = true;
+            }
+        }
+    }
+    assert!(passed && failed);
+
+    // Access units that are not pulled count against `max_alloc`; a pull gives the room back.
+    let mut need = 0;
+    for max_alloc in (65_536..400_000).step_by(1024) {
+        let limits = Limits {
+            max_alloc,
+            max_threads: 1,
+            ..Limits::default()
+        };
+        let Ok(mut enc) = base().build(&limits) else {
+            continue;
+        };
+        if input.push(&mut enc, &cancel).is_ok() {
+            need = max_alloc;
+            break;
+        }
+    }
+    assert!(need > 0);
+    let limits = Limits {
+        max_alloc: need + 2000,
+        max_threads: 1,
+        ..Limits::default()
+    };
+    let mut enc = base().build(&limits).unwrap();
+    let (mut tag, mut count) = (100, 0);
+    let (e, failed) = loop {
+        let next = Input::new(gradient(64, 64, 8), tag);
+        match next.push(&mut enc, &cancel) {
+            Ok(()) => tag += 40,
+            Err(e) => break (e, next),
+        }
+        count += 1;
+        assert!(count < 10_000, "no AllocLimit");
+    };
+    assert_eq!(e, Error::AllocLimit);
+    // The queue gives its booking back when it is empty, so every unit is pulled.
+    assert!(enc.pull().is_some());
+    while enc.pull().is_some() {}
+    failed.push(&mut enc, &cancel).unwrap();
+}
+
+#[test]
+fn cancel_returns_cancelled() {
+    let set = AtomicBool::new(true);
+    let clear = AtomicBool::new(false);
+    let mut enc = plain(64, 64, 8);
+    let input = Input::new(gradient(64, 64, 8), 100);
+    assert_eq!(input.push(&mut enc, &set), Err(Error::Cancelled));
+    assert_eq!(enc.flush(&set), Err(Error::Cancelled));
+    assert!(enc.pull().is_none());
+    // The same tag with the flag clear gives the bytes of a fresh encoder.
+    input.push(&mut enc, &clear).unwrap();
+    let mut fresh = plain(64, 64, 8);
+    input.push(&mut fresh, &clear).unwrap();
+    assert_eq!(enc.pull(), fresh.pull());
+    assert_eq!(enc.flush(&clear), Ok(()));
+}
+
+#[test]
+fn threads_same_bytes() {
+    for (w, h) in [(512, 512), (130, 70)] {
+        let pics = [gradient(w, h, 8), noise(3, w, h, 8)];
+        let mut first: Option<Out> = None;
+        for max_threads in [0, 1, 2, 3, 4, 8] {
+            let limits = Limits {
+                max_threads,
+                ..Limits::default()
+            };
+            let mut args = base();
+            (args.w, args.h) = (w as u32, h as u32);
+            let mut enc = args.build(&limits).unwrap();
+            let out = debug(&mut enc, &pics, &[]);
+            let want = first.get_or_insert_with(|| out.clone());
+            assert_eq!(&out, want, "{w}x{h}, {max_threads} threads");
+        }
+    }
+}
+
+#[test]
+fn idr_after_flush() {
+    // Every picture of this version is an IDR, so only the tag order can fail here until E10,
+    // which pushes a picture after the flush that would otherwise not be an IDR.
+    let cancel = AtomicBool::new(false);
+    let mut enc = plain(64, 64, 8);
+    for tag in TAGS {
+        let input = Input::new(gradient(64, 64, 8), tag);
+        input.push(&mut enc, &cancel).unwrap();
+        enc.flush(&cancel).unwrap();
+        let unit = enc.pull().unwrap();
+        assert!(enc.pull().is_none());
+        assert_eq!(unit.tag, tag);
+        assert!(unit.idr && unit.intra && unit.referenced, "tag {tag}");
+    }
+    // The tag order goes on across a flush.
+    let late = Input::new(gradient(64, 64, 8), TAGS[0]);
+    let r = late.push(&mut enc, &cancel);
+    assert!(matches!(r, Err(Error::InvalidInput(_))));
+}
+
+/// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes.
+fn stream_hash() -> u64 {
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            acc = (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    for (w, h) in [(130, 70), (512, 512)] {
+        let mut enc = plain(w as u32, h as u32, 8);
+        eat(enc.hvcc());
+        let pics = [gradient(w, h, 8), noise(5, w, h, 8)];
+        for (pic, tag) in pics.into_iter().zip(TAGS) {
+            let input = Input::new(pic, tag);
+            input.push(&mut enc, &cancel).unwrap();
+            let unit = enc.pull().unwrap();
+            eat(&unit.data);
+            eat(&unit.tag.to_le_bytes());
+            eat(&unit.decode_time.to_le_bytes());
+        }
+    }
+    acc
+}
+
+/// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
+/// aarch64, with the default tier and with HEVC_SIMD=scalar).
+const STREAM_HASH: u64 = 0xa3ee_34b7_f79f_8bae;
+
+#[test]
+fn same_bytes_on_every_architecture() {
+    let h = stream_hash();
+    assert_eq!(h, STREAM_HASH, "stream hash {h:#018x}");
+}
