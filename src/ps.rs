@@ -190,6 +190,9 @@ pub(crate) struct Ptl {
     pub profile_idc: u8,
     /// `general_profile_compatibility_flag[j]` is bit `31 - j`.
     pub compatibility_flags: u32,
+    /// The 48 bits from `general_progressive_source_flag` (bit 47) to `general_inbld_flag` or
+    /// its reserved bit (bit 0).
+    pub constraint_flags: u64,
     pub level_idc: u8,
 }
 
@@ -202,7 +205,8 @@ fn profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Result<P
     let tier_flag = r.flag()?;
     let profile_idc = r.u(5)? as u8;
     let compatibility_flags = r.u(32)?;
-    r.skip(48)?; // progressive .. frame_only flags, 43 reserved/flag bits, inbld/reserved bit
+    // progressive .. frame_only flags, 43 constraint/reserved bits, inbld/reserved bit
+    let constraint_flags = (u64::from(r.u(16)?) << 32) | u64::from(r.u(32)?);
     let level_idc = r.u(8)? as u8;
     let n = max_sub_layers_minus1 as usize;
     let mut sub = [(false, false); 8];
@@ -225,6 +229,7 @@ fn profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Result<P
         tier_flag,
         profile_idc,
         compatibility_flags,
+        constraint_flags,
         level_idc,
     })
 }
@@ -1178,8 +1183,8 @@ pub(crate) mod tests {
         b.flag(false);
         b.u(5, 1); // profile idc
         b.u(32, 0x6000_0000);
-        b.u(32, 0);
-        b.u(16, 0); // 48 bits of flags
+        b.u(32, 0xb000_0000); // progressive, non-packed, frame-only
+        b.u(16, 1); // 48 bits of flags; the last is general_inbld_flag
         b.u(8, 93); // level
         b.ue(0); // sps id
         b.ue(1); // 4:2:0
@@ -1285,9 +1290,10 @@ pub(crate) mod tests {
             (
                 sps.ptl.profile_space,
                 sps.ptl.tier_flag,
-                sps.ptl.compatibility_flags
+                sps.ptl.compatibility_flags,
+                sps.ptl.constraint_flags
             ),
-            (0, false, 0x6000_0000)
+            (0, false, 0x6000_0000, 0xb000_0000_0001)
         );
         assert!(sps.scaling.is_none() && sps.pcm.is_none() && sps.st_rps.is_empty());
         assert_eq!(sps.ordering.len(), 1);

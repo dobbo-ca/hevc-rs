@@ -71,6 +71,7 @@ fn info_of(sps: &Sps) -> Result<Info> {
         tier_flag: sps.ptl.tier_flag,
         profile_idc: sps.profile_idc,
         profile_compatibility_flags: sps.ptl.compatibility_flags,
+        profile_constraint_flags: sps.ptl.constraint_flags,
         level_idc: sps.level_idc,
         vui: sps.vui,
     })
@@ -2365,6 +2366,7 @@ mod tests {
                 tier_flag: false,
                 profile_idc: 1,
                 profile_compatibility_flags: 0,
+                profile_constraint_flags: 0,
                 level_idc: 0,
                 vui: None,
             },

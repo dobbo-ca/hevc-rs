@@ -95,6 +95,7 @@ pub struct Info {
     pub tier_flag: bool,       // general_tier_flag
     pub profile_idc: u8,       // general_profile_idc
     pub profile_compatibility_flags: u32, // flag[j] in bit 31 - j
+    pub profile_constraint_flags: u64, // the next 48 bits, progressive_source_flag in bit 47
     pub level_idc: u8,         // general_level_idc
     pub vui: Option<Vui>,      // None when vui_parameters_present_flag = 0 (or Options::metadata false in pictures)
 }

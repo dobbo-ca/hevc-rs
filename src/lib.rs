@@ -252,6 +252,12 @@ pub struct Info {
     /// `general_profile_compatibility_flag[j]` for j = 0 to 31, with flag 0 in bit 31 (the
     /// order of the SPS and of `hvcC` bytes 2 to 5).
     pub profile_compatibility_flags: u32,
+    /// The 48 general constraint bits that follow the compatibility flags, from
+    /// `general_progressive_source_flag` (bit 47) to `general_inbld_flag` or its reserved bit
+    /// (bit 0); the order of `hvcC` bytes 6 to 11. Bits 43 to 35 are `general_max_12bit` to
+    /// `general_lower_bit_rate_constraint_flag` when the profile idc, or a set compatibility flag,
+    /// is 4 to 11 (7.3.3; their meaning is in Annex A, Table A.2 for profile 4).
+    pub profile_constraint_flags: u64,
     /// `general_level_idc`.
     pub level_idc: u8,
     /// The VUI of the SPS; None when `vui_parameters_present_flag` is 0, or when the picture was

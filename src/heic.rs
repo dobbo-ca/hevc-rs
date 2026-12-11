@@ -1332,6 +1332,7 @@ mod tests {
                 tier_flag: false,
                 profile_idc: 1,
                 profile_compatibility_flags: 0,
+                profile_constraint_flags: 0,
                 level_idc: 93,
                 vui: None,
             },
