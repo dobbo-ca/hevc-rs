@@ -808,6 +808,7 @@ impl Dec<'_, '_> {
 
     /// 8.7.2.2 for a leaf transform block (or a PCM CU): marks its left and top edges on the 8x8
     /// grid with bS (8.7.2.4), see [`deblock::mark_tb`].
+    #[inline(always)]
     fn mark_tb(&mut self, x: usize, y: usize, log2: u32) -> Result<()> {
         if !self.deblock {
             return Ok(());

@@ -306,7 +306,6 @@ COPY --from=bench /report /
 # the fallback when the host does not allow perf events) on the bench example built with line
 # debug info, and on dec265 for comparison, over the intra prefix of every corpus stream. The
 # prefix files are made here and kept in the image, since `docker run` has no cache mount.
-
 FROM profile-tools AS profile
 COPY --from=c-oracle /usr/local/bin/dec265 /usr/local/bin/dec265
 COPY --from=data /data.list /data.list
