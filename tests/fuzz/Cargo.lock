@@ -62,7 +62,7 @@ dependencies = [
 [[package]]
 name = "isobmff"
 version = "0.1.0"
-source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=2722b3f79327766a9dad38603db0ac7eeec3b885#2722b3f79327766a9dad38603db0ac7eeec3b885"
+source = "git+https://github.com/dobbo-ca/isobmff-rs?rev=058f9e3a6b8a96bc55dcf3d829bd1fad8acba93e#058f9e3a6b8a96bc55dcf3d829bd1fad8acba93e"
 
 [[package]]
 name = "jobserver"
