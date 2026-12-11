@@ -441,7 +441,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Decoder changes that keep the output and are not made for speed** (moved or shared code).
   Instruction counts decide, times are a check. All of it holds on the final head, with the
   parity jobs green:
-  - Counts (callgrind, 1 thread, a fixed subset, in the A/B mode of `bench.yml`): at most +0.1%
+  - Counts (callgrind, 1 thread, a fixed subset, in the A/B mode of `bench.yml`): the class totals
+    are at most +0.1%
     against the base for the streams and for the HEIC files, on x86_64 and on arm64. A cell that
     failed is not a pass. Above +0.1%, the per-function table shows where the work is; an
     `#[inline(always)]` needs a count that shows the need.
@@ -450,7 +451,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
     does not merge before a review of the per-function counts.
   - HEIC times on x86_64 are information only. With the same source on both sides they moved by
     up to 3.0% (4 threads) and 0.7% (1 thread) on the hosted runners, while the counts of the
-    same source agreed to 0.001%.
+    same source agreed to 0.001% in the class totals (0.14% for one input).
 
 ## 12. Implementation plan
 
@@ -520,7 +521,7 @@ Global rules for every task:
 - In the decoder's `cabac.rs`: the state of `Ctx`, `update` (now test-only), `mps`, `lps_range` and
   `RANGE_TAB_LPS` become `pub(crate)` for the encoder. The existing test-only encoder there is
   replaced by the new engine. This touches the decode hot path: the PR carries the decode A/B
-  of E1 (no regression above 1%), with the parity jobs green.
+  by the rule of section 11 for changes that keep the output.
 - Tests: 10^5 pseudo-random bins over many contexts, bypass runs and terminates, decoded by the
   decoder's `Cabac` to the same bins; the cost table equals `-log2` of the state probability within
   1/256 bit.

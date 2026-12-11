@@ -120,39 +120,54 @@ if [ -f /heic.list ]; then
   done < /heic.list
 fi
 
-# A/B mode, 1-thread cell: instructions of the same two builds under callgrind on every 10th prefix
-# stream and every 6th HEIC file. Almost free of runner noise, so it shows whether a change adds
-# work. valgrind hides AVX-512, so an x86_64 host runs the avx2 tier here.
+# A/B mode, 1-thread cell: instructions of the same two builds under callgrind on a fixed subset of
+# the inputs that were timed above (every 10th stream, every 4th HEIC file). Almost free of runner
+# noise, so it shows whether a change adds work. valgrind hides AVX-512, so an x86_64 host runs the
+# avx2 tier here. A run that fails in either build fails the job: no input is left out silently.
 #  ic.tsv: class input base this; fn.tsv: class build instructions function (self)
 : > $W/ic.tsv; : > $W/fn.tsv
-# icount <class> <build> <cmd...>: prints the instruction count and adds the functions to fn.tsv.
+# icount <class> <build> <cmd...>: prints the instruction count and adds the functions to fn.new.
 icount() {
   k=$1 v=$2; shift 2
+  rm -rf $W/h/ic/r $W/cg
   valgrind --tool=callgrind --callgrind-out-file=$W/cg "$@" > /dev/null 2>&1 || return 1
+  # examples/heic exits 0 after a decode error; only a decoded image has an .info file.
+  [ "$k" != heic ] || ls $W/h/ic/r | grep -q '\.info$' || return 1
   callgrind_annotate --threshold=99.9 $W/cg 2>/dev/null | awk -v k="$k" -v v="$v" '
     /PROGRAM TOTALS/ { next }
     /^ *[0-9][0-9,]* +\( *[0-9.]+%\)/ {
       c = $1; gsub(/,/, "", c); sub(/^ *[0-9,]+ +\( *[0-9.]+%\) +/, ""); sub(/ \[[^]]*\]$/, "")
-      sub(/^[^:]*:/, ""); print k "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/fn.tsv
+      sub(/^[^:]*:/, ""); print k "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/fn.new
   awk '/^(summary|totals):/ { n = $2 } END { if (n > 0) print n; else exit 1 }' $W/cg
 }
-if [ "$AB" = 1 ] && [ "$TH" = 1 ]; then
-  for p in $(ls $W/prefix/*.bit | awk 'NR % 10 == 1'); do
-    n=${p##*/}
-    h=$(icount stream this hevc-bench --threads 1 "$p") \
-      && b=$(icount stream base hevc-bench-base --threads 1 "$p") \
-      && printf 'stream\t%s\t%s\t%s\n' "$n" "$b" "$h" >> $W/ic.tsv
-  done
-  if [ -f /heic.list ]; then
-    awk 'NR % 6 == 1' /heic.list > $W/heic.sub
-    while IFS= read -r f; do
-      d=$W/h/ic; rm -rf $d; mkdir -p $d/in; cp "/heic/x/${f#./}" $d/in/
-      h=$(HEIC_THREADS=1 icount heic this hevc-heic $d/in $d/r) \
-        && b=$(HEIC_THREADS=1 icount heic base hevc-heic-base $d/in $d/r) \
-        && printf 'heic\t%s\t%s\t%s\n' "${f#./}" "$b" "$h" >> $W/ic.tsv
-    done < $W/heic.sub
+# icpair <class> <input> <tool> <args...>: counts this build and the base build (<tool>-base).
+icpair() {
+  c=$1 in=$2 tool=$3; shift 3
+  : > $W/fn.new
+  if h=$(icount "$c" this "$tool" "$@") && b=$(icount "$c" base "$tool-base" "$@"); then
+    printf '%s\t%s\t%s\t%s\n' "$c" "$in" "$b" "$h" >> $W/ic.tsv
+    cat $W/fn.new >> $W/fn.tsv
+  else
+    echo "instruction count: $in" >> $W/skipped; bad=1
   fi
-  [ -s $W/ic.tsv ] || bad=1
+}
+if [ "$AB" = 1 ] && [ "$TH" = 1 ]; then
+  for s in $(awk -F'\t' 'NR % 10 == 1 { print $1 }' $W/all.tsv); do
+    icpair stream "$s" hevc-bench --threads 1 "$W/prefix/$s.bit"
+  done
+  grep -q '^stream' $W/ic.tsv || bad=1
+  if [ -f /heic.list ]; then
+    export HEIC_THREADS=1
+    awk -F'\t' 'NR % 4 == 1 { print $1 }' $W/heic.tsv > $W/heic.sub
+    while IFS= read -r f; do
+      n=$(printf '%s' "${f#./}" | sed 's#/#__#g')
+      grep -qxF -e "$n" $W/heic.sub || continue
+      d=$W/h/ic; rm -rf $d; mkdir -p $d/in; cp "/heic/x/${f#./}" $d/in/
+      icpair heic "$n" hevc-heic $d/in $d/r
+    done < /heic.list
+    unset HEIC_THREADS
+    grep -q '^heic' $W/ic.tsv || bad=1
+  fi
 fi
 
 files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
@@ -208,7 +223,7 @@ files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
       echo '```'
       awk -F'\t' -v k=$k '$1 == k { if ($2 == "base") { B[$4] += $3; T += $3 } else H[$4] += $3; S[$4] = 1 }
         END { if (T > 0) for (f in S) { d = H[f] - B[f]
-          printf "%.0f\t%10.2f %10.2f %+8.3f%%  %s\n", d < 0 ? -d : d, B[f]/1e6, H[f]/1e6, 100 * d / T, f } }' \
+          printf "%.0f\t%10.2f %10.2f %+8.3f%%  %s\n", (d < 0 ? -d : d), B[f]/1e6, H[f]/1e6, 100 * d / T, f } }' \
         $W/fn.tsv | sort -rn | head -n 25 | cut -f2- | cut -c1-200
       echo '```'
     done
