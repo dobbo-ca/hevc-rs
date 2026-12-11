@@ -67,7 +67,7 @@ class() {
 # A/B mode: an input that only one of the two builds decodes fails the job, since the loops below
 # skip an input when any tool fails on it.
 agree() {
-  [ "$2" = "$3" ] || { echo "one build only: $1 (this $2, base $3)" >> $W/skipped; bad=1; }
+  [ "$2" = "$3" ] || { echo "one build only: $1 ($4: this $2, base $3)" >> $W/skipped; bad=1; }
 }
 
 # One line per stream: name class bytes, then the times in ns:
@@ -81,7 +81,7 @@ for p in $W/prefix/*.bit; do
   if [ "$AB" = 1 ]; then
     hevc-bench --threads 1 "$p" > /dev/null 2>&1; x=$?
     hevc-bench-base --threads 1 "$p" > /dev/null 2>&1; y=$?
-    agree "$s" $x $y
+    agree "$s" $x $y "exit code"
   fi
   if c1=$(best dec265 -q -t1 "$p") \
     && f1=$(best ffmpeg -v error -nostdin -threads 1 -i "$p" -f null -) \
@@ -115,7 +115,7 @@ if [ -f /heic.list ]; then
     if [ "$AB" = 1 ]; then
       hevc-heic $d/in $d/ra > /dev/null 2>&1; x=$(ls $d/ra 2>/dev/null | grep -c '\.info$')
       hevc-heic-base $d/in $d/rb > /dev/null 2>&1; y=$(ls $d/rb 2>/dev/null | grep -c '\.info$')
-      agree "heic:$n" $x $y
+      agree "heic:$n" $x $y "images decoded"
     fi
     if c1=$(HEIC_THREADS=1 best heic-oracle $d/in $d/o) && ls $d/o | grep -q '\.info$' \
       && r1=$(HEIC_THREADS=1 best hevc-heic $d/in $d/r) && ls $d/r | grep -q '\.info$' \
