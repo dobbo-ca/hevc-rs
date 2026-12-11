@@ -1,6 +1,6 @@
 //! Prefix SEI NAL units (H.265 7.3.2.4 and 7.3.5), one message in each.
 
-#![allow(dead_code, reason = "the writers get their caller with the encoder API")]
+#![allow(dead_code)]
 
 use super::nal::{PREFIX_SEI_NUT, nal_unit, reserve};
 use crate::error::{Error, Result};

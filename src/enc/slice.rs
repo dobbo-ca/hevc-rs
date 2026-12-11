@@ -2,7 +2,7 @@
 //! a picture: IDR_N_LP, TRAIL_R or TRAIL_N, slice type I, P or B. The fields that the SPS and PPS
 //! of `ps.rs` switch off are not written.
 
-#![allow(dead_code, reason = "the writers get their caller with the encoder API")]
+#![allow(dead_code)]
 
 use super::bitwriter::BitWriter;
 use super::nal::{IDR_N_LP, TRAIL_N, TRAIL_R, nal_unit};

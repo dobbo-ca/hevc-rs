@@ -2,7 +2,7 @@
 //! (ISO/IEC 14496-15, 8.3.3.1). Every tool the encoder uses is fixed here; `PsConfig` holds what
 //! varies.
 
-#![allow(dead_code, reason = "the writers get their caller with the encoder API")]
+#![allow(dead_code)]
 
 use super::bitwriter::BitWriter;
 use super::nal::{PPS_NUT, SPS_NUT, VPS_NUT, nal_unit};

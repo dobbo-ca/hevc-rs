@@ -1,7 +1,7 @@
 //! NAL unit writer: the NAL header (7.3.1.2), emulation prevention (7.4.2), the 4-byte length
 //! framing of ISO/IEC 14496-15 and the assembly of one access unit.
 
-#![allow(dead_code, reason = "the writers get their caller with the encoder API")]
+#![allow(dead_code)]
 
 use crate::error::{Error, Result};
 
