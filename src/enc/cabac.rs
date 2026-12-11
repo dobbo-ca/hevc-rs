@@ -9,7 +9,7 @@
 //!
 //! A terminate bin equal to 1 ends a substream (9.3.5.6): the flush writes the stop or
 //! alignment bit (a 1) and then zero bits up to the byte boundary, so [`Enc::restart`] can begin
-//! the next substream, or the caller can append raw bytes (PCM samples), at a byte position.
+//! the next substream at a byte position.
 
 #![allow(dead_code)]
 
@@ -51,7 +51,7 @@ impl Enc {
         }
     }
 
-    /// Starts a new substream (tile or WPP row, or the data after PCM samples): pads the
+    /// Starts a new substream (tile or WPP row): pads the
     /// output with zero bits to a byte boundary (none after a flush) and resets the arithmetic
     /// state as at the start of slice segment data. The caller resets its contexts.
     pub(crate) fn restart(&mut self) {
@@ -65,7 +65,7 @@ impl Enc {
     /// Bits written, not counting the zero padding of the last flush: after a terminate bin
     /// equal to 1 this is the position the decoder's reader has reached.
     pub(crate) fn bit_len(&self) -> usize {
-        let bits = self.out.len() * 8 + self.used as usize;
+        let bits = self.out.len().saturating_mul(8) + self.used as usize;
         bits.saturating_sub(self.pad as usize)
     }
 
@@ -418,5 +418,16 @@ mod tests {
         e.terminate(false);
         // Nothing was flushed: no padding, the bit count is whole bits written so far.
         assert_eq!(e.bit_len(), e.byte_len() * 8 + e.used as usize);
+    }
+
+    #[test]
+    fn dropped_bytes_are_reported() {
+        let mut e = Enc::new();
+        e.failed = true;
+        e.bypass_bits(0, 32);
+        e.terminate(true);
+        e.restart();
+        e.terminate(true);
+        assert_eq!(e.into_bytes().unwrap_err(), Error::OutOfMemory);
     }
 }

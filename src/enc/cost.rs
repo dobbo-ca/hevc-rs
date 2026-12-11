@@ -142,5 +142,10 @@ mod tests {
         // After an LPS the cost of the old MPS goes up.
         c.update(false);
         assert!(bin_cost(c, true) > prev);
+        // pStateIdx 7, valMps 0.
+        let c = Ctx::init(139, 51);
+        assert!(!c.mps());
+        assert_eq!(bin_cost(c, false), u32::from(COST[14]));
+        assert_eq!(bin_cost(c, true), u32::from(COST[15]));
     }
 }
