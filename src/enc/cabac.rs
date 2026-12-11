@@ -242,7 +242,7 @@ mod tests {
                     0..=11 => {
                         let i = (r >> 8) as usize % INITS;
                         let skew = 2 + i as u32 % 9;
-                        Op::Ctx(i, (r >> 16) % skew == 0)
+                        Op::Ctx(i, (r >> 16).is_multiple_of(skew))
                     }
                     12..=14 => Op::Bits(lcg(s), (r >> 8) % 33),
                     _ => Op::Term0,
