@@ -101,7 +101,7 @@ The cancel flag is read before each NAL unit and before each CTU, per 16 rows of
 
 `hevc::Decoder` keeps one ledger for its whole life: `max_alloc` is the peak of everything it
 holds at once, that is the stored parameter sets, the pictures of the DPB (the ones waiting for
-output, at most `sps_max_num_reorder_pics`, at most 15, cropped, and the reference pictures that
+output, at most `sps_max_num_reorder_pics`, at most 15, cropped (whole with `Options::uncropped`), and the reference pictures that
 later pictures name, kept uncropped as decoded and charged for their planes, at most 16 in all),
 the pending prefix SEI, the picture being decoded during a `push`, and the pictures output but
 not yet taken with `pull` (a caller that never pulls gets `Error::AllocLimit`). A flush marks

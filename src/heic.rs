@@ -304,6 +304,7 @@ fn canvas(
     let mut info = first.info.clone();
     (info.width, info.height) = (w, h);
     (info.coded_width, info.coded_height) = (w, h);
+    info.conformance_window = [0; 4];
     let out = Picture {
         info,
         planes,
@@ -737,8 +738,13 @@ impl Ctx<'_> {
             max_alloc: self.rest.checked_sub(held).ok_or(Error::AllocLimit)?,
             ..*self.limits
         };
+        // An item is its conformance window: the grid and the transforms place cropped tiles.
+        let opts = Options {
+            uncropped: false,
+            ..*self.opts
+        };
         let mut out = Vec::new();
-        decode_hvcc_into(config, &sample, self.opts, &lim, self.cancel, &mut out)?;
+        decode_hvcc_into(config, &sample, &opts, &lim, self.cancel, &mut out)?;
         match (out.pop(), out.is_empty()) {
             (Some(p), true) => Ok(p),
             _ => Err(Error::InvalidData("item is not exactly one picture")),
@@ -1325,6 +1331,7 @@ mod tests {
                 height: h,
                 coded_width: w,
                 coded_height: h,
+                conformance_window: [0; 4],
                 chroma_format: cf,
                 bit_depth_luma: 8,
                 bit_depth_chroma: 8,

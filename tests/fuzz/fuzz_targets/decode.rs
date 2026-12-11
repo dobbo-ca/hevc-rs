@@ -70,8 +70,9 @@ fn check_stream(one: &Result<(), Error>, pictures: &[Picture], data: &[u8], opts
 }
 
 // Whatever the stream is, every picture that comes back has the planes its Info says. The low
-// 5 bits of the last byte pick deblocking, SAO, metadata, the hash check and strict SEI; the
-// stream is the whole input. The result and the pictures must not depend on max_threads (3
+// 6 bits of the last byte pick deblocking, SAO, metadata, the hash check, strict SEI and the
+// uncropped output (then the planes are the coded size; the window accounts for the difference);
+// the stream is the whole input. The result and the pictures must not depend on max_threads (3
 // against 1), and the stream pushed one access unit at a time gives the same pictures
 // (`check_stream`).
 fuzz_target!(|data: &[u8]| {
@@ -83,6 +84,7 @@ fuzz_target!(|data: &[u8]| {
         strict_sei: bits & 16 == 0,
         check_hash: bits & 8 == 0,
         apply_transforms: false,
+        uncropped: bits & 32 != 0,
     };
     let mut pictures = Vec::new();
     let one = hevc::decode_into(data, &opts, &limits(), &NO, &mut pictures);
@@ -99,7 +101,14 @@ fuzz_target!(|data: &[u8]| {
     }
     for pic in &pictures {
         let i = &pic.info;
-        let (w, h) = (i.width as usize, i.height as usize);
+        let [l, r, t, b] = i.conformance_window;
+        assert_eq!(i.width + l + r, i.coded_width);
+        assert_eq!(i.height + t + b, i.coded_height);
+        let (w, h) = if opts.uncropped {
+            (i.coded_width as usize, i.coded_height as usize)
+        } else {
+            (i.width as usize, i.height as usize)
+        };
         let chroma = match i.chroma_format {
             ChromaFormat::Mono => 0,
             ChromaFormat::Yuv420 => 2,
