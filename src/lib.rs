@@ -255,7 +255,8 @@ pub struct Info {
     /// The 48 general constraint bits that follow the compatibility flags, from
     /// `general_progressive_source_flag` (bit 47) to `general_inbld_flag` or its reserved bit
     /// (bit 0); the order of `hvcC` bytes 6 to 11. Bits 43 to 35 are `general_max_12bit` to
-    /// `general_lower_bit_rate_constraint_flag` for profile idc 4 to 11 (7.4.4).
+    /// `general_lower_bit_rate_constraint_flag` when the profile idc, or a set compatibility flag,
+    /// is 4 to 11 (7.3.3; their meaning is in Annex A, Table A.2 for profile 4).
     pub profile_constraint_flags: u64,
     /// `general_level_idc`.
     pub level_idc: u8,
