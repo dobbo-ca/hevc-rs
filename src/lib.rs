@@ -243,8 +243,15 @@ pub struct Info {
     pub bit_depth_luma: u8,
     /// Chroma bit depth, 8 to 12.
     pub bit_depth_chroma: u8,
+    /// `general_profile_space`.
+    pub profile_space: u8,
+    /// `general_tier_flag`.
+    pub tier_flag: bool,
     /// `general_profile_idc`.
     pub profile_idc: u8,
+    /// `general_profile_compatibility_flag[j]` for j = 0 to 31, with flag 0 in bit 31 (the
+    /// order of the SPS and of `hvcC` bytes 2 to 5).
+    pub profile_compatibility_flags: u32,
     /// `general_level_idc`.
     pub level_idc: u8,
     /// The VUI of the SPS; None when `vui_parameters_present_flag` is 0, or when the picture was

@@ -182,14 +182,26 @@ fn st_rps(r: &mut BitReader, idx: usize, sets: &[StRps], delta_idx_present: bool
 // ---------------------------------------------------------------------------------------------
 // profile_tier_level, VUI, HRD
 
-/// 7.3.3 with profilePresentFlag = 1. Returns (general_profile_idc, general_level_idc).
+/// The general fields of `profile_tier_level` (7.3.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ptl {
+    pub profile_space: u8,
+    pub tier_flag: bool,
+    pub profile_idc: u8,
+    /// `general_profile_compatibility_flag[j]` is bit `31 - j`.
+    pub compatibility_flags: u32,
+    pub level_idc: u8,
+}
+
+/// 7.3.3 with profilePresentFlag = 1.
 /// The profile is not checked here: the supported tools are checked field by field (Main,
 /// Main 10 and Main Still Picture are idc 1 to 3; other profiles pass when they use no tool we
 /// reject).
-fn profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Result<(u8, u8)> {
-    r.skip(3)?; // general_profile_space, general_tier_flag
+fn profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Result<Ptl> {
+    let profile_space = r.u(2)? as u8;
+    let tier_flag = r.flag()?;
     let profile_idc = r.u(5)? as u8;
-    r.skip(32)?; // general_profile_compatibility_flag[0..32]
+    let compatibility_flags = r.u(32)?;
     r.skip(48)?; // progressive .. frame_only flags, 43 reserved/flag bits, inbld/reserved bit
     let level_idc = r.u(8)? as u8;
     let n = max_sub_layers_minus1 as usize;
@@ -208,7 +220,13 @@ fn profile_tier_level(r: &mut BitReader, max_sub_layers_minus1: u32) -> Result<(
             r.skip(8)?;
         }
     }
-    Ok((profile_idc, level_idc))
+    Ok(Ptl {
+        profile_space,
+        tier_flag,
+        profile_idc,
+        compatibility_flags,
+        level_idc,
+    })
 }
 
 /// E.2.3 sub_layer_hrd_parameters.
@@ -358,6 +376,7 @@ pub(crate) struct Sps {
     pub max_sub_layers_minus1: u32,
     pub profile_idc: u8,
     pub level_idc: u8,
+    pub ptl: Ptl,
     /// 0 (4:0:0) or 1 (4:2:0); equals ChromaArrayType.
     pub chroma_format_idc: u32,
     pub width: u32,
@@ -434,7 +453,8 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         return bad("sps_max_sub_layers_minus1");
     }
     r.skip(1)?; // sps_temporal_id_nesting_flag
-    let (profile_idc, level_idc) = profile_tier_level(&mut r, max_sub_layers_minus1)?;
+    let ptl = profile_tier_level(&mut r, max_sub_layers_minus1)?;
+    let (profile_idc, level_idc) = (ptl.profile_idc, ptl.level_idc);
     let sps_id = ue_max(&mut r, 15, "sps_seq_parameter_set_id")?;
     let chroma_format_idc = ue_max(&mut r, 3, "chroma_format_idc")?;
     if chroma_format_idc >= 2 {
@@ -603,6 +623,7 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         max_sub_layers_minus1,
         profile_idc,
         level_idc,
+        ptl,
         chroma_format_idc,
         width,
         height,
@@ -1260,6 +1281,14 @@ pub(crate) mod tests {
         assert_eq!(sps.log2_max_poc_lsb, 8);
         assert_eq!(sps.profile_idc, 1);
         assert_eq!(sps.level_idc, 93);
+        assert_eq!(
+            (
+                sps.ptl.profile_space,
+                sps.ptl.tier_flag,
+                sps.ptl.compatibility_flags
+            ),
+            (0, false, 0x6000_0000)
+        );
         assert!(sps.scaling.is_none() && sps.pcm.is_none() && sps.st_rps.is_empty());
         assert_eq!(sps.ordering.len(), 1);
         let pps = parse_pps(&pps_bits(1)).unwrap();
