@@ -83,6 +83,7 @@ fuzz_target!(|data: &[u8]| {
         strict_sei: bits & 16 == 0,
         check_hash: bits & 8 == 0,
         apply_transforms: false,
+        uncropped: bits & 32 != 0,
     };
     let mut pictures = Vec::new();
     let one = hevc::decode_into(data, &opts, &limits(), &NO, &mut pictures);

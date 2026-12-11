@@ -64,6 +64,7 @@ fn info_of(sps: &Sps) -> Result<Info> {
         height: crop(sps.crop_top, sps.crop_bottom, sps.height)?,
         coded_width: sps.width,
         coded_height: sps.height,
+        conformance_window: [sps.crop_left, sps.crop_right, sps.crop_top, sps.crop_bottom],
         chroma_format,
         bit_depth_luma: sps.bit_depth_luma as u8,
         bit_depth_chroma: sps.bit_depth_chroma as u8,
@@ -387,15 +388,18 @@ fn crop_rect(frame: &Frame, sps: &Sps, c: usize) -> Result<(usize, usize, usize,
     Ok((x0, y0, w, h))
 }
 
-/// Crops the decoded picture to the conformance window and converts it to the output samples
-/// (`U8` when the component bit depth is 8). Returns the picture and the bytes booked in
-/// `ledger` for it (kept booked: the picture belongs to the caller).
+/// Crops the decoded picture to the conformance window (keeps all of it when `uncropped`) and
+/// converts it to the output samples (`U8` when the component bit depth is 8). Returns the
+/// picture and the bytes booked in `ledger` for it (kept booked: the picture belongs to the
+/// caller).
+#[allow(clippy::too_many_arguments)]
 fn to_picture(
     frame: &Frame,
     sps: &Sps,
     poc: i32,
     hash_ok: Option<bool>,
     sei: Vec<SeiMessage>,
+    uncropped: bool,
     ledger: &Ledger,
     cancel: &AtomicBool,
 ) -> Result<(Picture, usize)> {
@@ -407,9 +411,18 @@ fn to_picture(
             sps.bit_depth_chroma
         }
     };
+    let rect = |c: usize| {
+        if uncropped {
+            let bad = || Error::InvalidData("plane");
+            let w = *frame.width.get(c).ok_or_else(bad)?;
+            Ok((0, 0, w, *frame.height.get(c).ok_or_else(bad)?))
+        } else {
+            crop_rect(frame, sps, c)
+        }
+    };
     let mut total = 0usize;
     for c in 0..frame.num_planes() {
-        let (_, _, w, h) = crop_rect(frame, sps, c)?;
+        let (_, _, w, h) = rect(c)?;
         let bytes = if depth_of(c) == 8 { 1 } else { 2 };
         total = w
             .checked_mul(h)
@@ -425,7 +438,7 @@ fn to_picture(
     ledger.reserve(total)?;
     let planes = (0..frame.num_planes())
         .map(|c| {
-            let (x0, y0, w, h) = crop_rect(frame, sps, c)?;
+            let (x0, y0, w, h) = rect(c)?;
             let src = frame.planes.get(c).ok_or(Error::InvalidData("plane"))?;
             let stride = *frame.stride.get(c).ok_or(Error::InvalidData("plane"))?;
             if stride == 0 {
@@ -597,9 +610,17 @@ fn decode_picture(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool, worker
     let sei_charged = sei.charged;
     // The messages (and their bytes) now belong to the output picture.
     cur.booked.n -= sei_charged;
-    let (mut pic, charged) =
-        to_picture(&cur.frame, &sps, cur.poc, hash_ok, sei.msgs, ledger, cancel)
-            .inspect_err(|_| ledger.release(sei_charged))?;
+    let (mut pic, charged) = to_picture(
+        &cur.frame,
+        &sps,
+        cur.poc,
+        hash_ok,
+        sei.msgs,
+        opts.uncropped,
+        ledger,
+        cancel,
+    )
+    .inspect_err(|_| ledger.release(sei_charged))?;
     if !opts.metadata {
         pic.info.vui = None;
     }
@@ -2370,6 +2391,7 @@ mod tests {
                 height: 1,
                 coded_width: 1,
                 coded_height: 1,
+                conformance_window: [0; 4],
                 chroma_format: ChromaFormat::Mono,
                 bit_depth_luma: 8,
                 bit_depth_chroma: 8,

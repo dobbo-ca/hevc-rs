@@ -510,3 +510,47 @@ fn a_malformed_sei_is_an_error_only_when_strict() {
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].planes, want[0].planes);
 }
+
+/// `Options::uncropped` gives the whole decoded picture; the default gives its conformance
+/// window, which `Info::conformance_window` places. Both decode the same samples.
+#[test]
+fn uncropped_output_holds_the_conformance_window() {
+    let s = common::stream(&common::Spec {
+        window: [1, 3, 2, 4],
+        ..spec(64, 64, 2)
+    });
+    let whole = Options {
+        uncropped: true,
+        ..Options::default()
+    };
+    let cropped = hevc::decode(&s, &Options::default(), &limits(1), &NO).unwrap();
+    let full = hevc::decode(&s, &whole, &limits(1), &NO).unwrap();
+    assert_eq!((cropped.len(), full.len()), (2, 2));
+    let sizes = |p: &Picture| -> Vec<(u32, u32)> {
+        p.planes.iter().map(|q| (q.width, q.height)).collect()
+    };
+    for (c, f) in cropped.iter().zip(&full) {
+        assert_eq!(c.info, f.info);
+        assert_eq!(c.info.conformance_window, [2, 6, 4, 8]);
+        assert_eq!((c.info.width, c.info.height), (56, 52));
+        assert_eq!((c.info.coded_width, c.info.coded_height), (64, 64));
+        assert_eq!(sizes(c), [(56, 52), (28, 26), (28, 26)]);
+        assert_eq!(sizes(f), [(64, 64), (32, 32), (32, 32)]);
+        for (k, (cp, fp)) in c.planes.iter().zip(&f.planes).enumerate() {
+            let (x0, y0) = if k == 0 { (2, 4) } else { (1, 2) };
+            let (hevc::Samples::U8(cs), hevc::Samples::U8(fs)) = (&cp.samples, &fp.samples) else {
+                panic!("8-bit planes");
+            };
+            let (cw, fw) = (cp.width as usize, fp.width as usize);
+            let want: Vec<u8> = (0..cp.height as usize)
+                .flat_map(|y| {
+                    let r = (y0 + y) * fw + x0;
+                    fs[r..r + cw].iter().copied()
+                })
+                .collect();
+            assert_eq!(*cs, want, "plane {k}");
+        }
+    }
+    // The streaming decoder gives the same uncropped pictures.
+    check("uncropped", &s, &whole, 1);
+}

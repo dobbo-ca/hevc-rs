@@ -15,6 +15,7 @@ const APPLY: Options = Options {
     strict_sei: false,
     check_hash: false,
     apply_transforms: true,
+    uncropped: false,
 };
 
 /// One coded picture of `w` x `h`: the `hvcC` box and the item data.

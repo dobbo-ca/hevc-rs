@@ -169,6 +169,13 @@ pub struct Options {
     /// order, and `info.width`/`info.height` are the size after it. The Annex B and `hvcC` entry
     /// points ignore it.
     pub apply_transforms: bool,
+    /// Output the whole decoded picture instead of the conformance window (default false). true:
+    /// the luma plane of each [`Picture`] is `coded_width` x `coded_height` and the chroma planes
+    /// are their subsampled size: the samples the decoded picture hash SEI covers (D.3.19).
+    /// [`Info::conformance_window`] gives the window; `Info::width` and `Info::height` stay its
+    /// size. The Annex B and `hvcC` entry points apply it; the HEIC ones ignore it (an image item
+    /// is its conformance window).
+    pub uncropped: bool,
 }
 
 impl Default for Options {
@@ -180,6 +187,7 @@ impl Default for Options {
             strict_sei: false,
             check_hash: false,
             apply_transforms: false,
+            uncropped: false,
         }
     }
 }
@@ -243,6 +251,11 @@ pub struct Info {
     pub coded_width: u32,
     /// `pic_height_in_luma_samples`.
     pub coded_height: u32,
+    /// The conformance window in luma samples, `[left, right, top, bottom]` (the SPS
+    /// `conf_win_*_offset` values times `SubWidthC` or `SubHeightC`); all 0 when
+    /// `conformance_window_flag` is 0. `width` is `coded_width - left - right` and `height` is
+    /// `coded_height - top - bottom`.
+    pub conformance_window: [u32; 4],
     /// Chroma format.
     pub chroma_format: ChromaFormat,
     /// Luma bit depth, 8 to 12.
@@ -292,7 +305,8 @@ pub struct Plane {
     pub samples: Samples,
 }
 
-/// One output picture, cropped to the conformance window, in output order.
+/// One output picture in output order, cropped to the conformance window (or whole with
+/// [`Options::uncropped`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picture {
     /// Stream facts of the SPS this picture used.

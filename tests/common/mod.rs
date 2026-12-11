@@ -51,6 +51,9 @@ pub struct Spec {
     /// the first sets slice_temporal_mvp_enabled_flag (ColPic is RefPicList0[0], the previous
     /// picture).
     pub tmvp: bool,
+    /// The SPS conformance window `[left, right, top, bottom]` in chroma samples
+    /// (`conf_win_*_offset`; twice that in luma samples); all 0 writes no window.
+    pub window: [u32; 4],
 }
 
 /// The inter picture modes of [`Spec::inter`]. The CUs are 32x32 (one per CTB). The samples of
@@ -871,7 +874,7 @@ fn inter_slice_data(
 /// A Main profile SPS: 4:2:0 8 bit, CTB 32 = minimum CB (with `amvp`: CB 16 to 32 and AMP), transform
 /// blocks 4 to 32 with no
 /// split, SAO on, no PCM, no VUI.
-fn sps(width: u32, height: u32, big: bool, amvp: bool, tmvp: bool) -> Vec<u8> {
+fn sps(width: u32, height: u32, big: bool, amvp: bool, tmvp: bool, window: [u32; 4]) -> Vec<u8> {
     let mut b = W::default();
     b.u(4, 0); // vps id
     b.u(3, 0); // max_sub_layers_minus1
@@ -886,7 +889,12 @@ fn sps(width: u32, height: u32, big: bool, amvp: bool, tmvp: bool) -> Vec<u8> {
     for v in [0, 1, width, height] {
         b.ue(v); // sps id, 4:2:0, size
     }
-    b.flag(false); // conformance window
+    b.flag(window != [0; 4]); // conformance window
+    if window != [0; 4] {
+        for v in window {
+            b.ue(v);
+        }
+    }
     for v in [0, 0, 4] {
         b.ue(v); // bit depths 8, log2_max_pic_order_cnt_lsb 8
     }
@@ -1056,7 +1064,7 @@ pub fn stream(s: &Spec) -> Vec<u8> {
     let tmvp = s.tmvp && s.inter.is_some();
     let sets = [
         (32u8, vec![0x0C, 0xFF]),
-        (33, sps(s.width, s.height, s.big_sps, amvp, tmvp)),
+        (33, sps(s.width, s.height, s.big_sps, amvp, tmvp, s.window)),
         (34, pps(flagged, s.inter.is_some())),
     ];
     let (w, h) = ((s.width / 32) as usize, (s.height / 32) as usize);

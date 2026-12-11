@@ -75,8 +75,12 @@ pub struct Options {
     /// Apply `clap`, `irot` and `imir` in `decode_heic` and `decode_heic_item` (default false).
     /// See "HEIC glue", "Transforms".
     pub apply_transforms: bool,
+    /// Output the whole decoded picture, not its conformance window (default false), for a
+    /// caller that checks the decoded picture hash itself; `Info::conformance_window` places the
+    /// window. The HEIC entry points ignore it.
+    pub uncropped: bool,
 }
-impl Default for Options { /* all true except check_hash and apply_transforms */ }
+impl Default for Options { /* all true except check_hash, apply_transforms and uncropped */ }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChromaFormat { Mono, Yuv420 }
@@ -88,6 +92,7 @@ pub struct Info {
     pub height: u32,
     pub coded_width: u32,      // pic_width_in_luma_samples
     pub coded_height: u32,
+    pub conformance_window: [u32; 4], // left, right, top, bottom, in luma samples
     pub chroma_format: ChromaFormat,
     pub bit_depth_luma: u8,
     pub bit_depth_chroma: u8,
