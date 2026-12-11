@@ -200,6 +200,7 @@ pub(crate) fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
 }
 
 /// 8.4.2 candidate mode of the neighbour (xn, yn) of the PB at (x, y).
+#[inline]
 pub(crate) fn cand_mode(
     frame: &Frame,
     act: &Active,
@@ -221,6 +222,7 @@ pub(crate) fn cand_mode(
 }
 
 /// 8.4.2 candModeList from the candidate modes `a` (left) and `b` (above).
+#[inline]
 pub(crate) fn mpm_list(a: u32, b: u32) -> [u32; 3] {
     if a == b {
         if a < 2 {
