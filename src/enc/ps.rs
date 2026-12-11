@@ -738,6 +738,6 @@ pub(crate) mod tests {
         }
         assert_eq!(coded_size(8, 8), (8, 8));
         assert_eq!(coded_size(10, 66), (16, 72));
-        assert_eq!(coded_size(u32::MAX, 1), (u32::MAX & !7, 8));
+        assert_eq!(coded_size(u32::MAX, 1), (!7, 8));
     }
 }

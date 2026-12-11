@@ -759,7 +759,7 @@ fn limits_checked_before_alloc() {
         assert!(count < 10_000, "no AllocLimit");
     };
     assert_eq!(e, Error::AllocLimit);
-    // A failed push may keep its larger queue booked, so every unit is pulled.
+    // The queue gives its booking back when it is empty, so every unit is pulled.
     assert!(enc.pull().is_some());
     while enc.pull().is_some() {}
     failed.push(&mut enc, &cancel).unwrap();

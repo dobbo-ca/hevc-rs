@@ -89,8 +89,8 @@
 //! bit depth that were asked for, with the colour values and SEI messages that were given. The
 //! image is checked in full all the same. The encoder shares the decoder's `Limits`:
 //! `max_alloc` is its peak over its whole life, the access units not pulled yet included, and
-//! a frame over `max_metadata` is [`Error::InvalidInput`]. `quality`, `speed`, `force_idr` and
-//! `intra_only` have no effect yet.
+//! a frame over `max_metadata` is [`Error::InvalidInput`]. `quality`, `speed` and `force_idr`
+//! have no effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
 //!
 //! ```
 //! use hevc::{ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Options};

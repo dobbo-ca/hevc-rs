@@ -140,9 +140,11 @@ pub struct Encoder {
     limits: Limits,
     ledger: Ledger,
     last_tag: Option<u64>,
-    /// Coded and not pulled. The capacity is booked for the life of the encoder, the data of an
-    /// access unit until it is pulled.
+    /// Coded and not pulled. Its capacity is booked until the queue is empty again, the data
+    /// of an access unit until it is pulled.
     ready: VecDeque<AccessUnit>,
+    /// The bytes booked for the capacity of `ready`.
+    ready_booked: usize,
 }
 
 /// Width and height of plane `c` of a 4:2:0 picture of `w` x `h` luma samples.
@@ -201,6 +203,7 @@ impl Encoder {
             ledger,
             last_tag: None,
             ready: VecDeque::new(),
+            ready_booked: 0,
         })
     }
 
@@ -228,6 +231,10 @@ impl Encoder {
     pub fn pull(&mut self) -> Option<AccessUnit> {
         let unit = self.ready.pop_front()?;
         self.ledger.release(unit.data.len());
+        if self.ready.is_empty() {
+            self.ready = VecDeque::new();
+            self.ledger.release(std::mem::take(&mut self.ready_booked));
+        }
         Some(unit)
     }
 
@@ -342,6 +349,7 @@ impl Encoder {
             self.ledger.release(n);
             return Err(Error::OutOfMemory);
         }
+        self.ready_booked += n;
         Ok(())
     }
 
