@@ -4,7 +4,7 @@ HEVC (H.265) decoding of I, P and B pictures under strict resource limits, in Ru
 
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 
-**PATENT CAUTION (owner):** HEVC is covered by patent pools. Low risk for a private app; the owner must review before any public release.
+**PATENT CAUTION:** HEVC is covered by patent pools. Users must check the licensing that applies to their use.
 
 ## Quick start
 
@@ -64,4 +64,4 @@ There is no unlimited entry point. Every call takes a `Limits`.
 
 ## Docs
 
-[design](docs/design.md) (the build spec, HEIC), [limits](docs/limits.md) (charging, errors), [threading](docs/threading.md), [safety](docs/safety.md) (the `unsafe` inventory, hostile input), [dependencies](docs/dependencies.md) (isobmff-rs), [parity](docs/parity.md) (oracles, corpus, gates), [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md).
+[design](docs/design.md) (the build spec, HEIC), [encoder](docs/encoder.md) (design and plan, before code), [limits](docs/limits.md) (charging, errors), [threading](docs/threading.md), [safety](docs/safety.md) (the `unsafe` inventory, hostile input), [dependencies](docs/dependencies.md) (isobmff-rs), [parity](docs/parity.md) (oracles, corpus, gates), [fuzzing](docs/fuzzing.md), [benchmarks](docs/benchmarks.md).
