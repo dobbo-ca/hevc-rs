@@ -466,3 +466,25 @@ fn limits_apply_to_the_decoder() {
     };
     assert_eq!(Decoder::new(&opts, &none).err(), Some(Error::AllocLimit));
 }
+
+/// 7.3.5: a prefix SEI whose payloadSize runs past rbsp_trailing_bits is `MalformedSei` when the
+/// metadata is kept; without it the stream decodes as if the SEI were not there.
+#[test]
+fn a_malformed_sei_is_an_error_only_with_metadata() {
+    let plain = common::stream(&spec(64, 64, 1));
+    // Prefix SEI (type 39): payloadType 137, payloadSize 5, one byte, then the trailing byte.
+    let s = [&[0, 0, 0, 1, 39 << 1, 1, 137, 5, 1, 0x80][..], &plain].concat();
+    let kept = Options::default();
+    assert_eq!(
+        hevc::decode(&s, &kept, &limits(1), &NO).err(),
+        Some(Error::MalformedSei)
+    );
+    let bare = Options {
+        metadata: false,
+        ..kept
+    };
+    let want = hevc::decode(&plain, &bare, &limits(1), &NO).unwrap();
+    let got = hevc::decode(&s, &bare, &limits(1), &NO).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].planes, want[0].planes);
+}

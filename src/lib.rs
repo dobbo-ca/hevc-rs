@@ -152,7 +152,8 @@ pub struct Options {
     pub sao: bool,
     /// Keep the metadata (default true): the SEI messages of each picture ([`Picture::sei`]) and
     /// the VUI ([`Info::vui`]). false: `Picture::sei` is empty and `Info::vui` is `None` in the
-    /// pictures (`probe` takes no options and always returns the VUI).
+    /// pictures (`probe` takes no options and always returns the VUI). true: a malformed SEI NAL
+    /// unit is [`Error::MalformedSei`], so a message is never dropped silently.
     pub metadata: bool,
     /// Check the decoded picture hash SEI (default false). true: [`Picture::hash_ok`] is `Some`
     /// for a picture that has the SEI. false: it is `None` and no MD5, CRC or checksum is

@@ -192,10 +192,11 @@ Unsupported(&'static str),  // valid HEVC outside the scope above
 InterSlice,                 // never returned (kept for compatibility)
 NoPicture,                  // decode: the stream has no decodable picture (and no other error)
 WidthLimit, HeightLimit, PixelLimit, PictureLimit, AllocLimit, OutOfMemory, Cancelled,
+MalformedSei,               // with Options::metadata, a malformed SEI NAL unit (7.3.2.4, 7.3.5)
 ```
 
-Parity error tokens (examples/oracle.rs): `invalid`, `unsupported`, `nopicture`,
-`limit`, `cancelled`.
+Parity error tokens (examples/oracle.rs): `invalid` (`MalformedSei` too), `unsupported`,
+`nopicture`, `limit`, `cancelled`.
 
 Threading: with `max_threads` above 1 the pictures of one call are decoded in parallel, and
 deblocking and SAO run in bands of whole CTB rows on scoped threads (`frame::par_bands`); the
@@ -386,8 +387,10 @@ Walks sei_message()s of prefix and suffix SEI NALs: payloadType/payloadSize with
 continuation (each bounded to the NAL size). payloadType 132 (decoded_picture_hash, suffix)
 is read for the check: hash_type 0 MD5 (16 bytes per component), 1 CRC (u16), 2 checksum (u32),
 for 1 or 3 components. Every payload (132 too) is also kept raw in `Picture::sei` unless
-`Options::metadata` is false, within `Limits::max_metadata`; a malformed SEI is ignored (never
-an error).
+`Options::metadata` is false, within `Limits::max_metadata`. The RBSP must be one or more
+sei_message()s followed by exactly rbsp_trailing_bits (last byte 0x80, the messages ending just
+before it); anything else is malformed. With `Options::metadata` a malformed SEI is
+`Error::MalformedSei`; without it the SEI is only skipped for the hash.
 `fn compute(kind, planes of the decoded (uncropped) picture, bit depths) -> hash values`
 per spec D.3.19 (MD5 of the samples as bytes, 1 byte per sample when bit depth <= 8 else 2
 little-endian bytes; CRC-CCITT as the spec pseudo-code; checksum with the xorMask formula).
@@ -652,8 +655,11 @@ Implemented:
   segments), and suffix SEI NAL units (type 40) up to the next picture. `SeiMessage { suffix, payload_type, payload }`, payload without emulation
   prevention bytes. Prefix SEI before a skipped RASL picture is dropped. The decoded picture
   hash (132) is also kept in the list; it is checked as before.
-- A malformed SEI keeps the messages parsed before the error and never fails the decode
-  (`sei::walk`).
+- A malformed SEI (`sei::walk`: not one or more whole sei_message()s followed by exactly
+  rbsp_trailing_bits, 7.3.2.4, 7.3.5) keeps the messages parsed before the fault and, with
+  `Options::metadata`, fails the decode with `Error::MalformedSei`, so a caller copying the
+  messages never loses the ones after it without knowing. With metadata off it is not an error
+  (the decoded picture hash is optional).
 - `Limits::max_metadata` (default 1 MiB): payload bytes plus `size_of::<SeiMessage>()` per
   message kept per picture; a message that would pass it is dropped, no error. The bytes are
   charged to the ledger when collected and stay booked with the output picture, like its planes

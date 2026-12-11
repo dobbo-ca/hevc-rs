@@ -29,6 +29,10 @@ pub enum Error {
     OutOfMemory,
     /// The cancel flag was set.
     Cancelled,
+    /// With `Options::metadata`, an SEI NAL unit whose sei_message() list (H.265 7.3.2.4, 7.3.5)
+    /// is malformed: it is not one or more whole messages followed by exactly
+    /// rbsp_trailing_bits. The messages before the fault are kept.
+    MalformedSei,
 }
 
 impl fmt::Display for Error {
@@ -45,6 +49,7 @@ impl fmt::Display for Error {
             Self::AllocLimit => f.write_str("hevc: memory limit exceeded"),
             Self::OutOfMemory => f.write_str("hevc: out of memory"),
             Self::Cancelled => f.write_str("hevc: cancelled"),
+            Self::MalformedSei => f.write_str("hevc: malformed SEI message"),
         }
     }
 }

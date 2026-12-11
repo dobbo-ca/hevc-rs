@@ -864,8 +864,9 @@ impl<'a, 'p> Run<'a, 'p> {
 
     /// Prefix (type 39) or suffix (type 40) SEI (7.3.2.4). A suffix SEI belongs to the current
     /// picture (its decoded picture hash is checked); a prefix SEI waits for the next picture.
-    /// With `Options::metadata`, every message is kept raw. A malformed SEI is ignored (the
-    /// messages before the error are kept).
+    /// With `Options::metadata`, every message is kept raw, and a malformed SEI (`sei::walk`) is
+    /// `Error::MalformedSei` (the messages before the fault stay kept); without it, a malformed
+    /// SEI only goes without a decoded picture hash.
     fn sei_nal(&mut self, nal: &Nal<'_>, suffix: bool) -> Result<()> {
         if suffix && self.cur.is_none() || !suffix && !self.opts.metadata {
             return Ok(());
@@ -883,8 +884,10 @@ impl<'a, 'p> Run<'a, 'p> {
         let before = set.charged;
         let mut res = Ok(());
         if self.opts.metadata {
-            for (ty, payload) in sei::walk(&r) {
-                res = set.add(suffix, ty, payload, self.limits.max_metadata, self.ledger);
+            for m in sei::walk(&r) {
+                res = m.and_then(|(ty, payload)| {
+                    set.add(suffix, ty, payload, self.limits.max_metadata, self.ledger)
+                });
                 if res.is_err() {
                     break;
                 }
@@ -1895,7 +1898,8 @@ fn run<'n, I: Iterator<Item = Result<Nal<'n>>>>(
 ///
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
-/// [`Error::AllocLimit`], [`Error::OutOfMemory`] and [`Error::Cancelled`].
+/// [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`] and
+/// [`Error::MalformedSei`] (with [`Options::metadata`]).
 pub fn decode_into(
     stream: &[u8],
     opts: &Options,
@@ -1917,7 +1921,8 @@ pub fn decode_into(
 ///
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
-/// [`Error::AllocLimit`], [`Error::OutOfMemory`] and [`Error::Cancelled`].
+/// [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`] and
+/// [`Error::MalformedSei`] (with [`Options::metadata`]).
 pub fn decode(
     stream: &[u8],
     opts: &Options,
@@ -1939,8 +1944,8 @@ pub fn decode(
 ///
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
-/// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`] and
-/// [`Error::Cancelled`].
+/// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`]
+/// and [`Error::MalformedSei`] (with [`Options::metadata`]).
 pub fn decode_hvcc_into(
     config: &[u8],
     samples: &[u8],
@@ -1971,8 +1976,8 @@ pub fn decode_hvcc_into(
 ///
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
-/// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`] and
-/// [`Error::Cancelled`].
+/// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`]
+/// and [`Error::MalformedSei`] (with [`Options::metadata`]).
 pub fn decode_hvcc(
     config: &[u8],
     samples: &[u8],
