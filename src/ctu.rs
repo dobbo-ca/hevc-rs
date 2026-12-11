@@ -11,7 +11,7 @@
 use crate::Options;
 use crate::bits::BitReader;
 use crate::cabac::{Cabac, Contexts, Ctx};
-use crate::deblock;
+use crate::deblock::{self, CuEdges};
 use crate::error::{Error, Result};
 use crate::frame::{
     Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_CODED, PRED_INTER, PRED_SKIP, SaoParams,
@@ -105,13 +105,11 @@ struct Tt {
 /// Per coding unit values.
 #[derive(Default)]
 struct Cu {
-    x0: usize,
-    y0: usize,
+    /// The position, CuPredMode and the edge flags of the CU.
+    edges: CuEdges,
     bypass: bool,
     /// IntraSplitFlag (PART_NxN).
     nxn: bool,
-    /// CuPredMode is MODE_INTER (cu_skip_flag 1 or pred_mode_flag 0).
-    inter: bool,
     /// PartMode.
     part: u8,
     /// The syntax of each prediction unit of an inter CU, in order.
@@ -119,9 +117,6 @@ struct Cu {
     max_depth: u32,
     /// IntraPredModeC (ChromaArrayType 1).
     chroma_mode: u32,
-    /// filterLeftCbEdgeFlag, filterTopCbEdgeFlag (8.7.2.1).
-    filter_left: bool,
-    filter_top: bool,
     /// QpY with the CuQpDeltaVal known so far.
     qp_y: i32,
 }
@@ -813,17 +808,7 @@ impl Dec<'_, '_> {
         if !self.deblock {
             return Ok(());
         }
-        let cu = &self.cu;
-        deblock::mark_tb(
-            self.frame,
-            self.act,
-            cu.inter,
-            (cu.x0, cu.y0),
-            (cu.filter_left, cu.filter_top),
-            x,
-            y,
-            log2,
-        )
+        deblock::mark_tb(self.frame, self.act, &self.cu.edges, x, y, log2)
     }
 
     /// cu_skip_flag with the ctxInc of 9.3.4.2.2: the left and above blocks that are available
@@ -882,11 +867,15 @@ impl Dec<'_, '_> {
             self.sp.slice_addr_rs,
         );
         self.cu = Cu {
-            x0,
-            y0,
+            edges: CuEdges {
+                x0,
+                y0,
+                inter,
+                filter_left,
+                filter_top,
+            },
             bypass,
             nxn,
-            inter,
             part,
             pus: [PuSyntax::default(); 4],
             max_depth: if inter {
@@ -895,8 +884,6 @@ impl Dec<'_, '_> {
                 self.sps().max_transform_hierarchy_depth_intra + u32::from(nxn)
             },
             chroma_mode: 0,
-            filter_left,
-            filter_top,
             qp_y: self.qp_y_now(),
         };
         self.frame.fill_ct_depth(x0, y0, n, n, depth as u8)?;
@@ -977,13 +964,14 @@ impl Dec<'_, '_> {
             // 8.7.2.3: the inner prediction block edges on the 8x8 grid (the AMP quarter edges of
             // a 16x16 CU and the 4-sample edges of an 8x8 CU are off it). A prediction edge that
             // is also a transform edge is set again by mark_tb with the transform rule.
+            let cu = &self.cu.edges;
             for &(dx, dy, w, h) in rects.iter().take(count) {
                 let (x, y) = (x0 + dx, y0 + dy);
                 if dx > 0 && x & 7 == 0 {
-                    deblock::mark_edge(self.frame, self.act, self.cu.inter, x, y, h, true, false)?;
+                    deblock::mark_edge(self.frame, self.act, cu, x, y, h, true, false)?;
                 }
                 if dy > 0 && y & 7 == 0 {
-                    deblock::mark_edge(self.frame, self.act, self.cu.inter, x, y, w, false, false)?;
+                    deblock::mark_edge(self.frame, self.act, cu, x, y, w, false, false)?;
                 }
             }
         }
@@ -1235,7 +1223,7 @@ impl Dec<'_, '_> {
         } else {
             // Inferred (7.4.9.8): interSplitFlag is 1 for an inter CU that is not 2Nx2N when
             // max_transform_hierarchy_depth_inter is 0.
-            let inter_split = self.cu.inter
+            let inter_split = self.cu.edges.inter
                 && self.sps().max_transform_hierarchy_depth_inter == 0
                 && self.cu.part != PART_2NX2N
                 && t.depth == 0;
@@ -1280,7 +1268,7 @@ impl Dec<'_, '_> {
         // cbf_luma is always coded in an intra CU; in an inter CU at depth 0 without chroma
         // cbf it is inferred 1 (7.3.8.8, 7.4.9.8).
         let inc = usize::from(t.depth == 0);
-        let cbf_l = if self.cu.inter && t.depth == 0 && !cb && !cr {
+        let cbf_l = if self.cu.edges.inter && t.depth == 0 && !cb && !cr {
             true
         } else {
             self.cabac.decode(ctx_at(&mut self.ctx.cbf_luma, inc)?)?
@@ -1378,7 +1366,7 @@ impl Dec<'_, '_> {
         } else {
             self.cu.chroma_mode
         };
-        let inter = self.cu.inter;
+        let inter = self.cu.edges.inter;
         if !inter {
             predict(
                 &mut self.st.intra,
@@ -2116,7 +2104,7 @@ mod tests {
     fn cu_run(enc: impl FnOnce(&mut Enc, &mut Contexts)) -> (bool, Option<u8>) {
         run_dec(1, 1, [0; 4], enc, |d| {
             d.coding_unit(0, 0, 5, 0)?;
-            Ok((d.cu.inter, d.frame.pred_at(0, 0)))
+            Ok((d.cu.edges.inter, d.frame.pred_at(0, 0)))
         })
     }
 
@@ -2259,7 +2247,10 @@ mod tests {
     fn tree_run(depth_inter: u32, part: u8, enc: impl FnOnce(&mut Enc, &mut Contexts)) {
         run_dec(1, depth_inter, [0; 4], enc, |d| {
             d.cu = Cu {
-                inter: true,
+                edges: CuEdges {
+                    inter: true,
+                    ..CuEdges::default()
+                },
                 part,
                 max_depth: depth_inter,
                 qp_y: 26,

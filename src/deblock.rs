@@ -124,47 +124,56 @@ pub(crate) fn edge_across(
     true
 }
 
-/// 8.7.2.2 for a leaf transform block (or a PCM CU) at (x, y) of the CU at `cu_org` with
-/// filterLeftCbEdgeFlag / filterTopCbEdgeFlag `cu_filter`: marks its left and top edges on the
-/// 8x8 grid with bS (8.7.2.4). `inter`: the CU is inter.
-#[allow(clippy::too_many_arguments)]
+/// What the edge marking needs of a coding unit. It is passed by reference, so that a value is
+/// only read on the path that uses it.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct CuEdges {
+    pub x0: usize,
+    pub y0: usize,
+    /// CuPredMode is MODE_INTER (cu_skip_flag 1 or pred_mode_flag 0).
+    pub inter: bool,
+    /// filterLeftCbEdgeFlag, filterTopCbEdgeFlag (8.7.2.1).
+    pub filter_left: bool,
+    pub filter_top: bool,
+}
+
+/// 8.7.2.2 for a leaf transform block (or a PCM CU) at (x, y) of the CU `cu`: marks its left and
+/// top edges on the 8x8 grid with bS (8.7.2.4).
 #[inline]
 pub(crate) fn mark_tb(
     frame: &mut Frame,
     act: &Active,
-    inter: bool,
-    cu_org: (usize, usize),
-    cu_filter: (bool, bool),
+    cu: &CuEdges,
     x: usize,
     y: usize,
     log2: u32,
 ) -> Result<()> {
     let n = 1usize << log2;
-    if x & 7 == 0 && (x != cu_org.0 || cu_filter.0) {
-        mark_edge(frame, act, inter, x, y, n, true, true)?;
+    if x & 7 == 0 && (x != cu.x0 || cu.filter_left) {
+        mark_edge(frame, act, cu, x, y, n, true, true)?;
     }
-    if y & 7 == 0 && (y != cu_org.1 || cu_filter.1) {
-        mark_edge(frame, act, inter, x, y, n, false, true)?;
+    if y & 7 == 0 && (y != cu.y0 || cu.filter_top) {
+        mark_edge(frame, act, cu, x, y, n, false, true)?;
     }
     Ok(())
 }
 
 /// Sets bS on the `n` luma samples of the left (`vertical`) or top edge of the block at
-/// (x, y), one value per 4-sample segment; an intra CU (`inter` false) is 2 throughout
-/// (8.7.2.4, q0 intra). `transform`: the edge is also a transform block edge.
+/// (x, y) of the CU `cu`, one value per 4-sample segment; an intra CU is 2 throughout (8.7.2.4,
+/// q0 intra). `transform`: the edge is also a transform block edge.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn mark_edge(
     frame: &mut Frame,
     act: &Active,
-    inter: bool,
+    cu: &CuEdges,
     x: usize,
     y: usize,
     n: usize,
     vertical: bool,
     transform: bool,
 ) -> Result<()> {
-    if !inter {
+    if !cu.inter {
         return if vertical {
             frame.fill_edge_v(x, y, 4, n, 2)
         } else {
