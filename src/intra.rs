@@ -284,6 +284,7 @@ fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
 /// in runs of the samples of one cell: one availability question per run, the samples of an
 /// available run copied as a slice, an unavailable run filled with its predecessor.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn gather(
     frame: &Frame,
     act: &Active,
