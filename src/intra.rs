@@ -75,6 +75,7 @@ impl Refs {
 /// 8.4.4.2: predicts the `1 << log2_size` square block at (x0, y0) of component `c_idx` and
 /// writes it into the frame. `mode` is IntraPredModeY or IntraPredModeC.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(crate) fn predict(
     s: &mut Scratch,
     frame: &mut Frame,

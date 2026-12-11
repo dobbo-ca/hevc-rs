@@ -69,7 +69,7 @@ pub(crate) fn tile_of(act: &Active, rs: usize) -> Option<u32> {
 /// 8.7.2.1 filterLeftCbEdgeFlag / filterTopCbEdgeFlag for a CU at (x0, y0) in the CTB `rs` of
 /// the slice `slice_addr_rs`, whose slice_loop_filter_across_slices_enabled_flag is
 /// `loop_filter_across_slices`.
-#[inline]
+#[inline(always)]
 pub(crate) fn cu_edge_flags(
     frame: &Frame,
     act: &Active,
