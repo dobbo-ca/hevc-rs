@@ -81,7 +81,7 @@ const fn build_scans() -> [[[(u8, u8); 64]; 3]; 4] {
 static SCANS: [[[(u8, u8); 64]; 3]; 4] = build_scans();
 
 /// ScanOrder[log2_blk][scan_idx] as a slice of (x, y).
-fn scan(log2_blk: u32, scan_idx: u32) -> Result<&'static [(u8, u8)]> {
+pub(crate) fn scan(log2_blk: u32, scan_idx: u32) -> Result<&'static [(u8, u8)]> {
     let t = SCANS
         .get(log2_blk as usize)
         .and_then(|a| a.get(scan_idx as usize))
@@ -90,7 +90,7 @@ fn scan(log2_blk: u32, scan_idx: u32) -> Result<&'static [(u8, u8)]> {
 }
 
 /// Table 9-50.
-const CTX_IDX_MAP: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+pub(crate) const CTX_IDX_MAP: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
 
 /// scanIdx of 7.4.9.11 for an intra CU with ChromaArrayType 0 or 1 (`pred_mode_intra` is the
 /// luma mode for cIdx 0, else the chroma mode).
@@ -187,7 +187,7 @@ static SIG_PAT: [[u8; 16]; 4] = build_sig_pat();
 
 /// The `yP * 4 + xP` table of sigCtx for a sub-block: Table 9-50 for a 4x4 block, else by
 /// prevCsbf.
-fn sig_pattern(log2: u32, prev_csbf: usize) -> Result<&'static [u8; 16]> {
+pub(crate) fn sig_pattern(log2: u32, prev_csbf: usize) -> Result<&'static [u8; 16]> {
     if log2 == 2 {
         Ok(&CTX_IDX_MAP)
     } else {
@@ -197,7 +197,7 @@ fn sig_pattern(log2: u32, prev_csbf: usize) -> Result<&'static [u8; 16]> {
 
 /// What 9.3.4.2.5 adds to the pattern value for the sub-block (xS, yS), chroma offset 27
 /// included. The DC of the whole block (sub-block 0, position 0) is `27 * (cIdx > 0)` instead.
-fn sig_offset(log2: u32, c_idx: usize, scan_idx: u32, xs: usize, ys: usize) -> usize {
+pub(crate) fn sig_offset(log2: u32, c_idx: usize, scan_idx: u32, xs: usize, ys: usize) -> usize {
     if log2 == 2 {
         if c_idx == 0 { 0 } else { 27 }
     } else if c_idx == 0 {

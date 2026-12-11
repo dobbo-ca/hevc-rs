@@ -284,6 +284,8 @@ RUN --mount=type=cache,id=hevc-rs-target-bench-base,sharing=locked,target=/src/b
       && cp target/release/examples/heic /usr/local/bin/hevc-heic-base; \
     fi
 ARG BENCH_RUN=0
+# Threads of the A/B columns (bench.yml matrix; read by bench.sh as BENCH_THREADS).
+ARG BENCH_THREADS=1
 RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
     --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
     echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh /report; echo $? > /report/status; }

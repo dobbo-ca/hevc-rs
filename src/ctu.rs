@@ -11,6 +11,7 @@
 use crate::Options;
 use crate::bits::BitReader;
 use crate::cabac::{Cabac, Contexts, Ctx};
+use crate::deblock;
 use crate::error::{Error, Result};
 use crate::frame::{
     Frame, NO_FILTER_BYPASS, NO_FILTER_PCM, PRED_CODED, PRED_INTER, PRED_SKIP, SaoParams,
@@ -171,7 +172,7 @@ fn align_zero(r: &mut BitReader) -> Result<()> {
 }
 
 /// Table 8-10 for ChromaArrayType 1.
-fn qp_c(qpi: i32) -> i32 {
+pub(crate) fn qp_c(qpi: i32) -> i32 {
     match qpi {
         ..=29 => qpi,
         30..=43 => {
@@ -187,7 +188,7 @@ fn qp_c(qpi: i32) -> i32 {
 }
 
 /// Table 8-2 for ChromaArrayType 1.
-fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
+pub(crate) fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
     let m = match intra_chroma_pred_mode {
         0 => 0,
         1 => 26,
@@ -196,6 +197,47 @@ fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
         _ => return luma,
     };
     if m == luma { 34 } else { m }
+}
+
+/// 8.4.2 candidate mode of the neighbour (xn, yn) of the PB at (x, y).
+pub(crate) fn cand_mode(
+    frame: &Frame,
+    act: &Active,
+    x: usize,
+    y: usize,
+    xn: i32,
+    yn: i32,
+    is_b: bool,
+) -> u32 {
+    let ctb_log2 = act.sps.ctb_log2_size_y;
+    if !frame.available(act, x as i32, y as i32, xn, yn)
+        || (is_b && (yn as i64) < (((y >> ctb_log2) << ctb_log2) as i64))
+    {
+        return 1;
+    }
+    frame
+        .intra_mode_at(xn as usize, yn as usize)
+        .map_or(1, u32::from)
+}
+
+/// 8.4.2 candModeList from the candidate modes `a` (left) and `b` (above).
+pub(crate) fn mpm_list(a: u32, b: u32) -> [u32; 3] {
+    if a == b {
+        if a < 2 {
+            [0, 1, 26]
+        } else {
+            [a, 2 + ((a + 29) % 32), 2 + ((a - 2 + 1) % 32)]
+        }
+    } else {
+        let c = if a != 0 && b != 0 {
+            0
+        } else if a != 1 && b != 1 {
+            1
+        } else {
+            26
+        };
+        [a, b, c]
+    }
 }
 
 /// The prediction blocks (dx, dy, width, height) of a CU of side `n` and how many there are
@@ -400,42 +442,6 @@ fn collocated_picture<'a>(
     })
 }
 
-/// 8.7.2.4: the boundary strength of the edge segment between luma p0 at `p` and q0 at `q`, q in
-/// the inter CU being decoded. p is always decoded before q (left or above, also across slices
-/// and tiles), so its grids are final. `transform`: the edge is also a transform block edge
-/// (8.7.2.2).
-fn edge_bs(
-    f: &Frame,
-    act: &Active,
-    p: (usize, usize),
-    q: (usize, usize),
-    transform: bool,
-) -> Result<u8> {
-    let flags = |(x, y): (usize, usize)| f.pred_at(x, y).unwrap_or(0);
-    let (fp, fq) = (flags(p), flags(q));
-    if fp & fq & PRED_INTER == 0 {
-        return Ok(2);
-    }
-    if transform && (fp | fq) & PRED_CODED != 0 {
-        return Ok(1);
-    }
-    // The motion of a cell and the slots of the lists of its own slice (p can be in another one).
-    let motion = |(x, y): (usize, usize)| -> Option<(PuMv, [Option<usize>; 2])> {
-        let m = f.mv_at(x, y)?;
-        let ctb = Frame::ctb_addr(act, i32::try_from(x).ok()?, i32::try_from(y).ok()?)?;
-        let r = f
-            .slice_refs
-            .get(usize::try_from(*f.slice_idx.get(ctb)?).ok()?)?;
-        Some((
-            m,
-            [0usize, 1].map(|l| m.ref_idx.get(l).and_then(|&i| r.slot_of(l, i))),
-        ))
-    };
-    let bad = || Error::InvalidData("deblocking edge");
-    let ((mp, sp), (mq, sq)) = (motion(p).ok_or_else(bad)?, motion(q).ok_or_else(bad)?);
-    Ok(mv::motion_bs(&mp, sp, &mq, sq))
-}
-
 /// 7.3.8.1 slice_segment_data for the slice segment whose record is `frame.slices[slice_idx]`.
 /// `rbsp` is the unescaped slice segment NAL payload (the header is `hdr`, data starts at
 /// `hdr.data_offset`). `refs` are the pictures of the picture's reference lists (`Cur::refs`,
@@ -628,8 +634,7 @@ impl Dec<'_, '_> {
     }
 
     fn tile_of(&self, rs: usize) -> Option<u32> {
-        let ts = *self.act.rs_to_ts.get(rs)? as usize;
-        self.act.tile_id.get(ts).copied()
+        deblock::tile_of(self.act, rs)
     }
 
     /// 7.3.8.3 sao (and 7.4.9.3 semantics).
@@ -799,84 +804,23 @@ impl Dec<'_, '_> {
         (self.qp_pred + self.cu_qp_delta + 52 + 2 * off).rem_euclid(52 + off) - off
     }
 
-    /// 8.7.2.1 filterLeftCbEdgeFlag / filterTopCbEdgeFlag for a CU at (x0, y0).
-    fn cu_edge_flags(&self, x0: usize, y0: usize) -> (bool, bool) {
-        let mask = self.sps().ctb_size_y as usize - 1;
-        let left = x0 != 0 && (x0 & mask != 0 || self.edge_across(x0 - 1, y0));
-        let top = y0 != 0 && (y0 & mask != 0 || self.edge_across(x0, y0 - 1));
-        (left, top)
-    }
-
-    /// Whether the CTB edge towards the neighbouring luma sample (xn, yn) may be filtered:
-    /// tile boundary with loop_filter_across_tiles_enabled_flag 0 and slice boundary with the
-    /// current slice's slice_loop_filter_across_slices_enabled_flag 0 stop it.
-    fn edge_across(&self, xn: usize, yn: usize) -> bool {
-        let Some(nb) = Frame::ctb_addr(self.act, xn as i32, yn as i32) else {
-            return false;
-        };
-        if !self.act.pps.loop_filter_across_tiles_enabled
-            && self.tile_of(nb) != self.tile_of(self.rs)
-        {
-            return false;
-        }
-        if !self.sp.loop_filter_across_slices {
-            return self
-                .frame
-                .ctb_slice(nb)
-                .is_some_and(|s| s.slice_addr_rs == self.sp.slice_addr_rs);
-        }
-        true
-    }
-
     /// 8.7.2.2 for a leaf transform block (or a PCM CU): marks its left and top edges on the 8x8
-    /// grid with bS (8.7.2.4).
+    /// grid with bS (8.7.2.4), see [`deblock::mark_tb`].
     fn mark_tb(&mut self, x: usize, y: usize, log2: u32) -> Result<()> {
         if !self.deblock {
             return Ok(());
         }
-        let n = 1usize << log2;
-        if x & 7 == 0 && (x != self.cu.x0 || self.cu.filter_left) {
-            self.mark_edge(x, y, n, true, true)?;
-        }
-        if y & 7 == 0 && (y != self.cu.y0 || self.cu.filter_top) {
-            self.mark_edge(x, y, n, false, true)?;
-        }
-        Ok(())
-    }
-
-    /// Sets bS on the `n` luma samples of the left (`vertical`) or top edge of the block at
-    /// (x, y), one value per 4-sample segment; an intra CU is 2 throughout (8.7.2.4, q0 intra).
-    /// `transform`: the edge is also a transform block edge.
-    fn mark_edge(
-        &mut self,
-        x: usize,
-        y: usize,
-        n: usize,
-        vertical: bool,
-        transform: bool,
-    ) -> Result<()> {
-        if !self.cu.inter {
-            return if vertical {
-                self.frame.fill_edge_v(x, y, 4, n, 2)
-            } else {
-                self.frame.fill_edge_h(x, y, n, 4, 2)
-            };
-        }
-        let bad = || Error::InvalidData("deblocking edge");
-        for k in (0..n).step_by(4) {
-            let (q, p) = if vertical {
-                ((x, y + k), (x.checked_sub(1).ok_or_else(bad)?, y + k))
-            } else {
-                ((x + k, y), (x + k, y.checked_sub(1).ok_or_else(bad)?))
-            };
-            let bs = edge_bs(self.frame, self.act, p, q, transform)?;
-            if vertical {
-                self.frame.fill_edge_v(q.0, q.1, 4, 4, bs)?;
-            } else {
-                self.frame.fill_edge_h(q.0, q.1, 4, 4, bs)?;
-            }
-        }
-        Ok(())
+        let cu = &self.cu;
+        deblock::mark_tb(
+            self.frame,
+            self.act,
+            cu.inter,
+            (cu.x0, cu.y0),
+            (cu.filter_left, cu.filter_top),
+            x,
+            y,
+            log2,
+        )
     }
 
     /// cu_skip_flag with the ctxInc of 9.3.4.2.2: the left and above blocks that are available
@@ -925,7 +869,15 @@ impl Dec<'_, '_> {
             }
             _ => false,
         };
-        let (filter_left, filter_top) = self.cu_edge_flags(x0, y0);
+        let (filter_left, filter_top) = deblock::cu_edge_flags(
+            self.frame,
+            self.act,
+            x0,
+            y0,
+            self.rs,
+            self.sp.loop_filter_across_slices,
+            self.sp.slice_addr_rs,
+        );
         self.cu = Cu {
             x0,
             y0,
@@ -1025,10 +977,10 @@ impl Dec<'_, '_> {
             for &(dx, dy, w, h) in rects.iter().take(count) {
                 let (x, y) = (x0 + dx, y0 + dy);
                 if dx > 0 && x & 7 == 0 {
-                    self.mark_edge(x, y, h, true, false)?;
+                    deblock::mark_edge(self.frame, self.act, self.cu.inter, x, y, h, true, false)?;
                 }
                 if dy > 0 && y & 7 == 0 {
-                    self.mark_edge(x, y, w, false, false)?;
+                    deblock::mark_edge(self.frame, self.act, self.cu.inter, x, y, w, false, false)?;
                 }
             }
         }
@@ -1214,19 +1166,6 @@ impl Dec<'_, '_> {
         Ok(())
     }
 
-    /// 8.4.2 candidate mode of the neighbour (xn, yn) of the PB at (x, y).
-    fn cand_mode(&self, x: usize, y: usize, xn: i32, yn: i32, is_b: bool) -> u32 {
-        let ctb_log2 = self.sps().ctb_log2_size_y;
-        if !self.frame.available(self.act, x as i32, y as i32, xn, yn)
-            || (is_b && (yn as i64) < (((y >> ctb_log2) << ctb_log2) as i64))
-        {
-            return 1;
-        }
-        self.frame
-            .intra_mode_at(xn as usize, yn as usize)
-            .map_or(1, u32::from)
-    }
-
     /// prev_intra_luma_pred_flag / mpm_idx / rem_intra_luma_pred_mode (7.3.8.5 order),
     /// intra_chroma_pred_mode, and the mode derivations 8.4.2 and 8.4.3.
     fn intra_modes(&mut self, x0: usize, y0: usize, n: usize) -> Result<()> {
@@ -1238,24 +1177,9 @@ impl Dec<'_, '_> {
         let mut first_mode = 1;
         for (i, &flag) in prev.iter().enumerate().take(parts) {
             let (x, y) = (x0 + (i & 1) * pb, y0 + (i >> 1) * pb);
-            let a = self.cand_mode(x, y, x as i32 - 1, y as i32, false);
-            let b = self.cand_mode(x, y, x as i32, y as i32 - 1, true);
-            let mut l = if a == b {
-                if a < 2 {
-                    [0, 1, 26]
-                } else {
-                    [a, 2 + ((a + 29) % 32), 2 + ((a - 2 + 1) % 32)]
-                }
-            } else {
-                let c = if a != 0 && b != 0 {
-                    0
-                } else if a != 1 && b != 1 {
-                    1
-                } else {
-                    26
-                };
-                [a, b, c]
-            };
+            let a = cand_mode(self.frame, self.act, x, y, x as i32 - 1, y as i32, false);
+            let b = cand_mode(self.frame, self.act, x, y, x as i32, y as i32 - 1, true);
+            let mut l = mpm_list(a, b);
             let mode = if flag {
                 // mpm_idx: TR cMax 2, bypass.
                 let idx = if !self.cabac.bypass()? {
@@ -1522,6 +1446,7 @@ impl Dec<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::deblock::edge_bs;
     use crate::enc::cabac::Enc;
 
     #[test]

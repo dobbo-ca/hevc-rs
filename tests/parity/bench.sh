@@ -15,7 +15,7 @@
 # 1-thread columns).
 set -u
 export LC_ALL=C
-REP=$1 reps=${REPS:-3} W=/work NP=$(nproc)
+REP=$1 reps=${REPS:-3} W=/work NP=$(nproc) TH=${BENCH_THREADS:-1}
 rm -rf $W; mkdir -p "$REP" $W/in $W/prefix $W/probe
 find /data/x -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort |
 while IFS= read -r f; do
@@ -34,7 +34,7 @@ grep -q avx512bw /proc/cpuinfo && V4=1
 bestv4() { if [ "$V4" = 1 ]; then best "$@"; else echo 0; fi; }
 
 # A/B mode (bench.yml input `base`): hevc-bench-base and hevc-heic-base, the default build of the
-# base source, are timed at 1 thread right after the same build of this source, so both run on
+# base source, are timed at BENCH_THREADS threads (default 1) right after the same build of this source, so both run on
 # the same host and the same warm files; their column is 0 otherwise. The head runs first, which
 # gives a small bias against it.
 AB=0
@@ -66,7 +66,8 @@ class() {
 
 # One line per stream: name class bytes, then the times in ns:
 #  4 dec265-1t 5 ffmpeg-1t 6 hevc-1t 7 hevc-v4-1t 8 hevc-scalar-1t 9 hevc-avx2-1t
-#  10 dec265-nt 11 ffmpeg-nt 12 hevc-nt 13 hevc-v4-nt 14 hevc-base-1t (A/B mode, else 0)
+#  10 dec265-nt 11 ffmpeg-nt 12 hevc-nt 13 hevc-v4-nt 14 hevc-base 15 hevc, both at TH threads (A/B mode,
+#  else 0; TH = BENCH_THREADS, default 1)
 : > $W/all.tsv; : > $W/skipped
 for p in $W/prefix/*.bit; do
   [ -f "$p" ] || continue
@@ -74,7 +75,8 @@ for p in $W/prefix/*.bit; do
   if c1=$(best dec265 -q -t1 "$p") \
     && f1=$(best ffmpeg -v error -nostdin -threads 1 -i "$p" -f null -) \
     && r1=$(best hevc-bench --threads 1 "$p") \
-    && b1=$(bestab hevc-bench-base --threads 1 "$p") \
+    && h1=$(bestab hevc-bench --threads "$TH" "$p") \
+    && b1=$(bestab hevc-bench-base --threads "$TH" "$p") \
     && v1=$(bestv4 hevc-bench-v4 --threads 1 "$p") \
     && s1=$(HEVC_SIMD=scalar best hevc-bench --threads 1 "$p") \
     && a1=$(HEVC_SIMD=avx2 best hevc-bench --threads 1 "$p") \
@@ -82,8 +84,8 @@ for p in $W/prefix/*.bit; do
     && fn=$(best ffmpeg -v error -nostdin -i "$p" -f null -) \
     && rn=$(best hevc-bench "$p") \
     && vn=$(bestv4 hevc-bench-v4 "$p"); then
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$(class "$W/probe/$s.probe")" \
-      "$(wc -c < "$p")" "$c1" "$f1" "$r1" "$v1" "$s1" "$a1" "$cn" "$fn" "$rn" "$vn" "$b1" >> $W/all.tsv
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$s" "$(class "$W/probe/$s.probe")" \
+      "$(wc -c < "$p")" "$c1" "$f1" "$r1" "$v1" "$s1" "$a1" "$cn" "$fn" "$rn" "$vn" "$b1" "$h1" >> $W/all.tsv
   else
     echo "$s" >> $W/skipped
   fi
@@ -101,15 +103,16 @@ if [ -f /heic.list ]; then
     n=$(printf '%s' "${f#./}" | sed 's#/#__#g')
     if c1=$(HEIC_THREADS=1 best heic-oracle $d/in $d/o) && ls $d/o | grep -q '\.info$' \
       && r1=$(HEIC_THREADS=1 best hevc-heic $d/in $d/r) && ls $d/r | grep -q '\.info$' \
-      && b1=$(HEIC_THREADS=1 bestab hevc-heic-base $d/in $d/r) \
+      && h1=$(HEIC_THREADS=$TH bestab hevc-heic $d/in $d/r) \
+      && b1=$(HEIC_THREADS=$TH bestab hevc-heic-base $d/in $d/r) \
       && v1=$(HEIC_THREADS=1 bestv4 hevc-heic-v4 $d/in $d/r) \
       && s1=$(HEVC_SIMD=scalar HEIC_THREADS=1 best hevc-heic $d/in $d/r) \
       && a1=$(HEVC_SIMD=avx2 HEIC_THREADS=1 best hevc-heic $d/in $d/r) \
       && cn=$(best heic-oracle $d/in $d/o) \
       && rn=$(best hevc-heic $d/in $d/r) \
       && vn=$(bestv4 hevc-heic-v4 $d/in $d/r); then
-      printf '%s\theic\t%s\t%s\t0\t%s\t%s\t%s\t%s\t%s\t0\t%s\t%s\t%s\n' "$n" "$(wc -c < "/heic/x/${f#./}")" \
-        "$c1" "$r1" "$v1" "$s1" "$a1" "$cn" "$rn" "$vn" "$b1" >> $W/heic.tsv
+      printf '%s\theic\t%s\t%s\t0\t%s\t%s\t%s\t%s\t%s\t0\t%s\t%s\t%s\t%s\n' "$n" "$(wc -c < "/heic/x/${f#./}")" \
+        "$c1" "$r1" "$v1" "$s1" "$a1" "$cn" "$rn" "$vn" "$b1" "$h1" >> $W/heic.tsv
     else
       echo "heic:$n" >> $W/skipped
     fi
@@ -142,16 +145,16 @@ files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
     END { split("main main10 rext all heic", K, " ")
       for (j = 1; j <= 5; j++) if (N[K[j]] > 0) row(K[j]) }'
   if [ "$AB" = 1 ]; then
-    echo; echo "### A/B: base build vs this build (default build and tier, 1 thread, same host)"; echo
+    echo; echo "### A/B: base build vs this build (default build and tier, $TH thread(s), same host)"; echo
     echo "Change: (this - base) / base. Faster: inputs where this build took less time."; echo
-    echo "| class | n | base 1t | this 1t | change | faster |"
+    echo "| class | n | base ${TH}t | this ${TH}t | change | faster |"
     echo "|---|---|---|---|---|---|"
     cat $W/all.tsv $W/heic.tsv | awk -F'\t' '
       function row(k) {
         printf "| %s | %d | %.1f | %.1f | %+.2f%% | %d |\n", k, N[k], B[k]/1e6, H[k]/1e6,
           (B[k] > 0 ? 100 * (H[k] - B[k]) / B[k] : 0), F[k]
       }
-      function add(k) { N[k]++; B[k] += $14; H[k] += $6; if ($6 < $14) F[k]++ }
+      function add(k) { N[k]++; B[k] += $14; H[k] += $15; if ($15 < $14) F[k]++ }
       { add($2); if ($2 != "heic") add("all") }
       END { split("main main10 rext all heic", K, " ")
         for (j = 1; j <= 5; j++) if (N[K[j]] > 0) row(K[j]) }'
