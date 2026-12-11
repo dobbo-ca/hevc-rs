@@ -503,7 +503,9 @@ impl<'a> Avail<'a> {
     }
 
     /// 6.4.1 for the neighbour at luma (x, y).
-    pub(crate) fn at(&mut self, x: usize, y: usize) -> bool {
+    ///
+    /// `ENC`: one instance per caller of `intra::predict` (docs/encoder.md section 11).
+    pub(crate) fn at<const ENC: bool>(&mut self, x: usize, y: usize) -> bool {
         let Some(rs) = Self::ctb(self.act, x, y) else {
             return false;
         };

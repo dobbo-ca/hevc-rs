@@ -314,7 +314,7 @@ fn gather<const ENC: bool>(
     // (MinTbLog2SizeY < MinCbLog2SizeY).
     let cip = act.pps.constrained_intra_pred;
     let mut avail = |x: usize, y: usize| {
-        cur.as_mut().is_some_and(|a| a.at(x * sub, y * sub))
+        cur.as_mut().is_some_and(|a| a.at::<ENC>(x * sub, y * sub))
             && !(cip
                 && frame
                     .pred_at(x * sub, y * sub)

@@ -466,7 +466,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
     calls that were inlined when the decoder was their only caller. Every function of the
     decoder's instance then has one caller again and is compiled as before; the encoder runs
     the same source. The count run proves it (first case: `intra::predict`, `predict_in` and
-    `gather` in E4). Forced inlining level by level is not used for this.
+    `gather`, then `frame::Avail::at`, in E4). Forced inlining level by level is not used for this.
   - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
     threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
     does not merge before a review of the per-function counts.
