@@ -804,6 +804,8 @@ fn threads_same_bytes() {
 
 #[test]
 fn idr_after_flush() {
+    // Every picture of this version is an IDR, so only the tag order can fail here until E10,
+    // which pushes a picture after the flush that would otherwise not be an IDR.
     let cancel = AtomicBool::new(false);
     let mut enc = plain(64, 64, 8);
     for tag in TAGS {

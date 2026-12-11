@@ -143,7 +143,7 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   136 (time code), 137 (mastering display colour volume), 144 (content light level), 147
   (alternative transfer characteristics), 148 (ambient viewing environment). Any other type is
   `InvalidInput`. The bytes are not interpreted, apart from the sizes: 137 is 24 bytes, 144 is 4,
-  147 is 1, 148 is 8 and 5 has at least 16.
+  147 is 1, 148 is 8, 5 has at least 16 and 136 at least 1.
 - The NAL writer keeps a slot for NAL units after the slices of an access unit (a later task adds
   a pass-in of Dolby Vision RPUs as NAL type 62, emulation prevention applied).
 - Errors: the decoder's `Error`, plus three variants: `InvalidInput(&'static str)` (sizes, bit
@@ -592,7 +592,8 @@ Global rules for every task:
 - `gop.rs`: mini-GOP of section 6, `force_idr`, RPS in the SPS, POC, reference lists through the
   decoder's `refs.rs`, slice header inter fields, `TRAIL_R` / `TRAIL_N`, the DPB. CUs in P and B
   pictures: intra or merge (candidate 0 only) for now; `intra_only: false` is accepted (the refusal
-  of E4 goes) and becomes the default. The first picture after a `flush` is an IDR.
+  of E4 goes) and becomes the default. The first picture after a `flush` is an IDR:
+  `idr_after_flush` then pushes a picture that would otherwise not be one.
 - Tests: round trips with forced IDRs at every mini-GOP position; reorder never above 2; decode
   order and tags as section 3.
 

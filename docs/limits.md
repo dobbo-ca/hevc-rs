@@ -130,7 +130,7 @@ have passed.
 | the picture being coded | `push` | the end of the `push` |
 | the CABAC output, NAL unit and SEI scratch | `push` | the end of the `push` |
 | the data of a coded access unit | `push` | `pull` |
-| the queue of access units (its capacity) | `push` | never |
+| the queue of access units (its capacity) | `push` | the `pull` that empties the queue |
 
 A `max_alloc` below the small reserve is `AllocLimit` from `Encoder::new`; one below the tables
 or a picture is `AllocLimit` from `new` or from the push. A caller that never pulls gets

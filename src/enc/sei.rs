@@ -40,7 +40,8 @@ pub(crate) fn check(payload_type: u32, payload: &[u8]) -> Result<()> {
         144 => n == 4,
         147 => n == 1,
         148 => n == 8,
-        _ => true,
+        // 136: time_code() holds at least num_clock_ts and one clock_timestamp_flag.
+        _ => n >= 1,
     };
     if !fits {
         return Err(Error::InvalidInput("SEI payload size"));
@@ -132,6 +133,8 @@ mod tests {
         assert_eq!(check(5, &[0; 16]), Ok(()));
         assert!(check(5, &[0; 15]).is_err());
         assert!(check(5, &[]).is_err());
+        assert!(check(136, &[]).is_err());
+        assert_eq!(check(136, &[0]), Ok(()));
         assert!(check(147, &[]).is_err());
         assert!(check(147, &[0; 2]).is_err());
         assert!(check(148, &[0; 3]).is_err());
