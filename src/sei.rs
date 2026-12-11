@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(all, [Ok((144, &[7][..])), bad.clone()]);
         // The payload size runs past the trailing byte.
         let v: [u8; 4] = [137, 5, 1, 0x80];
-        assert_eq!(walk(&v).collect::<Vec<_>>(), [bad.clone()]);
+        assert_eq!(walk(&v).collect::<Vec<_>>(), std::slice::from_ref(&bad));
         // The last byte is not 0x80 (another stop bit, or a zero byte after it).
         let v: [u8; 4] = [137, 1, 5, 0x40];
         assert_eq!(
@@ -482,10 +482,16 @@ mod tests {
             [Ok((137, &[5][..])), bad.clone()]
         );
         // An ff-extended payloadType or payloadSize running off the end.
-        assert_eq!(walk(&[0xFF, 0xFF, 0x80]).collect::<Vec<_>>(), [bad.clone()]);
-        assert_eq!(walk(&[137, 0xFF, 0x80]).collect::<Vec<_>>(), [bad.clone()]);
+        assert_eq!(
+            walk(&[0xFF, 0xFF, 0x80]).collect::<Vec<_>>(),
+            std::slice::from_ref(&bad)
+        );
+        assert_eq!(
+            walk(&[137, 0xFF, 0x80]).collect::<Vec<_>>(),
+            std::slice::from_ref(&bad)
+        );
         // An empty RBSP, and no message at all.
-        assert_eq!(walk(&[]).collect::<Vec<_>>(), [bad.clone()]);
+        assert_eq!(walk(&[]).collect::<Vec<_>>(), std::slice::from_ref(&bad));
         assert_eq!(walk(&[0x80]).collect::<Vec<_>>(), [bad]);
     }
 
