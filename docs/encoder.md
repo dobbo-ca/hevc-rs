@@ -1,0 +1,605 @@
+# Encoder design and plan
+
+Status: design, before code. This file is the design note (sections 1 to 11) and the
+implementation plan (section 12) of an HEVC encoder in this crate. It is written before any
+encoder code; each plan task is one PR.
+
+Every rule of [design.md](design.md) and [inter.md](inter.md) stays binding: pure Rust, no C, no
+FFI, no codec crate; every entry point takes `&Limits` and the cancel flag; no panic, `unwrap`,
+`expect` or input-driven slice indexing in non-test code; `checked_*` on every size; the ledger
+books a buffer before it is allocated; the H.265 text (2023-09 edition or later) is the source of
+truth. x265 (GPL) and libde265 (LGPL) are design references only: no code, no tables. HM (the
+JCT-VC reference software, BSD-3-Clause) may be ported in small pieces; any such piece names its
+source file in a comment and in `NOTICE`.
+
+## 1. Why and what
+
+A pure-Rust HEVC encoder in this crate, so that a caller can make an HEVC video track (for
+example a second rendition beside an AV1 one, for players that decode HEVC only) without C code
+or an external program. It writes streams that this crate's decoder, libde265 and ffmpeg decode
+to the same samples as the encoder's own reconstruction, under the same `Limits` and cancel rules
+as the decoder.
+
+Goals:
+
+- Main and Main 10 profile, Main tier, 4:2:0, 8 and 10 bit.
+- Intra first (every picture an IDR), then P and B pictures.
+- Constant quality with a bitrate cap: the picture QP follows a quality knob, and the stream
+  stays inside the HRD buffer (CPB) and access-unit size limits of the level it signals.
+- A level choice from the picture size and the frame timing (section 7).
+- Output that plays on Apple devices from the first stream (section 8).
+- Output byte-identical for every `max_threads`, every SIMD tier and x86_64 / aarch64.
+- A quality knob whose default gives SSIMULACRA2 >= 80 at the 5th percentile on the intra test
+  corpus, and per-frame minimum >= 60 and 1st percentile >= 70 on the video corpus (section 10).
+
+Non-goals (this note): 4:2:2, 4:4:4, 12 bit, RExt and SCC tools, interlaced or field coding,
+temporal sub-layers, tiles, long-term reference pictures, weighted prediction, scaling lists,
+lossless (`cu_transquant_bypass`), PCM, two-pass rate control, HDR tone mapping, a HEIC writer.
+
+Anti-goals: no C, no FFI, no `-sys` crates, no third-party codec crate; external encoders,
+decoders and metrics only in CI. No panic on any input; no allocation before the size passes
+`Limits`.
+
+## 2. Approaches considered
+
+1. **Module of this crate (chosen).** `src/enc/` beside the decoder. The encoder calls the
+   decoder's intra prediction, dequantization and inverse transform, motion compensation,
+   merge and AMVP derivation, deblocking and SAO for its reconstruction, so the reconstruction is
+   the decoder's by construction. It shares the CABAC state tables and context init values, the
+   scan orders and the parameter-set structs. One crate, one `Limits`, one `Error`.
+2. **Separate crate.** A clean public boundary, but every decoder internal the encoder needs
+   (`Frame`, `Active`, `Ctx`, `transform::reconstruct`, `intra::predict`, `mc`, `mv`, `deblock`,
+   `sao`, about 40 `pub(crate)` items) must become public API. More API to keep stable, no gain
+   for a caller.
+3. **A port of an existing encoder.** x265 is GPL and cannot be ported. HM is BSD but is a
+   reference model (slow, floating point in its decisions, its own state shapes). Small HM pieces
+   may be ported where they help (section 1).
+
+The shared-code cost of approach 1: an error in the shared decoder code is also in the encoder
+recon, so our own round trip cannot see it. libde265 and ffmpeg in CI (section 9) are the check,
+with stress streams aimed at the shared edge cases.
+
+## 3. Public API
+
+Shape fixed from task E4, so that container, pipeline and gate code can be written against it.
+Later tasks add behaviour, not fields; a field that has no effect yet is documented as such.
+
+```rust
+pub enum Layout { Yuv420 }                 // non_exhaustive
+pub struct ColorInfo {                     // written to the VUI as given
+    pub colour_primaries: u8, pub transfer_characteristics: u8, pub matrix_coeffs: u8,
+    pub full_range: bool,
+    pub chroma_sample_loc: Option<u8>,     // H.273 0..=5; None: not written
+}
+pub struct Image<'a> {
+    pub width: u32, pub height: u32,       // even, 8..=8192 each
+    pub bit_depth: u8,                     // 8 or 10, luma and chroma equal
+    pub layout: Layout,
+    pub planes: [&'a [u16]; 3],            // Y, Cb, Cr
+    pub strides: [usize; 3],               // in samples
+}
+pub enum Speed { Slow, Default, Fast }     // non_exhaustive; Default until E7 splits them
+pub struct VideoTiming {
+    pub timescale: u32,                    // ticks per second of the caller's tags
+    pub min_gap: Option<u64>,              // smallest gap between frames, ticks; None: one frame
+    pub decode_delay: u64,                 // ticks; decode time = sorted tag - decode_delay (below)
+}
+pub const MAX_NUM_REORDER_PICS: u32 = 2;   // sps_max_num_reorder_pics of every stream (section 6)
+pub struct EncodeOptions {
+    pub quality: u8,                       // 0..=100, default 85 (default QP set in E9)
+    pub speed: Speed,
+    pub intra_only: bool,                  // every picture an IDR (default true until E10)
+    pub max_level_idc: u8,                 // highest level the caller accepts (default 153 = 5.1)
+}
+pub struct Sei<'a> { pub payload_type: u32, pub payload: &'a [u8] }   // prefix SEI, as given
+pub struct FrameIn<'a> {
+    pub image: &'a Image<'a>,
+    pub tag: u64,                          // the caller's presentation time; comes back
+    pub force_idr: bool,                   // start a new coded video sequence here
+    pub sei: &'a [Sei<'a>],
+    pub rpu: Option<&'a [u8]>,             // Dolby Vision RPU; must be None until that task
+}
+pub struct AccessUnit {
+    pub data: Vec<u8>,                     // NAL units, each with a 4-byte length (an MP4 sample)
+    pub tag: u64,                          // the tag of the picture this unit codes
+    pub decode_time: i64,                  // sorted tag at this decode position - decode_delay
+    pub idr: bool,                         // IDR_N_LP: sync sample
+    pub intra: bool,                       // every slice is I
+    pub referenced: bool,                  // false only for TRAIL_N
+}
+pub struct Encoder { /* .. */ }
+impl Encoder {
+    pub fn new(width: u32, height: u32, bit_depth: u8, color: &ColorInfo, timing: &VideoTiming,
+               opts: &EncodeOptions, limits: &Limits) -> Result<Encoder, Error>;
+    pub fn hvcc(&self) -> &[u8];           // the whole hvcC payload (section 8)
+    pub fn level_idc(&self) -> u8;
+    pub fn push(&mut self, frame: &FrameIn<'_>, cancel: &AtomicBool) -> Result<(), Error>;
+    pub fn pull(&mut self) -> Option<AccessUnit>;          // decode order
+    pub fn flush(&mut self, cancel: &AtomicBool) -> Result<(), Error>;
+}
+pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limits)
+    -> Result<u8, Error>;
+```
+
+- Frames are pushed in presentation order, one per call. `pull` gives access units in decode
+  order. The tags must increase, each gap at least `min_gap` (a second frame with `min_gap`
+  `None`, or a smaller gap, is `InvalidInput`: the signalled level depends on it).
+- Decode times. Let `q[0..K)` be the tags in ascending order. The access unit at decode position
+  `i` gets `decode_time = q[i] - decode_delay`. The stream's reorder depth is at most
+  `MAX_NUM_REORDER_PICS` (L), so `decode_delay = max_i (q[i] - q[max(0, i - L)])` makes every
+  decode time at most its tag. A caller that knows all tags in advance (a timestamp pass) computes
+  this value before the first frame and writes the edit-list shift from it; a constant frame rate
+  gives `L` frame durations. The encoder checks `decode_time <= tag` for every unit and returns
+  `InvalidInput` if a later gap breaks it. The CPB and access-unit size checks of section 7 use
+  the same decode times. Decode times strictly increase because the tags do. A tag above
+  `i64::MAX`, or a decode time outside `i64`, is `InvalidInput` (checked arithmetic).
+- `force_idr` closes the open mini-GOP: every frame pushed before it is coded before it
+  (section 6). A caller forces an IDR at each fragment start and where a persisting SEI message
+  changes.
+- `Sei` items are written as prefix SEI NAL units (type 39) before the slices of that access unit,
+  one message per item, in the given order. Allowed payload types: 5 (user data unregistered),
+  136 (time code), 137 (mastering display colour volume), 144 (content light level), 147
+  (alternative transfer characteristics), 148 (ambient viewing environment). Any other type is
+  `InvalidInput`. The bytes are not interpreted, apart from the fixed sizes of 137 (24) and 144
+  (4).
+- The NAL writer keeps a slot for NAL units after the slices of an access unit (a later task adds
+  a pass-in of Dolby Vision RPUs as NAL type 62, emulation prevention applied).
+- Errors: the decoder's `Error`, plus three variants: `InvalidInput(&'static str)` (sizes, bit
+  depth, a sample above `(1 << bit_depth) - 1`, a short plane, a stride below width, quality above
+  100, a tag order, gap or decode delay as above, a disallowed SEI type, SEI bytes above
+  `max_metadata`, an `rpu` before its task), `LevelLimit` (no level up to
+  `max_level_idc` fits), `RateCap` (a picture breaks the level's CPB or access-unit limit at QP
+  51). `Error` is `#[non_exhaustive]`, so callers that match it do not break.
+- The decoder's public API and the default `Options` behaviour do not change (other crates pin
+  them).
+- `Limits` is the decoder's struct. `max_alloc` is the peak of the encoder over its life (DPB,
+  look-ahead frames, per-thread scratch, the access units not pulled yet). `max_threads` caps the
+  threads of every `push` and `flush`. `max_metadata` caps the SEI bytes of one frame (payloads
+  plus `size_of::<Sei>()` per item); above it is `InvalidInput`, never a silent drop, so no HDR
+  message is lost.
+- A test-only entry point `hevc::fuzzing::encode_debug` (feature `fuzzing`) also returns the
+  encoder's reconstruction of every picture, for the round-trip tests and the oracle job.
+
+## 4. Encoder structure
+
+```
+push(frame) --> input checks --> look-ahead queue (mini-GOP, section 6)
+   per picture in coding order:
+     pass 1, CTU rows (WPP: row r may start when row r-1 is 2 CTUs ahead):
+        per 64x64 CTU: CU quadtree (RD) --> per CU:
+            intra: luma mode search --> TU split --> quantize (RDOQ-light) --> recon (decoder code)
+                   chroma mode search --> same
+            inter: merge / skip candidates, AMVP + motion search --> inter TU tree --> same
+        decisions stored in the decoder's Frame (grids, MVs, QP) + per-CTU syntax records
+     picture filters: deblock (decoder code) --> SAO decision per CTB --> SAO (decoder code)
+     pass 2, CTU rows: write the stored decisions with CABAC (WPP substreams, entry points)
+     assemble the access unit: prefix SEI, slice NAL units (VPS/SPS/PPS only in hvcC)
+     rate check on the exact bytes: CPB and access-unit size (section 7);
+        on a fail, pass 1, filters and pass 2 again at a higher QP
+```
+
+Two passes, as in av1-rs: the SAO syntax is inside each CTU's data, but the SAO decision needs the
+deblocked picture, and deblocking needs the whole picture's decisions. Pass 2 makes no decision.
+Pass 1 estimates rates with its own CABAC context states (the same initial states and the same
+update rule); only pass 2's states reach the bitstream.
+
+Modules (`src/enc/`):
+
+| Module | Content |
+|---|---|
+| `mod.rs` | module root, re-exports |
+| `api.rs` | `Encoder`, `EncodeOptions`, `Image`, `FrameIn`, `AccessUnit`, input checks, the quality-to-QP map |
+| `bitwriter.rs` | u(n), ue(v), se(v), rbsp trailing bits, byte alignment |
+| `nal.rs` | NAL header, emulation prevention, 4-byte length framing, access-unit assembly |
+| `ps.rs` | VPS, SPS (with VUI), PPS writers; `hvcC` builder |
+| `slice.rs` | slice segment header writer, entry points |
+| `sei.rs` | prefix SEI NAL units from the caller's items |
+| `cabac.rs` | CABAC encoder engine (low, range, outstanding bits), bypass, terminate; the shared `Ctx` update |
+| `cost.rs` | bin costs from the context state, in 1/256 bit |
+| `fdct.rs` | forward DCT 4..32 and DST 4x4 (integer, the transpose of the spec's inverse) |
+| `quant.rs` | dead-zone quantization, RDOQ-light |
+| `residual.rs` | `residual_coding()` writer (inverse of `crate::residual`) and its rate |
+| `rdo.rs` | lambda from QP, RD cost in integers, SATD |
+| `intra.rs` | luma and chroma mode search, MPM coding cost |
+| `cu.rs` | CU quadtree, TU tree, the CTU loop of pass 1 |
+| `inter.rs` | merge and skip choice, AMVP, motion search |
+| `filters.rs` | SAO decision (band and edge offsets per CTB, merge left and up) |
+| `rate.rs` | QP per picture, CPB model, access-unit size check, re-encode |
+| `level.rs` | level table and `choose_level` |
+| `gop.rs` | mini-GOP, RPS, reference lists, POC |
+| `write.rs` | pass 2: CTU syntax writer |
+
+Outside `src/enc/`, task E1 moves the deblocking bS derivation and the per-CU grid writes out of
+`ctu.rs` into functions that the decoder and the encoder both call (no behaviour change; the
+parity jobs prove it).
+
+## 5. Decisions
+
+- **Integer decisions.** Distortion (SSE) and rate are integers; lambda is a fixed-point integer
+  from a table by QP. No floats in any decision. Every thread count, SIMD tier and CPU gives the
+  same bytes.
+- **Coding tools in v1:**
+  - CTB 64x64, minimum CB 8x8, TU 4x4 to 32x32. `max_transform_hierarchy_depth_intra` and
+    `_inter` are 2 in the SPS for every preset; `Default` and `Fast` search depth 1 only.
+  - SAO and deblocking are on in the SPS and PPS from E4 (E4 writes every SAO type 0, the
+    filters run in the recon); `amp_enabled_flag` 0.
+  - Intra: all 35 luma modes, the 5 chroma modes, strong intra smoothing on.
+  - Inter (E10 onward): 2Nx2N, 2NxN and Nx2N partitions (AMP off), merge with 5 candidates,
+    AMVP, quarter-sample MVs, TMVP on, bi-prediction in B slices, `log2_parallel_merge_level` 2.
+  - Deblocking on with offsets 0; SAO on, decided per CTB.
+  - One slice per picture. `entropy_coding_sync_enabled_flag` 1 from E13 (before E13: 0).
+  - `sign_data_hiding_enabled_flag` 0, transform skip off, `cu_qp_delta_enabled_flag` 0 (one
+    QP per picture), no scaling lists, no weighted prediction, no long-term pictures, no
+    tiles, `constrained_intra_pred_flag` 0. Each is a later option only if the quality or
+    speed gate shows that it pays.
+- **Bin costs.** The cost of a bin from a context state is a 128-entry table (64 states x MPS or
+  LPS) of `-log2(p)` in 1/256 bit, built at compile time by a `const fn` from the spec's
+  `rangeTabLps`. Bypass bins cost 256.
+- **Lambda.** From QP by the usual intra and inter weights (`lambda = c * 2^((QP - 12) / 3)`),
+  stored as a fixed-point table per slice type; chroma SSE weighted by the luma/chroma QP gap.
+  E9 tunes the constants against the quality gate.
+- **Mode search (intra, `Default`).** SATD (Hadamard 4x4 / 8x8) of a coarse set of luma modes,
+  refined around the best; the 3 most probable modes always join the shortlist; full RD on a
+  shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,
+  `Fast` narrows it.
+- **RDOQ-light.** A backward walk over the scan from the last nonzero level: at each position the
+  cheapest of the nearest level, the level below it and 0 (for small levels), with the bin costs
+  of the context state; then each nonzero position, and the all-zero block, tried as a new last
+  position. No full trellis. A guard keeps the plain dead-zone levels when they are cheaper.
+- **Motion search (E11).** Start points: the AMVP and merge candidates and the zero MV. Integer
+  diamond search (range 64 at `Default`), then half- and quarter-sample refinement by SATD of the
+  decoder's own interpolation. Every MV is clipped so that the reference block lies within the
+  picture plus a margin of 64 + 8 samples. The decoder pads beyond that anyway; the clip keeps
+  the stream away from extreme MVs that we cannot test on every player.
+- **Quality knob.** `quality` maps to the picture QP by a piecewise linear table per bit depth.
+  The default value 85 maps to the highest QP whose SSIMULACRA2 p5 on the intra corpus is at least
+  80 (set in E9). B pictures use QP offsets by hierarchy level (section 6).
+- **Speed presets.** `Slow`, `Default`, `Fast` change search depth only (CU depth, modes tried,
+  search range, TU depth), never the coding tools in the SPS/PPS, so every preset gives the same
+  parameter sets for the same input size and options.
+- **Threads.** `std::thread::scope`, one scope per `push` or `flush`, no pool. From E13, WPP rows in pass 1
+  and pass 2; deblocking and SAO in the decoder's CTB-row bands. Decisions never depend on
+  scheduling: a row's decisions read only the rows above and the WPP context save of row r-1 after
+  its second CTU, which are the same for every thread count. Up to 8 threads (more give no gain at
+  1080p with 17 CTU rows).
+- **Row ownership (E13a).** The shared recon functions take `&mut Frame` for the whole picture,
+  and the crate has no `unsafe` outside SIMD, so two row threads cannot write one `Frame`. E13a
+  (shared code, its own short design section in this file before code) gives each CTU row a
+  mutable view of its own band of planes and grids (`split_at_mut`) and a read-only view of the
+  finished samples and grid lines above it that intra prediction, MPM, merge and AMVP read
+  (published per CTU with a progress counter). Decoder output stays bit-identical, with the E1
+  A/B rule. Until E13, pass 1 and pass 2 are single-threaded (one CABAC stream per slice);
+  deblocking and SAO are parallel already (the decoder's row bands).
+  If E13a cannot meet the A/B rule, the fallback is parallel pictures (the unreferenced B
+  pictures of a mini-GOP, and pass 2 of one picture beside pass 1 of the next); the speed
+  numbers then go to review before the targets change.
+
+## 6. Pictures, GOP and reference structure
+
+- **IDR only, `IDR_N_LP`.** Every IRAP is nal_unit_type 20. No CRA, BLA, `IDR_W_RADL`, RADL or
+  RASL. At each IDR, every frame before it in presentation order is coded before it (closed GOP).
+  So each IDR is a SAP of type 1, and an IDR starts a new coded video sequence.
+- **NAL unit types.** VCL types are only 20 (IDR), 1 (`TRAIL_R`) and 0 (`TRAIL_N`, the
+  unreferenced B pictures). TemporalId is 0 everywhere (one sub-layer).
+- **Mini-GOP (E10).** Up to 4 frames: the 4th is a P picture, the 2nd a B picture used as a
+  reference, the 1st and 3rd unreferenced B pictures. Coding order 4, 2, 1, 3. An IDR is never
+  the anchor of a mini-GOP: when `force_idr` arrives (or the stream ends) with `k < 4` frames
+  waiting, those `k` frames are coded first as a short mini-GOP (k = 1: P; k = 2: P at 2, then
+  B at 1, unreferenced;
+  k = 3: P at 3, then B at 1 and B at 2, both unreferenced), using only earlier pictures
+  and the short mini-GOP's own anchor, and the IDR is coded after them. So no picture is a
+  leading picture of an IDR, and no B picture refers across an IDR.
+- **Fixed depths for the whole stream.** `sps_max_num_reorder_pics` = 2,
+  `sps_max_dec_pic_buffering_minus1` = 4 (5 pictures, at most 2 references per list), the same
+  for every speed and for `intra_only` (where 0 reorder would also be valid; one fixed value keeps
+  the caller's edit-list delta one number). `sps_max_latency_increase_plus1` = 0.
+- **References.** P pictures: L0 = the 2 previous anchors (P or IDR). B pictures: L0 = the
+  nearest earlier anchor and the earlier reference B if any, L1 = the nearest later anchor. A
+  list holds only pictures that exist: after an IDR, P has one reference until a second anchor
+  exists. RPS: the SPS holds the steady-state sets (one per position in a full mini-GOP, with
+  the pictures kept for later pictures marked as not used by the current one); every other
+  picture (the first after an IDR, short mini-GOPs) codes its own set in the slice header
+  (`short_term_ref_pic_set_sps_flag` 0), and `num_ref_idx_active_override_flag` sets the list
+  sizes per slice. H.265 8.3.2 allows no missing entry in `RefPicSetStCurrBefore` or
+  `StCurrAfter`; a test checks every RPS the encoder writes against the DPB it holds.
+- **QP.** IDR and P: the base QP. B used as a reference: base + 1. Unreferenced B: base + 2.
+  Tuned in E14 against the inter quality gate.
+
+## 7. Levels and the bitrate cap
+
+`choose_level` checks the size against `Limits` first, then walks the Main-tier levels from 1 up
+and returns the first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
+width and height rounded up to multiples of 8, `ts` the timescale and `g_min` the smallest gap in
+ticks:
+
+- `W8*H8 <= MaxLumaPs`, `W8^2 <= 8*MaxLumaPs`, `H8^2 <= 8*MaxLumaPs`.
+- With `g_min`: `W8*H8*ts <= MaxLumaSr*g_min` and `300*g_min >= ts` (the minimum interval
+  `fR` = 1/300 s between pictures, H.265 A.4.2).
+- `sps_max_dec_pic_buffering_minus1 + 1 <= MaxDpbSize` (A.4.1); at levels 5 and up `CtbSizeY` is
+  32 or 64 (it is always 64 here).
+
+A level above `max_level_idc` (default 153, level 5.1) is `LevelLimit`. The tables are H.265 V9
+(09/2023) A.8 to A.10; the code cites them. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3; 1920x1080
+at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
+
+The bitrate cap (E12) applies to every access unit, at the chosen level:
+
+- **CPB.** A leaky bucket (Annex C, VBR, largest initial removal delay): with `BitRate =
+  MaxBR * 1000` and `CpbSize = MaxCPB * 1000` (the VCL factors for Main and Main 10), for every
+  pair `m <= n` of access units in decode order, `8 * bytes(m..=n) <= BitRate * (t(n) - t(m)) / ts
+  + CpbSize`, where `t` is `AccessUnit::decode_time` (section 3). The encoder keeps the state
+  in O(1): the excess `E(n) = 8 * bytes(n) + max(0, E(n-1) - BitRate * (t(n) - t(n-1)) / ts)`
+  must stay at most `CpbSize`. The decoder's CPB fullness is `CpbSize - E(n)`.
+- **Access-unit size (A.4.2).** For unit `n > 0`: `bytes(n) <= FormatCapabilityFactor *
+  MaxLumaSr * (t(n) - t(n-1)) / ts / MinCr`; for unit 0: `bytes(0) <= FormatCapabilityFactor *
+  Max(PicSizeInSamplesY, MaxLumaSr / 300) / MinCr`. `FormatCapabilityFactor` is 1.5 (Main) or
+  1.875 (Main 10), `MinCr` is `MinCrBase` of the level.
+- **Bytes counted.** Whole access units (every NAL unit with its 4-byte length), which is
+  conservative.
+- **Re-encode.** The check runs on the exact access-unit bytes after pass 2. If a picture breaks
+  either rule, pass 1, the filters and pass 2 run again at QP + 3, then + 6, up to QP 51. A
+  picture that still breaks a rule at QP 51 is `Error::RateCap`. A picture is never emitted
+  before it passes, and it is re-encoded before any later picture uses it as a reference.
+- **Pressure.** When the excess `E(n)` is above half of `CpbSize` after a picture (the decoder's
+  CPB less than half full), the base QP of the next mini-GOP rises by 1 (up to + 6); it falls
+  back by 1 per mini-GOP while `E(n)` is below a quarter of `CpbSize`. This is the only rate
+  control: constant quality, with the cap as a ceiling.
+- **Look-ahead.** `t(n)` needs the tag at decode position `n`, which is known once `n + 1`
+  frames are pushed. The encoder holds at most one mini-GOP (4 frames), so every `t(n)` is known
+  when its picture is checked.
+- **Levels from E4.** `choose_level`, `level_idc` and `LevelLimit` work from E4 (the size and
+  rate rules above); E12 adds the CPB and access-unit size checks and `RateCap`.
+
+## 8. Apple and container constraints (from the first output)
+
+The output is meant for an `hvc1` sample entry in an MP4 track, decoded by Apple's AVFoundation
+and by browsers. These hold from task E4 and are tested in this crate:
+
+- Profile, tier, level: `general_profile_idc` 1 (Main) or 2 (Main 10); compatibility flags 1 and
+  2 set for Main, flag 2 for Main 10; Main tier; `general_progressive_source_flag` 1,
+  `general_interlaced_source_flag` 0, `general_non_packed_constraint_flag` 0,
+  `general_frame_only_constraint_flag` 1; the level of section 7.
+- One layer and one sub-layer: `vps_max_layers_minus1` 0, `vps_max_sub_layers_minus1` 0,
+  `sps_temporal_id_nesting_flag` 1, `nuh_layer_id` 0 and TemporalId 0 everywhere.
+- Parameter sets: one VPS, one SPS, one PPS (id 0 each), sent only in the `hvcC` arrays with
+  `array_completeness` 1; never in the samples. Every IDR reuses them (the SPS does not change
+  inside a stream).
+- `hvcC` (ISO/IEC 14496-15 8.3.3): `configurationVersion` 1; bytes 1 to 12 equal the SPS
+  `profile_tier_level`; `min_spatial_segmentation_idc` 0 and `parallelismType` 0 always (the
+  SPS has no `bitstream_restriction`, so its `min_spatial_segmentation_idc` is 0, and
+  14496-15 gives `parallelismType` a meaning only above 0); `chromaFormat` 1; bit depths from the SPS; `avgFrameRate` 0; `constantFrameRate` 0;
+  `numTemporalLayers` 1; `temporalIdNested` 1; `lengthSizeMinusOne` 3; arrays VPS, SPS, PPS in
+  that order.
+- VUI: `colour_description_present_flag` 1 with the caller's primaries, transfer and matrix,
+  `video_full_range_flag`, `chroma_loc_info_present_flag` when the caller gives a location,
+  `field_seq_flag` 0, no timing or HRD information, no default display window.
+- Size: the coded size is the input rounded up to multiples of 8, with a conformance window for
+  the rest (odd sizes are `InvalidInput`: 4:2:0 crops in steps of 2).
+- No SEI type outside section 3's list; no decoded picture hash SEI; no access unit delimiter,
+  end of sequence or end of bitstream NAL units; no filler data.
+- WPP only, never tiles (Main allows either, but not both in version 1 streams, and some
+  decoders handle tiles poorly).
+- Open, for the AVFoundation job that comes with the MP4 writer work: whether every level up to
+  5.1 decodes on the runner, whether a WPP stream with `parallelismType` 0 decodes as fast, and the sync and `sdtp` sample
+  flags that the writer derives from `AccessUnit::idr`, `intra` and `referenced`.
+
+## 9. Verification
+
+- **Unit round trips.** Bit writer against `BitReader`; VPS/SPS/PPS and slice headers against the
+  decoder's parsers; the CABAC encoder against the decoder's `Cabac` on pseudo-random bins and
+  contexts; forward against inverse transform (error bound per size).
+- **Stream round trip** (`tests/encode.rs`, feature `fuzzing`): every encoded stream decodes in
+  this crate to the encoder's reconstruction, sample for sample, at every speed, 8 and 10 bit, odd
+  CTU fractions (sizes that are not multiples of 64 or of 8 before padding), 1 and several threads.
+- **Same bytes.** A hash of the output for fixed inputs, equal for every `max_threads` and both
+  SIMD tiers, on x86_64 and aarch64.
+- **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` writes each
+  synthetic input's Annex B stream and reconstruction; libde265 `dec265` and ffmpeg decode each
+  stream; each output is compared byte for byte with the reconstruction. A minimum file count
+  fails the job if inputs go missing. From E11, stress streams: MVs at and past the picture edges
+  (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
+- **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
+  in samples; `hvcC` parsed back by `probe_hvcc` with its profile bytes equal to the SPS; no
+  parameter set in any access unit; one IDR at each `force_idr`; every picture after an IDR in
+  decode order has a POC above 0.
+- **Rate checks** (E12, in tests): an independent CPB and access-unit size run over the emitted
+  units, written separately from `rate.rs`, passes on every stream; a synthetic noise stream at
+  quality 100 must raise the QP or return `RateCap`, never break the cap.
+- **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
+  at 1, 2 and 4 threads; cancel per CTU row returns `Cancelled`.
+- **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
+  (round trip and no panic); one differential target per new SIMD kernel (tier against scalar).
+
+## 10. Quality gate
+
+- **Intra (E9).** The av1-rs corpus (Wikimedia Commons photographs, CC0 or public domain only,
+  each line with its licence and page, sha256-checked), cropped to the central 512x512,
+  converted to 4:2:0 Y'CbCr, encoded at a quality sweep plus the default, decoded by ffmpeg,
+  converted back to RGB, scored by libjxl `ssimulacra2`. Bar: SSIMULACRA2 p5 >= 80 at the default
+  quality, 8 bit and 10 bit. x265 (`--preset medium`, all-intra, a CRF sweep) runs beside it for
+  bytes at equal score, as information only.
+- **Inter (E14).** Openly licensed clips (Blender open movies, CC BY, attribution in the README;
+  synthetic ffmpeg sources) at 1080p and 640x360, 8 and 10 bit, at the default quality. Per frame
+  against the source: SSIMULACRA2 minimum >= 60 and 1st percentile >= 70; mean reported; bytes
+  against x265 `--preset medium` at equal mean score as information.
+- A PR that changes an encoder decision runs the quality job on its branch and puts the numbers
+  in its description.
+
+## 11. Speed
+
+- **Targets.** For one minute of 1080p30 10-bit (1800 frames) at `Speed::Default` on
+  GitHub-hosted `ubuntu-24.04` (x86_64): interim 40 min at 1 thread and 12 min at 4 threads,
+  final 10 min and 3 min. Reported from E6 (intra: seconds per 1080p picture, no bar before E9;
+  inter from E10: minutes per minute of video, extrapolated from a 10 s clip).
+- **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
+  `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
+  encoded in alternating order, median ratio and both byte counts in the job summary. The runner
+  CPU model is recorded.
+- **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
+  (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
+  only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
+
+## 12. Implementation plan
+
+Global rules for every task:
+
+- One task is one PR on a branch `enc-<topic>-<4 hex>`, squash-merged when CI is green and an
+  independent review found nothing open. `git branch --show-current` before every commit.
+- No local builds: CI is the only runner. Locally only edit, `cargo fmt`,
+  `cargo generate-lockfile`, git and gh.
+- No new `[dependencies]` entry. The reconstruction never re-implements a decoder process.
+- A module whose items only tests use until a later task carries `#![allow(dead_code)]`; the task
+  that gives it a caller removes the allow. E15 checks that none is left.
+- Encoder integration tests and `examples/encx.rs` need the `fuzzing` feature; E4 adds the
+  feature and the test step (both SIMD tiers) to the CI `test` and `arm64` steps.
+
+| Task | Content | Size |
+|---|---|---|
+| E0 | This note; README patent line made neutral | S |
+| E1 | Shared code: bS derivation and per-CU grid writes out of `ctu.rs` | M |
+| E2 | Bit writer, NAL writer, VPS/SPS/PPS/slice header/SEI writers, `hvcC` | M |
+| E3 | CABAC encoder engine and bin costs | S |
+| E4 | First valid IDR (DC, no residual), the public API, limits, cancel | M |
+| E5 | Forward transforms, quantization, `residual_coding` writer | M |
+| E6 | Oracle job (libde265, ffmpeg) and the bench job | S |
+| E7 | Intra RD: modes, CU and TU split, RDOQ-light, speeds | L |
+| E8 | Deblocking and SAO decisions, Main 10, two-pass writer | M |
+| E9 | Intra quality gate and the default quality | M |
+| E10 | Inter structure: mini-GOP, RPS, DPB, POC, P and B slices (merge-only) | L |
+| E11 | Motion search, merge/skip/AMVP choice, inter TU tree, TMVP, stress streams | L |
+| E12 | Bitrate cap: CPB, access-unit size, re-encode, `RateCap` | M |
+| E13a | Shared code: per-row views of `Frame` for parallel pass 1 | M |
+| E13 | WPP threads, same bytes for every thread count | M |
+| E14 | Inter quality gate, B-picture QP offsets, 1080p30 bench | M |
+| E15 | Fuzz targets, docs (limits, threading, safety, parity, benchmarks) | S |
+| later | Dolby Vision RPU pass-in (NAL 62 after the slices) | S |
+
+### E0 Design note
+
+- `docs/encoder.md` (this file). README: the patent line says only that HEVC is covered by patent
+  pools and that users must check the licensing that applies to them; a link to this file.
+
+### E1 Shared code, no behaviour change
+
+- Move the bS computation (transform and prediction block edges, intra, coefficients, MV and
+  reference differences) and the per-CU writes into the `Frame` grids (`qp_y`, `intra_mode`,
+  `pred`, `mv`, `ct_depth`, `edge_v`, `edge_h`) from `ctu.rs` into functions in `frame.rs` /
+  `deblock.rs` that take a CU, TU or PU description, with `cu_edge_flags` (filterEdgeFlag).
+- Make callable (`pub(crate)`, moved out of function bodies where they are inline): `qp_c`
+  (Table 8-10, the chroma QP of `TuParams`), `chroma_pred_mode` (8.4.3), the MPM list derivation
+  (now inline in `intra_modes`), the scan tables and the ctxInc helpers of `residual.rs`.
+- The decoder calls them. Output is bit-identical: the `parity`, `parity-arm64` and `test` jobs
+  green. Decode A/B in the PR: no regression above 1% on x86_64 and arm64, at 1 and 4 threads.
+
+### E2 Writers
+
+- `bitwriter.rs`, `nal.rs`, `ps.rs`, `slice.rs`, `sei.rs`. The SPS writer takes its own small
+  config struct (the encoder's fixed tools of section 5) rather than the parser's `Sps`, which
+  drops fields.
+- Tests: every written VPS/SPS/PPS and slice header parses back with the decoder's parsers to the
+  intended values; emulation prevention on all byte patterns `00 00 0x`; `hvcC` parses with
+  `probe_hvcc` and bytes 1 to 12 equal the SPS `profile_tier_level`.
+
+### E3 CABAC encoder
+
+- `cabac.rs` (engine per H.265 9.3.4.3 inverse: `low`, `range`, outstanding bits, `put_bit`,
+  terminate and flush), `cost.rs` (the const-built cost table).
+- In the decoder's `cabac.rs`: `Ctx::update` (now test-only), `mps`, `lps_range` and
+  `RANGE_TAB_LPS` become `pub(crate)` for the encoder. The existing test-only encoder there is
+  replaced by the new engine. This touches the decode hot path: the PR carries the decode A/B
+  of E1 (no regression above 1%), with the parity jobs green.
+- Tests: 10^5 pseudo-random bins over many contexts, bypass runs and terminates, decoded by the
+  decoder's `Cabac` to the same bins; the cost table equals `-log2` of the state probability within
+  1/256 bit.
+
+### E4 First valid IDR and the API
+
+- The whole API of section 3 with `intra_only` only: every CU 64x64 (split at the picture edge),
+  DC luma and DM chroma, `rqt_root`/cbf 0, SAO type 0 in every CTB, deblocking on (the recon
+  runs the decoder's filters). `Active` is built by parsing the encoder's own SPS and PPS with
+  the decoder's `parse_sps`, `parse_pps` and `activate`, so the recon sees exactly what a
+  decoder sees.
+- `level.rs`: `choose_level` with the size and rate rules of section 7, `LevelLimit`, the level
+  in the SPS and `hvcC`; the decode-time and gap checks of section 3.
+- `hevc::fuzzing::encode_debug`; `tests/encode.rs` with `round_trip_odd_sizes`,
+  `invalid_input_is_an_error`, `limits_checked_before_alloc`, `cancel_returns_cancelled`,
+  `threads_same_bytes`.
+
+### E5 Residual
+
+- `fdct.rs` (DCT 4..32, DST 4x4, scalar; SIMD later with an A/B), `quant.rs` (dead-zone),
+  `residual.rs` (last position, sub-block flags, significance, greater1/greater2, remaining
+  levels with Rice parameter, signs; sign hiding off).
+- Recon through `transform::reconstruct`. Tests: round trip on noise images at QP 0, 22, 37, 51.
+
+### E6 Oracle and bench jobs
+
+- `.github/ci/Dockerfile` stages for `dec265` and ffmpeg (already present for the parity job) and
+  x265 for later comparisons; `tests/parity/enc-oracle.sh`; `examples/encx.rs`;
+  `.github/workflows/enc-bench.yml` and `tests/parity/bench.sh enc` (A/B as section 11).
+
+### E7 Intra RD
+
+- `rdo.rs`, `intra.rs`, `cu.rs`: CU quadtree 64 to 8, TU split, the mode search and RDOQ-light of
+  section 5; `Slow` and `Fast`.
+- Tests: RD cost falls against E5 on the synthetic set; round trips at every speed.
+
+### E8 Filters and Main 10
+
+- Deblocking on (decoder code over the encoder's grids); `filters.rs` SAO decision (band offset
+  and the 4 edge classes, merge left and up, RD); the two-pass writer `write.rs`; 10-bit inputs
+  through the whole path.
+
+### E9 Intra quality gate
+
+- `tests/parity/enc-quality.sh`, `examples/encq.rs`, the corpus list with licences. Sets the
+  quality-to-QP table and its default. The README gets the encoder quick start.
+- Done: p5 >= 80 at the default, 8 and 10 bit, in the job summary. The intra part ends here: the
+  API can give an all-intra HEVC track.
+
+### E10 Inter structure
+
+- `gop.rs`: mini-GOP of section 6, `force_idr`, RPS in the SPS, POC, reference lists through the
+  decoder's `refs.rs`, slice header inter fields, `TRAIL_R` / `TRAIL_N`, the DPB. CUs in P and B
+  pictures: intra or merge (candidate 0 only) for now; `intra_only: false` becomes the default.
+- Tests: round trips with forced IDRs at every mini-GOP position; reorder never above 2; decode
+  order and tags as section 3.
+
+### E11 Inter search
+
+- `inter.rs`: merge and skip RD over all candidates (the decoder's `mv.rs` derivation), AMVP and
+  the motion search of section 5, 2NxN and Nx2N, inter TU tree, TMVP; the stress streams of
+  section 9 in the oracle job.
+
+### E12 The cap
+
+- `rate.rs`: the CPB and access-unit size checks of section 7 on the exact bytes, re-encode,
+  pressure, `RateCap`; the independent checker in the tests.
+
+### E13a Row views (shared code)
+
+- A short design section in this file first (sent for review before code), then the change of
+  section 5 "Row ownership". Decoder output bit-identical (parity jobs green), decode A/B with
+  no regression above 1% on x86_64 and arm64 at 1 and 4 threads.
+
+### E13 WPP
+
+- `entropy_coding_sync_enabled_flag` 1, the 2-CTU lag in pass 1 over the E13a row views,
+  per-row substreams and entry points in pass 2. `hvcC` keeps `parallelismType` 0
+  (section 8). Tests: the same bytes at 1, 2, 3, 4 and 8 threads.
+
+### E14 Inter quality and speed
+
+- The inter quality job of section 10; B-picture QP offsets tuned; the 1080p30 bench in
+  `enc-bench.yml` with the section 11 numbers in the PR.
+
+### E15 Fuzz and docs
+
+- `tests/fuzz/fuzz_targets/encode.rs`; the SIMD kernel targets; `docs/limits.md`,
+  `docs/threading.md`, `docs/safety.md`, `docs/parity.md`, `docs/benchmarks.md` sections for the
+  encoder; no `#![allow(dead_code)]` left in `src/enc`.
+
+### Later: Dolby Vision RPU pass-in
+
+- `FrameIn::rpu` (in the API since E4, `InvalidInput` when set before this task) is written by `nal.rs` as NAL type 62 after the slices, with emulation
+  prevention. No API change.
