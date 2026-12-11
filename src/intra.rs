@@ -108,6 +108,7 @@ fn predict_with(
 
 /// `predict` on an explicit tier.
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn predict_in(
     tier: Tier,
     s: &mut Scratch,
