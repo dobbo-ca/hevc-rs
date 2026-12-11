@@ -543,7 +543,7 @@ fn only_strict_refuses(what: &str, s: &[u8], l: &Limits, pictures: usize) {
     }
 }
 
-/// D.2.20: two hashes of one kind with different values on one picture.
+/// H.265 (12/2016) D.2.20: two hashes of one kind with different values on one picture.
 #[test]
 fn strict_refuses_two_hashes_that_differ() {
     let pic = common::stream(&spec(64, 64, 1));
@@ -583,7 +583,7 @@ fn strict_refuses_a_hash_of_a_wrong_length() {
     }
 }
 
-/// D.3.20: hash_type above 2 is reserved.
+/// H.265 (12/2016) D.3.20: hash_type above 2 is reserved.
 #[test]
 fn strict_refuses_a_reserved_hash_type() {
     let pic = common::stream(&spec(64, 64, 1));

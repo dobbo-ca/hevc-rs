@@ -666,7 +666,7 @@ Implemented:
   caller copying the messages never loses the ones after it without knowing. Without it, it is
   not an error (the photo paths stay lenient; the decoded picture hash is optional).
 - `Options::strict_sei` with `metadata` also refuses, with the same error, a decoded picture hash
-  (132 in a suffix SEI) that a check could not use: a reserved hash_type (D.3.20), a payload that
+  (132 in a suffix SEI) that a check could not use: a reserved hash_type (H.265 12/2016, D.3.20), a payload that
   is not one value per plane, a second hash of one hash_type with other values on the picture, a
   hash with no picture (before the first slice of a call, or after an end of sequence), and a hash
   that `max_metadata` would drop. Valid: several hash_types on one picture and repeats (D.3.1
