@@ -1,6 +1,7 @@
 # Benchmarks
 
-Information only: there is no speed bar and no CI gate. Nothing is run locally.
+There is no speed bar and no CI gate here. The merge rule for changes to a hot path is in section 11 of
+[encoder.md](encoder.md). Nothing is run locally.
 
 `examples/bench.rs`: `bench [--threads N] <stream>` decodes one Annex B file once and exits 0
 when it yields a picture (`bench --tier` prints the SIMD tier). `tests/parity/bench.sh` times
@@ -27,7 +28,7 @@ an "A/B" table with one row per class (base, this, change, inputs faster); colum
 `all.tsv` / `heic.tsv` are the base time and the branch's time. The base runs right after the
 branch's build, which gives a small bias against the branch. The 1-thread jobs also count the
 instructions of both builds (callgrind, a fixed subset of the inputs) per class and per function.
-The merge rule that uses these numbers is in section 11 of [encoder.md](encoder.md).
+An input that only one of the builds decodes, or a count that fails, fails the job.
 
 `.github/workflows/profile.yml` (dispatch only) prints where hevc-rs and dec265 spend their time
 (`tests/parity/profile.sh`: perf, or callgrind when the host allows no perf events; callgrind

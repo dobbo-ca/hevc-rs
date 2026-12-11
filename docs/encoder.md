@@ -442,16 +442,15 @@ and by browsers. These hold from task E4 and are tested in this crate:
   Instruction counts decide, times are a check. All of it holds on the final head, with the
   parity jobs green:
   - Counts (callgrind, 1 thread, a fixed subset, in the A/B mode of `bench.yml`): the class totals
-    are at most +0.1%
-    against the base for the streams and for the HEIC files, on x86_64 and on arm64. A cell that
-    failed is not a pass. Above +0.1%, the per-function table shows where the work is; an
-    `#[inline(always)]` needs a count that shows the need.
+    are at most +0.1% against the base for the streams and for the HEIC files, on x86_64 and on
+    arm64. A cell that failed is not a pass. Above +0.1%, the per-function table shows where the
+    work is; an `#[inline(always)]` needs a count that shows the need.
   - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
     threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
     does not merge before a review of the per-function counts.
   - HEIC times on x86_64 are information only. With the same source on both sides they moved by
     up to 3.0% (4 threads) and 0.7% (1 thread) on the hosted runners, while the counts of the
-    same source agreed to 0.001% in the class totals (0.14% for one input).
+    same source agreed to 0.001% in the class totals (first runs, with another HEIC subset).
 
 ## 12. Implementation plan
 

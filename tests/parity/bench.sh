@@ -64,6 +64,12 @@ class() {
   esac
 }
 
+# A/B mode: an input that only one of the two builds decodes fails the job, since the loops below
+# skip an input when any tool fails on it.
+agree() {
+  [ "$2" = "$3" ] || { echo "one build only: $1 (this $2, base $3)" >> $W/skipped; bad=1; }
+}
+
 # One line per stream: name class bytes, then the times in ns:
 #  4 dec265-1t 5 ffmpeg-1t 6 hevc-1t 7 hevc-v4-1t 8 hevc-scalar-1t 9 hevc-avx2-1t
 #  10 dec265-nt 11 ffmpeg-nt 12 hevc-nt 13 hevc-v4-nt 14 hevc-base 15 hevc, both at TH threads (A/B mode,
@@ -72,6 +78,11 @@ class() {
 for p in $W/prefix/*.bit; do
   [ -f "$p" ] || continue
   b=${p##*/}; s=${b%.bit}
+  if [ "$AB" = 1 ]; then
+    hevc-bench --threads 1 "$p" > /dev/null 2>&1; x=$?
+    hevc-bench-base --threads 1 "$p" > /dev/null 2>&1; y=$?
+    agree "$s" $x $y
+  fi
   if c1=$(best dec265 -q -t1 "$p") \
     && f1=$(best ffmpeg -v error -nostdin -threads 1 -i "$p" -f null -) \
     && r1=$(best hevc-bench --threads 1 "$p") \
@@ -101,6 +112,11 @@ if [ -f /heic.list ]; then
     i=$((i + 1)); d=$W/h/$i; mkdir -p $d/in
     cp "/heic/x/${f#./}" $d/in/
     n=$(printf '%s' "${f#./}" | sed 's#/#__#g')
+    if [ "$AB" = 1 ]; then
+      hevc-heic $d/in $d/ra > /dev/null 2>&1; x=$(ls $d/ra 2>/dev/null | grep -c '\.info$')
+      hevc-heic-base $d/in $d/rb > /dev/null 2>&1; y=$(ls $d/rb 2>/dev/null | grep -c '\.info$')
+      agree "heic:$n" $x $y
+    fi
     if c1=$(HEIC_THREADS=1 best heic-oracle $d/in $d/o) && ls $d/o | grep -q '\.info$' \
       && r1=$(HEIC_THREADS=1 best hevc-heic $d/in $d/r) && ls $d/r | grep -q '\.info$' \
       && h1=$(HEIC_THREADS=$TH bestab hevc-heic $d/in $d/r) \
@@ -123,7 +139,7 @@ fi
 # A/B mode, 1-thread cell: instructions of the same two builds under callgrind on a fixed subset of
 # the inputs that were timed above (every 10th stream, every 4th HEIC file). Almost free of runner
 # noise, so it shows whether a change adds work. valgrind hides AVX-512, so an x86_64 host runs the
-# avx2 tier here. A run that fails in either build fails the job: no input is left out silently.
+# avx2 tier here. A run that fails in either build fails the job.
 #  ic.tsv: class input base this; fn.tsv: class build instructions function (self)
 : > $W/ic.tsv; : > $W/fn.tsv
 # icount <class> <build> <cmd...>: prints the instruction count and adds the functions to fn.new.
@@ -144,7 +160,8 @@ icount() {
 icpair() {
   c=$1 in=$2 tool=$3; shift 3
   : > $W/fn.new
-  if h=$(icount "$c" this "$tool" "$@") && b=$(icount "$c" base "$tool-base" "$@"); then
+  if h=$(icount "$c" this "$tool" "$@") && b=$(icount "$c" base "$tool-base" "$@") \
+    && [ "$(cut -f2 $W/fn.new | sort -u | wc -l)" -eq 2 ]; then
     printf '%s\t%s\t%s\t%s\n' "$c" "$in" "$b" "$h" >> $W/ic.tsv
     cat $W/fn.new >> $W/fn.tsv
   else
