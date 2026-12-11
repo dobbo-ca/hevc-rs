@@ -341,8 +341,8 @@ The bitrate cap (E12) applies to every access unit, at the chosen level:
   picture that still breaks a rule at QP 51 is `Error::RateCap`. A picture is never emitted
   before it passes, and it is re-encoded before any later picture uses it as a reference.
 - **Pressure.** When the excess `E(n)` is above half of `CpbSize` after a picture (the decoder's
-  CPB less than half full), the base QP of the next mini-GOP rises by 1 (up to + 6); it falls
-  back by 1 per mini-GOP while `E(n)` is below a quarter of `CpbSize`. This is the only rate
+  CPB less than half full), the base QP of the next mini-GOP (the next picture with `intra_only`) rises by 1 (up to + 6); it falls
+  back by 1 per mini-GOP (per picture with `intra_only`) while `E(n)` is below a quarter of `CpbSize`. This is the only rate
   control: constant quality, with the cap as a ceiling.
 - **Look-ahead.** `t(n)` needs the tag at decode position `n`, which is known once `n + 1`
   frames are pushed. The encoder holds at most one mini-GOP (4 frames), so every `t(n)` is known
@@ -445,8 +445,8 @@ Global rules for every task:
 
 - One task is one PR on a branch `enc-<topic>-<4 hex>`, squash-merged when CI is green and an
   independent review found nothing open. `git branch --show-current` before every commit.
-- No local builds: CI is the only runner. Locally only edit, `cargo fmt`,
-  `cargo generate-lockfile`, git and gh.
+- No local builds: CI is the only runner. Locally only edit, git and gh; formatting is checked
+  in CI. No new dependency, so `Cargo.lock` does not change.
 - No new `[dependencies]` entry. The reconstruction never re-implements a decoder process.
 - A module whose items only tests use until a later task carries `#![allow(dead_code)]`; the task
   that gives it a caller removes the allow. E15 checks that none is left.
