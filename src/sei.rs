@@ -36,29 +36,54 @@ fn ext_number(rbsp: &[u8], pos: &mut usize) -> Option<usize> {
     }
 }
 
-/// Walks the sei_message()s of one SEI RBSP: `(payloadType, sei_payload bytes)` in order. Stops
-/// at the byte holding rbsp_stop_one_bit (the last non-zero byte), or a malformed message (the
-/// messages before it are still yielded). Never fails.
-pub(crate) fn walk(rbsp: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
-    let mut pos = 0usize;
+/// Walks the sei_message()s of one SEI RBSP (7.3.2.4, 7.3.5): `Ok((payloadType, sei_payload
+/// bytes))` in order. The RBSP (emulation prevention removed) must be one or more sei_message()s
+/// followed by exactly rbsp_trailing_bits: its last byte is 0x80 and the messages end just
+/// before it. Anything else is malformed: an empty RBSP or a last byte other than 0x80, a
+/// payloadType or payloadSize that runs past the messages or overflows, a payload that runs into
+/// the trailing byte, bytes between the last message and the trailing byte, or no message at
+/// all. A malformed RBSP ends the walk with one `Err(Error::MalformedSei)`, after the messages
+/// before the fault.
+pub(crate) fn walk(rbsp: &[u8]) -> impl Iterator<Item = Result<(u32, &[u8])>> {
+    // The messages end before the byte holding rbsp_stop_one_bit (the last non-zero byte).
     let stop = rbsp.iter().rposition(|&b| b != 0).unwrap_or(0);
+    let body = rbsp.get(..stop).unwrap_or_default();
+    let trailing_ok = rbsp.get(stop..) == Some(&[0x80][..]);
+    let mut pos = 0usize;
+    let mut done = false;
     std::iter::from_fn(move || {
-        if pos >= stop {
+        if done {
             return None;
         }
-        let ty = u32::try_from(ext_number(rbsp, &mut pos)?).ok()?;
-        let size = ext_number(rbsp, &mut pos)?;
-        let end = pos.checked_add(size).filter(|&e| e <= stop)?;
-        let payload = rbsp.get(pos..end)?;
-        pos = end;
-        Some((ty, payload))
+        if pos == body.len() {
+            done = true;
+            return if pos == 0 || !trailing_ok {
+                Some(Err(Error::MalformedSei))
+            } else {
+                None
+            };
+        }
+        let m = message(body, &mut pos);
+        done = m.is_none();
+        Some(m.ok_or(Error::MalformedSei))
     })
-    .fuse()
 }
 
-/// The decoded picture hash of the SEI RBSP, if there is a well formed one.
+/// One sei_message() of `body` at `pos` (7.3.5); None when it runs past the end or overflows.
+fn message<'a>(body: &'a [u8], pos: &mut usize) -> Option<(u32, &'a [u8])> {
+    let ty = u32::try_from(ext_number(body, pos)?).ok()?;
+    let size = ext_number(body, pos)?;
+    let end = pos.checked_add(size)?;
+    let payload = body.get(*pos..end)?;
+    *pos = end;
+    Some((ty, payload))
+}
+
+/// The decoded picture hash of the SEI RBSP, if there is a well formed one. Lenient: the hash is
+/// optional, so a malformed SEI is not an error here; the messages before the fault are searched.
 pub(crate) fn parse(rbsp: &[u8]) -> Option<PictureHash> {
     walk(rbsp)
+        .map_while(Result::ok)
         .filter(|&(ty, _)| ty == 132)
         .find_map(|(_, payload)| parse_hash(payload))
 }
@@ -413,23 +438,61 @@ mod tests {
     fn walk_yields_every_message() {
         // 137 (3 bytes), 256 (extended type, empty), 132, trailing bits.
         let v: [u8; 13] = [137, 3, 1, 2, 3, 0xFF, 0x01, 0, 132, 2, 1, 9, 0x80];
-        let all: Vec<(u32, &[u8])> = walk(&v).collect();
-        let want: [(u32, &[u8]); 3] = [(137, &[1, 2, 3][..]), (256, &[][..]), (132, &[1, 9][..])];
+        let all: Vec<Result<(u32, &[u8])>> = walk(&v).collect();
+        let want: [Result<(u32, &[u8])>; 3] = [
+            Ok((137, &[1, 2, 3][..])),
+            Ok((256, &[][..])),
+            Ok((132, &[1, 9][..])),
+        ];
         assert_eq!(all, want);
-        // A truncated message ends the walk; the ones before it are kept.
-        let v: [u8; 6] = [144, 1, 7, 137, 5, 1];
-        let all: Vec<(u32, &[u8])> = walk(&v).collect();
-        let want: [(u32, &[u8]); 1] = [(144, &[7][..])];
-        assert_eq!(all, want);
-        assert_eq!(walk(&[]).count(), 0);
-        assert_eq!(walk(&[0x80]).count(), 0);
         // A last_payload_type_byte of 0x80 (type 128) is not the trailing bits.
         let v: [u8; 4] = [128, 1, 5, 0x80];
-        let all: Vec<(u32, &[u8])> = walk(&v).collect();
-        assert_eq!(all, [(128, &[5][..])]);
+        let all: Vec<Result<(u32, &[u8])>> = walk(&v).collect();
+        assert_eq!(all, [Ok((128, &[5][..]))]);
         let v: [u8; 6] = [137, 1, 0, 128, 0, 0x80];
-        let all: Vec<(u32, &[u8])> = walk(&v).collect();
-        assert_eq!(all, [(137, &[0][..]), (128, &[][..])]);
+        let all: Vec<Result<(u32, &[u8])>> = walk(&v).collect();
+        assert_eq!(all, [Ok((137, &[0][..])), Ok((128, &[][..]))]);
+    }
+
+    #[test]
+    fn walk_reports_a_malformed_sei() {
+        let bad = Err(Error::MalformedSei);
+        // A truncated payload: the message before it is kept, then the error.
+        let v: [u8; 6] = [144, 1, 7, 137, 5, 1];
+        let all: Vec<Result<(u32, &[u8])>> = walk(&v).collect();
+        assert_eq!(all, [Ok((144, &[7][..])), bad.clone()]);
+        // The payload size runs past the trailing byte.
+        let v: [u8; 4] = [137, 5, 1, 0x80];
+        assert_eq!(walk(&v).collect::<Vec<_>>(), std::slice::from_ref(&bad));
+        // The last byte is not 0x80 (another stop bit, or a zero byte after it).
+        let v: [u8; 4] = [137, 1, 5, 0x40];
+        assert_eq!(
+            walk(&v).collect::<Vec<_>>(),
+            [Ok((137, &[5][..])), bad.clone()]
+        );
+        let v: [u8; 5] = [137, 1, 5, 0x80, 0];
+        assert_eq!(
+            walk(&v).collect::<Vec<_>>(),
+            [Ok((137, &[5][..])), bad.clone()]
+        );
+        // A stray byte between the last message and 0x80.
+        let v: [u8; 5] = [137, 1, 5, 7, 0x80];
+        assert_eq!(
+            walk(&v).collect::<Vec<_>>(),
+            [Ok((137, &[5][..])), bad.clone()]
+        );
+        // An ff-extended payloadType or payloadSize running off the end.
+        assert_eq!(
+            walk(&[0xFF, 0xFF, 0x80]).collect::<Vec<_>>(),
+            std::slice::from_ref(&bad)
+        );
+        assert_eq!(
+            walk(&[137, 0xFF, 0x80]).collect::<Vec<_>>(),
+            std::slice::from_ref(&bad)
+        );
+        // An empty RBSP, and no message at all.
+        assert_eq!(walk(&[]).collect::<Vec<_>>(), std::slice::from_ref(&bad));
+        assert_eq!(walk(&[0x80]).collect::<Vec<_>>(), [bad]);
     }
 
     #[test]

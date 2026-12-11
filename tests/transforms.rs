@@ -12,6 +12,7 @@ const APPLY: Options = Options {
     deblocking: true,
     sao: true,
     metadata: true,
+    strict_sei: false,
     check_hash: false,
     apply_transforms: true,
 };
