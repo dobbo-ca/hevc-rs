@@ -91,7 +91,10 @@ pub struct Info {
     pub chroma_format: ChromaFormat,
     pub bit_depth_luma: u8,
     pub bit_depth_chroma: u8,
+    pub profile_space: u8,     // general_profile_space
+    pub tier_flag: bool,       // general_tier_flag
     pub profile_idc: u8,       // general_profile_idc
+    pub profile_compatibility_flags: u32, // flag[j] in bit 31 - j
     pub level_idc: u8,         // general_level_idc
     pub vui: Option<Vui>,      // None when vui_parameters_present_flag = 0 (or Options::metadata false in pictures)
 }
