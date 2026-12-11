@@ -325,9 +325,9 @@ impl Coder<'_> {
 
     /// The reconstruction of one transform block (DC for Y, Cb and Cr) and its deblocking edges.
     fn transform_block(&mut self, edges: &CuEdges, x: usize, y: usize, log2: u32) -> Result<()> {
-        intra::predict(&mut self.pred, self.frame, self.act, 0, x, y, log2, 1)?;
+        intra::predict::<true>(&mut self.pred, self.frame, self.act, 0, x, y, log2, 1)?;
         for c in 1..3 {
-            intra::predict(
+            intra::predict::<true>(
                 &mut self.pred,
                 self.frame,
                 self.act,

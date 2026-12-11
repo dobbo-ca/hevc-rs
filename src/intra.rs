@@ -74,9 +74,13 @@ impl Refs {
 
 /// 8.4.4.2: predicts the `1 << log2_size` square block at (x0, y0) of component `c_idx` and
 /// writes it into the frame. `mode` is IntraPredModeY or IntraPredModeC.
+///
+/// `ENC` is true for the encoder's calls and false for the decoder's: each caller gets its own
+/// instance of `predict`, `predict_in` and `gather`, so every function of the decoder's instance
+/// has one caller and is inlined as when the decoder was the only caller (docs/encoder.md
+/// section 11).
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-pub(crate) fn predict(
+pub(crate) fn predict<const ENC: bool>(
     s: &mut Scratch,
     frame: &mut Frame,
     act: &Active,
@@ -86,7 +90,7 @@ pub(crate) fn predict(
     log2_size: u32,
     mode: u32,
 ) -> Result<()> {
-    predict_in(simd::tier(), s, frame, act, c_idx, x0, y0, log2_size, mode)
+    predict_in::<ENC>(simd::tier(), s, frame, act, c_idx, x0, y0, log2_size, mode)
 }
 
 /// `predict` on an explicit tier with its own scratch (tests run every available tier).
@@ -103,13 +107,12 @@ fn predict_with(
     mode: u32,
 ) -> Result<()> {
     let mut s = Scratch::default();
-    predict_in(tier, &mut s, frame, act, c_idx, x0, y0, log2_size, mode)
+    predict_in::<false>(tier, &mut s, frame, act, c_idx, x0, y0, log2_size, mode)
 }
 
 /// `predict` on an explicit tier.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn predict_in(
+fn predict_in<const ENC: bool>(
     tier: Tier,
     s: &mut Scratch,
     frame: &mut Frame,
@@ -133,7 +136,7 @@ fn predict_in(
         (act.sps.bit_depth_chroma, 2) // SubWidthC = SubHeightC = 2 for 4:2:0
     };
     let mut p = Refs { r: [0; MAX_REF], n };
-    gather(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
+    gather::<ENC>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
 
     let strong = act.sps.strong_intra_smoothing_enabled;
     compute_into(
@@ -284,8 +287,7 @@ fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
 /// in runs of the samples of one cell: one availability question per run, the samples of an
 /// available run copied as a slice, an unavailable run filled with its predecessor.
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn gather(
+fn gather<const ENC: bool>(
     frame: &Frame,
     act: &Active,
     c: usize,
@@ -692,7 +694,7 @@ mod tests {
         log2: u32,
         mode: u32,
     ) -> Result<()> {
-        super::predict(&mut Scratch::default(), f, act, c, x0, y0, log2, mode)
+        super::predict::<false>(&mut Scratch::default(), f, act, c, x0, y0, log2, mode)
     }
 
     /// A slice segment record of the slice starting at CtbAddrInRs `addr`.
@@ -1059,7 +1061,7 @@ mod tests {
                     for x0 in (0..w).step_by(n) {
                         let mut a = Refs { r: [0; MAX_REF], n };
                         let mut b = a.clone();
-                        gather(&f, &act, c, x0, y0, n, sub, 8, &mut a).unwrap();
+                        gather::<false>(&f, &act, c, x0, y0, n, sub, 8, &mut a).unwrap();
                         gather_per_sample(&f, &act, c, x0, y0, n, sub, 8, &mut b);
                         assert!(a.r == b.r, "c {c} n {n} at {x0},{y0}");
                     }
@@ -1140,7 +1142,7 @@ mod tests {
                 }
                 let mut a = Refs { r: [0; MAX_REF], n };
                 let mut b = a.clone();
-                gather(&f, &act, c, x0, y0, n, sub, 8, &mut a).unwrap();
+                gather::<false>(&f, &act, c, x0, y0, n, sub, 8, &mut a).unwrap();
                 gather_per_sample(&f, &act, c, x0, y0, n, sub, 8, &mut b);
                 assert!(a.r == b.r, "round {round} c {c} n {n} at {x0},{y0}");
             }

@@ -1368,7 +1368,7 @@ impl Dec<'_, '_> {
         };
         let inter = self.cu.edges.inter;
         if !inter {
-            predict(
+            predict::<false>(
                 &mut self.st.intra,
                 self.frame,
                 self.act,
