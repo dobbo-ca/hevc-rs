@@ -511,6 +511,133 @@ fn a_malformed_sei_is_an_error_only_when_strict() {
     assert_eq!(got[0].planes, want[0].planes);
 }
 
+/// A suffix SEI NAL unit with one decoded picture hash message (payloadType 132).
+fn hash_sei(payload: &[u8]) -> Vec<u8> {
+    let head = [0, 0, 0, 1, 40 << 1, 1, 132, payload.len() as u8];
+    [&head[..], payload, &[0x80]].concat()
+}
+
+/// A hash payload: `hash_type`, then `n` bytes of the value `v`.
+fn hash_of(hash_type: u8, n: usize, v: u8) -> Vec<u8> {
+    let mut p = vec![v; n + 1];
+    p[0] = hash_type;
+    p
+}
+
+/// `s` is `MalformedSei` with `strict_sei`; without it, or without the metadata, it decodes to
+/// `pictures` pictures.
+fn only_strict_refuses(what: &str, s: &[u8], l: &Limits, pictures: usize) {
+    let strict = Options {
+        strict_sei: true,
+        ..Options::default()
+    };
+    let bare = Options {
+        metadata: false,
+        ..strict
+    };
+    let got = hevc::decode(s, &strict, l, &NO).err();
+    assert_eq!(got, Some(Error::MalformedSei), "{what}");
+    for opts in [Options::default(), bare] {
+        let got = hevc::decode(s, &opts, l, &NO).unwrap();
+        assert_eq!(got.len(), pictures, "{what}");
+    }
+}
+
+/// H.265 (12/2016) D.2.20: two hashes of one kind with different values on one picture.
+#[test]
+fn strict_refuses_two_hashes_that_differ() {
+    let pic = common::stream(&spec(64, 64, 1));
+    let (a, b) = (hash_of(0, 48, 7), hash_of(0, 48, 8));
+    let s = [pic, hash_sei(&a), hash_sei(&b)].concat();
+    only_strict_refuses("two MD5", &s, &limits(1), 1);
+}
+
+/// A hash before the first slice, after an end of sequence, or alone in a push has no picture.
+#[test]
+fn strict_refuses_a_hash_without_a_picture() {
+    let pic = common::stream(&spec(64, 64, 1));
+    let sei = hash_sei(&hash_of(0, 48, 7));
+    let eos = [0, 0, 0, 1, 36 << 1, 1];
+    only_strict_refuses("first", &[&sei[..], &pic].concat(), &limits(1), 1);
+    let s = [&pic[..], &eos, &sei].concat();
+    only_strict_refuses("after an end of sequence", &s, &limits(1), 1);
+    // The same for a malformed suffix SEI: payloadType 5, payloadSize 9, one byte.
+    let cut = [0, 0, 0, 1, 40 << 1, 1, 5, 9, 1, 0x80];
+    only_strict_refuses("malformed", &[&cut[..], &pic].concat(), &limits(1), 1);
+    let strict = Options {
+        strict_sei: true,
+        ..Options::default()
+    };
+    let mut d = Decoder::new(&strict, &limits(1)).unwrap();
+    d.push(&pic, 0, &NO).unwrap();
+    assert_eq!(d.push(&sei, 1, &NO), Err(Error::MalformedSei));
+}
+
+/// A payload that is not one value per plane: a byte short, one value for three planes, four.
+#[test]
+fn strict_refuses_a_hash_of_a_wrong_length() {
+    let pic = common::stream(&spec(64, 64, 1));
+    for (t, n) in [(0, 47), (0, 16), (1, 8)] {
+        let s = [&pic[..], &hash_sei(&hash_of(t, n, 7))].concat();
+        only_strict_refuses(&format!("type {t}, {n} bytes"), &s, &limits(1), 1);
+    }
+}
+
+/// H.265 (12/2016) D.3.20: hash_type above 2 is reserved.
+#[test]
+fn strict_refuses_a_reserved_hash_type() {
+    let pic = common::stream(&spec(64, 64, 1));
+    let s = [pic, hash_sei(&hash_of(3, 48, 7))].concat();
+    only_strict_refuses("hash_type 3", &s, &limits(1), 1);
+}
+
+/// `max_metadata` drops a message without an error, but not a hash when strict.
+#[test]
+fn strict_refuses_to_drop_a_hash() {
+    let pic = common::stream(&spec(64, 64, 1));
+    let s = [pic, hash_sei(&hash_of(0, 48, 7))].concat();
+    let small = Limits {
+        max_metadata: 64,
+        ..limits(1)
+    };
+    only_strict_refuses("past max_metadata", &s, &small, 1);
+}
+
+/// What strict accepts: one hash of each kind, a repeat, the same kind on the next picture, the
+/// hash of a skipped RASL picture, and a suffix SEI in the `hvcC` record (it has no picture).
+#[test]
+fn strict_keeps_valid_hashes() {
+    let strict = Options {
+        strict_sei: true,
+        ..Options::default()
+    };
+    let two = common::stream(&spec(64, 64, 2));
+    let aus = common::access_units(&two);
+    let sei = |t, n, v| hash_sei(&hash_of(t, n, v));
+    let all = [sei(0, 48, 7), sei(1, 6, 7), sei(2, 12, 7), sei(0, 48, 7)];
+    let s = [aus[0], &all.concat(), aus[1], &sei(0, 48, 9)].concat();
+    let got = hevc::decode(&s, &strict, &limits(1), &NO).unwrap();
+    let kept: Vec<usize> = got.iter().map(|p| p.sei.len()).collect();
+    assert_eq!(kept, [4, 1]);
+    // A RASL slice (type 9) after the IDR picture is not decoded, and not even parsed.
+    let rasl = [0, 0, 0, 1, 9 << 1, 1, 0x80];
+    let s = [aus[0], &rasl, &sei(0, 48, 7)].concat();
+    let got = hevc::decode(&s, &strict, &limits(1), &NO).unwrap();
+    assert_eq!((got.len(), got[0].sei.len()), (1, 0));
+    // The record with one more array: a suffix SEI NAL unit.
+    let (hvcc, _) = common::hvc1(&two);
+    let nal = sei(0, 48, 7)[4..].to_vec();
+    let mut config = hvcc[8..].to_vec();
+    config[22] += 1;
+    config.extend_from_slice(&[0x80 | 40, 0, 1, 0, nal.len() as u8]);
+    config.extend_from_slice(&nal);
+    let samples: Vec<Vec<u8>> = aus.iter().copied().map(sample).collect();
+    let got = hevc::decode_hvcc(&config, &samples.concat(), &strict, &limits(1), &NO).unwrap();
+    assert_eq!(got.len(), 2);
+    let mut d = Decoder::with_hvcc(&config, &strict, &limits(1)).unwrap();
+    d.push(&samples[0], 0, &NO).unwrap();
+}
+
 /// `Options::uncropped` gives the whole decoded picture; the default gives its conformance
 /// window, which `Info::conformance_window` places. Both decode the same samples.
 #[test]

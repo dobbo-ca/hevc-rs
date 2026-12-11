@@ -733,7 +733,7 @@ impl Decoder {
   today), then reads the NAL units of the record (every array, in record order, as today) through
   the NAL loop of a push, so a bad parameter set in it fails the constructor. They are small
   (the record holds at most 1024 NAL units, each at most `MAX_PS_BYTES`) and take no cancel flag.
-  Only VPS, SPS, PPS and SEI NAL units (types 32..34, 39, 40) of the record are read; any other
+  Only VPS, SPS, PPS and prefix SEI NAL units (types 32..34, 39) of the record are read; any other
   type is skipped, so no picture is decoded in the constructor. A malformed SEI NAL unit of the
   record fails the constructor with `Error::MalformedSei` under `Options::strict_sei`.
   The record is not kept: reading it in the constructor means no push has to, so a first push

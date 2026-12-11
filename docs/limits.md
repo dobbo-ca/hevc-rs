@@ -10,7 +10,7 @@ Every entry point takes `&Limits` (`src/limits.rs`); there is no unlimited call.
 | `max_height` | 16384 | `Error::HeightLimit` |
 | `max_pixels` | `1 << 28` | `Error::PixelLimit` |
 | `max_pictures` | 4096 | `Error::PictureLimit` |
-| `max_metadata` | 1 MiB | no error; the SEI message is dropped |
+| `max_metadata` | 1 MiB | no error; the SEI message is dropped; with `strict_sei` a dropped picture hash is `MalformedSei` |
 
 ## Charging
 
@@ -34,7 +34,8 @@ Parameter set NAL units over 1 MiB are
 
 `max_metadata` caps the SEI bytes kept per picture: each kept message counts its payload plus
 `size_of::<SeiMessage>()`. A message that would pass the cap is dropped, with no error (later,
-smaller messages may still fit). The kept bytes are charged to `max_alloc` when the message is
+smaller messages may still fit); with `Options::strict_sei`, a decoded picture hash that would be
+dropped is `Error::MalformedSei`. The kept bytes are charged to `max_alloc` when the message is
 collected and stay booked with the output picture. `Options::metadata = false` keeps nothing.
 
 ## Size checks

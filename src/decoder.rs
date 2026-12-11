@@ -88,6 +88,12 @@ struct SeiSet {
 }
 
 impl SeiSet {
+    /// Whether one more message with `payload` stays within `max` bytes.
+    fn fits(&self, payload: &[u8], max: usize) -> bool {
+        let cost = payload.len().saturating_add(size_of::<SeiMessage>());
+        self.charged.saturating_add(cost) <= max
+    }
+
     /// Keeps one message. A message that would take the set past `max` bytes (payload plus
     /// `size_of::<SeiMessage>()`) is dropped without error.
     fn add(
@@ -99,7 +105,7 @@ impl SeiSet {
         ledger: &Ledger,
     ) -> Result<()> {
         let cost = payload.len().saturating_add(size_of::<SeiMessage>());
-        if self.charged.saturating_add(cost) > max {
+        if !self.fits(payload, max) {
             return Ok(());
         }
         ledger.reserve(cost)?;
@@ -769,6 +775,10 @@ struct Run<'a, 'p> {
     /// in `State::ready`.
     out: Option<&'a mut Vec<Picture>>,
     cur: Option<Cur<'a>>,
+    /// With `Options::strict_sei`: the decoded picture hashes of `cur` so far, one of each kind.
+    hashes: [Option<PictureHash>; 3],
+    /// The last picture was a skipped RASL picture: a suffix SEI without `cur` belongs to it.
+    skipped: bool,
     /// Pictures started so far in this call (also the `max_pictures` count).
     pictures: usize,
     pool: Pool<'a, 'p>,
@@ -810,6 +820,8 @@ impl<'a, 'p> Run<'a, 'p> {
             st,
             out,
             cur: None,
+            hashes: [None; 3],
+            skipped: false,
             pictures: 0,
             pool: Pool {
                 threads: limits.max_threads.max(1),
@@ -858,12 +870,14 @@ impl<'a, 'p> Run<'a, 'p> {
                 36 => {
                     self.finish_picture(false)?;
                     self.st.after_eos = true;
+                    self.skipped = false;
                 }
                 // End of bitstream: the picture is complete and the DPB is flushed.
                 37 => {
                     self.finish_picture(false)?;
                     self.flush()?;
                     self.st.after_eos = true;
+                    self.skipped = false;
                 }
                 39 => self.sei_nal(&nal, false)?,
                 40 => self.sei_nal(&nal, true)?,
@@ -887,29 +901,50 @@ impl<'a, 'p> Run<'a, 'p> {
     /// picture (its decoded picture hash is checked); a prefix SEI waits for the next picture.
     /// With `Options::metadata`, every message is kept raw; a malformed SEI (`sei::walk`) keeps
     /// the messages before the fault, and with `Options::strict_sei` it is also
-    /// `Error::MalformedSei`. Without `metadata`, a malformed SEI only goes without a decoded
-    /// picture hash.
+    /// `Error::MalformedSei`, as is a decoded picture hash that is not valid (`sei::strict_hash`),
+    /// that has no picture, or that `Limits::max_metadata` would drop. Without `metadata`, a
+    /// malformed SEI only goes without a decoded picture hash.
     fn sei_nal(&mut self, nal: &Nal<'_>, suffix: bool) -> Result<()> {
-        if suffix && self.cur.is_none() || !suffix && !self.opts.metadata {
+        if !suffix && !self.opts.metadata {
+            return Ok(());
+        }
+        let strict = suffix && self.opts.metadata && self.opts.strict_sei;
+        if suffix && self.cur.is_none() {
+            if strict && !self.skipped {
+                let (_held, r) = rbsp(nal.payload, self.ledger)?;
+                if sei::walk(&r).any(|m| !m.is_ok_and(|(ty, _)| ty != 132)) {
+                    return Err(Error::MalformedSei);
+                }
+            }
             return Ok(());
         }
         let (_held, r) = rbsp(nal.payload, self.ledger)?;
-        let (set, booked) = match self.cur.as_mut() {
+        let (set, booked, planes) = match self.cur.as_mut() {
             Some(cur) if suffix => {
                 if let Some(h) = sei::parse(&r) {
                     cur.hash = Some(h);
                 }
-                (&mut cur.sei, Some(&mut cur.booked))
+                let planes = cur.frame.num_planes();
+                (&mut cur.sei, Some(&mut cur.booked), planes)
             }
-            _ => (&mut self.st.pending, None),
+            _ => (&mut self.st.pending, None, 0),
         };
         let before = set.charged;
         let mut res = Ok(());
+        let max = self.limits.max_metadata;
         if self.opts.metadata {
             for m in sei::walk(&r) {
                 res = match m {
+                    Ok((132, payload)) if strict && !set.fits(payload, max) => {
+                        Err(Error::MalformedSei)
+                    }
                     Ok((ty, payload)) => {
-                        set.add(suffix, ty, payload, self.limits.max_metadata, self.ledger)
+                        let valid = if strict && ty == 132 {
+                            sei::strict_hash(payload, planes, &mut self.hashes)
+                        } else {
+                            Ok(())
+                        };
+                        valid.and_then(|()| set.add(suffix, ty, payload, max, self.ledger))
                     }
                     Err(e) if self.opts.strict_sei => Err(e),
                     Err(_) => break,
@@ -938,6 +973,7 @@ impl<'a, 'p> Run<'a, 'p> {
         // 8.1: RASL pictures of an IRAP with NoRaslOutputFlag = 1 are not decoded (the previous
         // picture is complete, so a suffix SEI of the skipped picture cannot reach it).
         if matches!(nal.kind, 8 | 9) && self.st.skip_rasl {
+            self.skipped = true;
             self.clear_pending();
             return self.finish_picture(false);
         }
@@ -1144,6 +1180,8 @@ impl<'a, 'p> Run<'a, 'p> {
                 return Err(e);
             }
         };
+        self.hashes = [None; 3];
+        self.skipped = false;
         self.st.first_pic = false;
         self.st.after_eos = false;
         let sei = std::mem::take(&mut self.st.pending);
@@ -1793,8 +1831,8 @@ impl Decoder {
     pub fn with_hvcc(config: &[u8], opts: &Options, limits: &Limits) -> Result<Decoder> {
         let hv = nal::parse_hvcc(config)?;
         let mut d = Self::start(opts, limits, Some(hv.length_size))?;
-        // No cancel flag: only parameter sets and SEI are read, so no picture is decoded here
-        // (any other NAL unit of the record is skipped).
+        // No cancel flag: only parameter sets and prefix SEI are read, so no picture is decoded
+        // here (any other NAL unit of the record is skipped).
         let never = AtomicBool::new(false);
         let nals = hv
             .nals
@@ -1802,7 +1840,7 @@ impl Decoder {
             .copied()
             .map(nal::header)
             .filter(|r| match r {
-                Ok(n) => matches!(n.kind, 32..=34 | 39 | 40),
+                Ok(n) => matches!(n.kind, 32..=34 | 39),
                 Err(_) => true,
             });
         let (r, _) = d.push_with(nals, 0, &never, None);
@@ -1918,7 +1956,8 @@ fn run<'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// `out`.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors
@@ -1941,7 +1980,8 @@ pub fn decode_into(
 /// conformance window.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors
@@ -1983,11 +2023,14 @@ pub fn decode_hvcc_into(
 ) -> Result<()> {
     let hv = nal::parse_hvcc(config)?;
     let nals = || {
-        hv.nals
-            .iter()
-            .copied()
-            .map(nal::header)
-            .chain(nal::length_prefixed(samples, hv.length_size))
+        // A suffix SEI of the record before any slice has no picture, so it is not read.
+        let mut vcl = false;
+        let record = hv.nals.iter().copied().map(nal::header).filter(move |r| {
+            let kind = r.as_ref().map_or(0, |n| n.kind);
+            vcl |= is_vcl(kind);
+            vcl || kind != 40
+        });
+        record.chain(nal::length_prefixed(samples, hv.length_size))
     };
     run(nals, opts, limits, cancel, out)
 }
@@ -1996,7 +2039,8 @@ pub fn decode_hvcc_into(
 /// NAL units. Every picture, in output order.
 ///
 /// Limits enforced: `max_alloc`, `max_width`, `max_height`, `max_pixels`, `max_pictures`;
-/// `max_metadata` drops SEI messages without an error. The cancel flag is read before every NAL
+/// `max_metadata` drops SEI messages without an error, but see [`Options::strict_sei`] for a
+/// decoded picture hash. The cancel flag is read before every NAL
 /// unit and every CTU.
 ///
 /// # Errors
