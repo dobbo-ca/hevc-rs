@@ -5,9 +5,11 @@ use super::ps::{check_size, coded_size};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 
-/// general_level_idc, MaxLumaPs and MaxLumaSr (H.265 V9, tables A.8 and A.9). The values do not
-/// depend on the tier.
-const LEVELS: [(u8, u64, u64); 17] = [
+/// general_level_idc, MaxLumaPs and MaxLumaSr of the H.265 levels 1 to 6.2 (tables A.8 and A.9),
+/// the same in the level tables of FFmpeg (libavcodec/h265_profile_level.c) and x265
+/// (source/encoder/level.cpp). The values do not depend on the tier. A picture above level 6.2
+/// is `LevelLimit`.
+const LEVELS: [(u8, u64, u64); 13] = [
     (30, 36_864, 552_960),
     (60, 122_880, 3_686_400),
     (63, 245_760, 7_372_800),
@@ -21,10 +23,6 @@ const LEVELS: [(u8, u64, u64); 17] = [
     (180, 35_651_584, 1_069_547_520),
     (183, 35_651_584, 2_139_095_040),
     (186, 35_651_584, 4_278_190_080),
-    (189, 80_216_064, 4_812_963_840),
-    (210, 142_606_336, 4_812_963_840),
-    (213, 142_606_336, 8_556_380_160),
-    (216, 142_606_336, 17_112_760_320),
 ];
 
 /// The timing of the caller's frame tags.
@@ -120,13 +118,14 @@ mod tests {
             ((8, 536), 1, None, 30),
             ((8, 544), 1, None, 60),
             ((8192, 4320), 1, None, 180),
-            ((8192, 8192), 1, None, 189),
-            ((8192, 8192), u32::MAX, Some(u64::MAX), 189),
+            ((8192, 4320), u32::MAX, Some(u64::MAX), 180),
         ];
         for ((w, h), ts, gap, want) in rows {
             assert_eq!(level(w, h, ts, gap), Ok(want), "{w}x{h} {ts} {gap:?}");
         }
         assert_eq!(level(8, 8, 301, Some(1)), Err(Error::LevelLimit));
+        // Above level 6.2: 8192x8192 has no level.
+        assert_eq!(level(8192, 8192, 1, None), Err(Error::LevelLimit));
     }
 
     #[test]

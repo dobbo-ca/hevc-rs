@@ -316,7 +316,8 @@ parity jobs prove it).
 
 `choose_level` checks the size (even, 8 to 8192: `InvalidInput`), the timescale and `min_gap`,
 then the coded size against `Limits`, before anything is allocated. Then it walks the levels from
-1 up (the table has the 17 levels of H.265 V9 from 1 to 7.2: 8192x8192 needs 6.3) and returns the
+1 up (the table has the levels 1 to 6.2; above 6.2, for example 8192x8192, is `LevelLimit`) and
+returns the
 first that passes (H.265 A.4), in exact integer arithmetic. `W8` and `H8` are the
 width and height rounded up to multiples of 8, `ts` the timescale and `g_min` the smallest gap in
 ticks:
@@ -329,8 +330,11 @@ ticks:
 
 `choose_level` has no `max_level_idc`: it returns `LevelLimit` only when no row of the table fits,
 and `Encoder::new` returns `LevelLimit` for a level above `max_level_idc` (default 153, level 5.1).
-Both DPB and CtbSizeY rules hold at every level here, so the code only comments them. The tables are H.265 V9
-(09/2023) A.8 to A.10; the code cites them. Examples: 640x360 at 30 fps is 2.1, at 60 fps 3; 1920x1080
+Both DPB and CtbSizeY rules hold at every level here, so the code only comments them. The tables
+are H.265 A.8 to A.10; MaxLumaPs and MaxLumaSr of levels 1 to 6.2 are checked against the level
+tables of FFmpeg (libavcodec/h265_profile_level.c) and x265 (source/encoder/level.cpp). Levels
+6.3 to 7.2 come in a later change, once two sources confirm them. Examples: 640x360 at 30 fps is
+2.1, at 60 fps 3; 1920x1080
 at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
 
 The bitrate cap (E12) applies to every access unit, at the chosen level:
