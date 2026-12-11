@@ -253,8 +253,9 @@ pub struct Info {
     pub coded_height: u32,
     /// The conformance window in luma samples, `[left, right, top, bottom]` (the SPS
     /// `conf_win_*_offset` values times `SubWidthC` or `SubHeightC`); all 0 when
-    /// `conformance_window_flag` is 0. `width` is `coded_width - left - right` and `height` is
-    /// `coded_height - top - bottom`.
+    /// `conformance_window_flag` is 0. From the Annex B and `hvcC` entry points, `width` is
+    /// `coded_width - left - right` and `height` is `coded_height - top - bottom` (HEIC transforms
+    /// can change `width` and `height`).
     pub conformance_window: [u32; 4],
     /// Chroma format.
     pub chroma_format: ChromaFormat,
