@@ -120,6 +120,41 @@ if [ -f /heic.list ]; then
   done < /heic.list
 fi
 
+# A/B mode, 1-thread cell: instructions of the same two builds under callgrind on every 10th prefix
+# stream and every 6th HEIC file. Almost free of runner noise, so it shows whether a change adds
+# work. valgrind hides AVX-512, so an x86_64 host runs the avx2 tier here.
+#  ic.tsv: class input base this; fn.tsv: class build instructions function (self)
+: > $W/ic.tsv; : > $W/fn.tsv
+# icount <class> <build> <cmd...>: prints the instruction count and adds the functions to fn.tsv.
+icount() {
+  k=$1 v=$2; shift 2
+  valgrind --tool=callgrind --callgrind-out-file=$W/cg "$@" > /dev/null 2>&1 || return 1
+  callgrind_annotate --threshold=99.9 $W/cg 2>/dev/null | awk -v k="$k" -v v="$v" '
+    /PROGRAM TOTALS/ { next }
+    /^ *[0-9][0-9,]* +\( *[0-9.]+%\)/ {
+      c = $1; gsub(/,/, "", c); sub(/^ *[0-9,]+ +\( *[0-9.]+%\) +/, ""); sub(/ \[[^]]*\]$/, "")
+      sub(/^[^:]*:/, ""); print k "\t" v "\t" c "\t" $0 }' | sed -E 's/::h[0-9a-f]{16}$//' >> $W/fn.tsv
+  awk '/^(summary|totals):/ { n = $2 } END { if (n > 0) print n; else exit 1 }' $W/cg
+}
+if [ "$AB" = 1 ] && [ "$TH" = 1 ]; then
+  for p in $(ls $W/prefix/*.bit | awk 'NR % 10 == 1'); do
+    n=${p##*/}
+    h=$(icount stream this hevc-bench --threads 1 "$p") \
+      && b=$(icount stream base hevc-bench-base --threads 1 "$p") \
+      && printf 'stream\t%s\t%s\t%s\n' "$n" "$b" "$h" >> $W/ic.tsv
+  done
+  if [ -f /heic.list ]; then
+    awk 'NR % 6 == 1' /heic.list > $W/heic.sub
+    while IFS= read -r f; do
+      d=$W/h/ic; rm -rf $d; mkdir -p $d/in; cp "/heic/x/${f#./}" $d/in/
+      h=$(HEIC_THREADS=1 icount heic this hevc-heic $d/in $d/r) \
+        && b=$(HEIC_THREADS=1 icount heic base hevc-heic-base $d/in $d/r) \
+        && printf 'heic\t%s\t%s\t%s\n' "${f#./}" "$b" "$h" >> $W/ic.tsv
+    done < $W/heic.sub
+  fi
+  [ -s $W/ic.tsv ] || bad=1
+fi
+
 files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
 [ "$files" -gt 0 ] || bad=1
 {
@@ -158,6 +193,25 @@ files=$(cat $W/all.tsv $W/heic.tsv | wc -l)
       { add($2); if ($2 != "heic") add("all") }
       END { split("main main10 rext all heic", K, " ")
         for (j = 1; j <= 5; j++) if (N[K[j]] > 0) row(K[j]) }'
+  fi
+  if [ -s $W/ic.tsv ]; then
+    echo; echo "### A/B: instructions, base build vs this build (callgrind, 1 thread, fixed subset)"; echo
+    echo "| class | n | base M | this M | change | largest change of one input |"
+    echo "|---|---|---|---|---|---|"
+    awk -F'\t' '
+      { N[$1]++; B[$1] += $3; H[$1] += $4; c = 100 * ($4 - $3) / $3; a = c < 0 ? -c : c
+        if (a >= A[$1]) { A[$1] = a; M[$1] = c } }
+      END { for (k in N) printf "| %s | %d | %.1f | %.1f | %+.3f%% | %+.3f%% |\n",
+        k, N[k], B[k]/1e6, H[k]/1e6, 100 * (H[k] - B[k]) / B[k], M[k] }' $W/ic.tsv
+    for k in stream heic; do
+      echo; echo "Self instructions per function, $k, largest differences (base M, this M, difference in % of the base total):"; echo
+      echo '```'
+      awk -F'\t' -v k=$k '$1 == k { if ($2 == "base") { B[$4] += $3; T += $3 } else H[$4] += $3; S[$4] = 1 }
+        END { if (T > 0) for (f in S) { d = H[f] - B[f]
+          printf "%.0f\t%10.2f %10.2f %+8.3f%%  %s\n", d < 0 ? -d : d, B[f]/1e6, H[f]/1e6, 100 * d / T, f } }' \
+        $W/fn.tsv | sort -rn | head -n 25 | cut -f2- | cut -c1-200
+      echo '```'
+    done
   fi
   echo; echo "### Per input (1 thread; ms)"; echo
   echo "| input | class | bytes | ref | ffmpeg | hevc | v4 | scalar | avx2 | hevc / ref |"
