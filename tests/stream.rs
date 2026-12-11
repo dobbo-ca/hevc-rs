@@ -470,20 +470,41 @@ fn limits_apply_to_the_decoder() {
 /// 7.3.5: a prefix SEI whose payloadSize runs past rbsp_trailing_bits is `MalformedSei` when the
 /// metadata is kept; without it the stream decodes as if the SEI were not there.
 #[test]
-fn a_malformed_sei_is_an_error_only_with_metadata() {
+fn a_malformed_sei_is_an_error_only_when_strict() {
     let plain = common::stream(&spec(64, 64, 1));
-    // Prefix SEI (type 39): payloadType 137, payloadSize 5, one byte, then the trailing byte.
-    let s = [&[0, 0, 0, 1, 39 << 1, 1, 137, 5, 1, 0x80][..], &plain].concat();
-    let kept = Options::default();
+    // Prefix SEI (type 39): payloadType 144, payloadSize 1, one byte (a whole message), then
+    // payloadType 137, payloadSize 5, one byte (truncated), then the trailing byte.
+    let s = [
+        &[0, 0, 0, 1, 39 << 1, 1, 144, 1, 7, 137, 5, 1, 0x80][..],
+        &plain,
+    ]
+    .concat();
+    let strict = Options {
+        strict_sei: true,
+        ..Options::default()
+    };
     assert_eq!(
-        hevc::decode(&s, &kept, &limits(1), &NO).err(),
+        hevc::decode(&s, &strict, &limits(1), &NO).err(),
         Some(Error::MalformedSei)
     );
+    // The default keeps the messages before the fault and decodes the picture.
+    let kept = Options::default();
+    let want = hevc::decode(&plain, &kept, &limits(1), &NO).unwrap();
+    let got = hevc::decode(&s, &kept, &limits(1), &NO).unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].planes, want[0].planes);
+    assert!(
+        got[0]
+            .sei
+            .iter()
+            .any(|m| m.payload_type == 144 && m.payload == [7])
+    );
+    assert!(!got[0].sei.iter().any(|m| m.payload_type == 137));
+    // Without metadata, strict_sei has no effect.
     let bare = Options {
         metadata: false,
-        ..kept
+        ..strict
     };
-    let want = hevc::decode(&plain, &bare, &limits(1), &NO).unwrap();
     let got = hevc::decode(&s, &bare, &limits(1), &NO).unwrap();
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].planes, want[0].planes);

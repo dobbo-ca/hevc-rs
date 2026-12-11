@@ -864,9 +864,10 @@ impl<'a, 'p> Run<'a, 'p> {
 
     /// Prefix (type 39) or suffix (type 40) SEI (7.3.2.4). A suffix SEI belongs to the current
     /// picture (its decoded picture hash is checked); a prefix SEI waits for the next picture.
-    /// With `Options::metadata`, every message is kept raw, and a malformed SEI (`sei::walk`) is
-    /// `Error::MalformedSei` (the messages before the fault stay kept); without it, a malformed
-    /// SEI only goes without a decoded picture hash.
+    /// With `Options::metadata`, every message is kept raw; a malformed SEI (`sei::walk`) keeps
+    /// the messages before the fault, and with `Options::strict_sei` it is also
+    /// `Error::MalformedSei`. Without `metadata`, a malformed SEI only goes without a decoded
+    /// picture hash.
     fn sei_nal(&mut self, nal: &Nal<'_>, suffix: bool) -> Result<()> {
         if suffix && self.cur.is_none() || !suffix && !self.opts.metadata {
             return Ok(());
@@ -885,9 +886,13 @@ impl<'a, 'p> Run<'a, 'p> {
         let mut res = Ok(());
         if self.opts.metadata {
             for m in sei::walk(&r) {
-                res = m.and_then(|(ty, payload)| {
-                    set.add(suffix, ty, payload, self.limits.max_metadata, self.ledger)
-                });
+                res = match m {
+                    Ok((ty, payload)) => {
+                        set.add(suffix, ty, payload, self.limits.max_metadata, self.ledger)
+                    }
+                    Err(e) if self.opts.strict_sei => Err(e),
+                    Err(_) => break,
+                };
                 if res.is_err() {
                     break;
                 }
@@ -1762,7 +1767,8 @@ impl Decoder {
     /// # Errors
     ///
     /// [`Error::InvalidData`] for a bad record or a bad parameter set in it,
-    /// [`Error::Unsupported`], [`Error::AllocLimit`] and [`Error::OutOfMemory`].
+    /// [`Error::Unsupported`], [`Error::AllocLimit`], [`Error::OutOfMemory`], and
+    /// [`Error::MalformedSei`] for an SEI NAL unit of the record (with [`Options::strict_sei`]).
     pub fn with_hvcc(config: &[u8], opts: &Options, limits: &Limits) -> Result<Decoder> {
         let hv = nal::parse_hvcc(config)?;
         let mut d = Self::start(opts, limits, Some(hv.length_size))?;
@@ -1899,7 +1905,7 @@ fn run<'n, I: Iterator<Item = Result<Nal<'n>>>>(
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
 /// [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`] and
-/// [`Error::MalformedSei`] (with [`Options::metadata`]).
+/// [`Error::MalformedSei`] (with [`Options::strict_sei`]).
 pub fn decode_into(
     stream: &[u8],
     opts: &Options,
@@ -1922,7 +1928,7 @@ pub fn decode_into(
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`], [`Error::WidthLimit`],
 /// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`],
 /// [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`] and
-/// [`Error::MalformedSei`] (with [`Options::metadata`]).
+/// [`Error::MalformedSei`] (with [`Options::strict_sei`]).
 pub fn decode(
     stream: &[u8],
     opts: &Options,
@@ -1945,7 +1951,7 @@ pub fn decode(
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
 /// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`]
-/// and [`Error::MalformedSei`] (with [`Options::metadata`]).
+/// and [`Error::MalformedSei`] (with [`Options::strict_sei`]).
 pub fn decode_hvcc_into(
     config: &[u8],
     samples: &[u8],
@@ -1977,7 +1983,7 @@ pub fn decode_hvcc_into(
 /// [`Error::InvalidData`], [`Error::Unsupported`], [`Error::NoPicture`],
 /// [`Error::WidthLimit`], [`Error::HeightLimit`], [`Error::PixelLimit`],
 /// [`Error::PictureLimit`], [`Error::AllocLimit`], [`Error::OutOfMemory`], [`Error::Cancelled`]
-/// and [`Error::MalformedSei`] (with [`Options::metadata`]).
+/// and [`Error::MalformedSei`] (with [`Options::strict_sei`]).
 pub fn decode_hvcc(
     config: &[u8],
     samples: &[u8],

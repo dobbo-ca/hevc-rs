@@ -29,7 +29,7 @@ pub enum Error {
     OutOfMemory,
     /// The cancel flag was set.
     Cancelled,
-    /// With `Options::metadata`, an SEI NAL unit whose sei_message() list (H.265 7.3.2.4, 7.3.5)
+    /// With `Options::strict_sei`, an SEI NAL unit whose sei_message() list (H.265 7.3.2.4, 7.3.5)
     /// is malformed: it is not one or more whole messages followed by exactly
     /// rbsp_trailing_bits. The messages before the fault are kept.
     MalformedSei,

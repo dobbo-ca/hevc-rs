@@ -192,7 +192,7 @@ Unsupported(&'static str),  // valid HEVC outside the scope above
 InterSlice,                 // never returned (kept for compatibility)
 NoPicture,                  // decode: the stream has no decodable picture (and no other error)
 WidthLimit, HeightLimit, PixelLimit, PictureLimit, AllocLimit, OutOfMemory, Cancelled,
-MalformedSei,               // with Options::metadata, a malformed SEI NAL unit (7.3.2.4, 7.3.5)
+MalformedSei,               // with Options::strict_sei, a malformed SEI NAL unit (7.3.2.4, 7.3.5)
 ```
 
 Parity error tokens (examples/oracle.rs): `invalid` (`MalformedSei` too), `unsupported`,
@@ -389,8 +389,8 @@ is read for the check: hash_type 0 MD5 (16 bytes per component), 1 CRC (u16), 2 
 for 1 or 3 components. Every payload (132 too) is also kept raw in `Picture::sei` unless
 `Options::metadata` is false, within `Limits::max_metadata`. The RBSP must be one or more
 sei_message()s followed by exactly rbsp_trailing_bits (last byte 0x80, the messages ending just
-before it); anything else is malformed. With `Options::metadata` a malformed SEI is
-`Error::MalformedSei`; without it the SEI is only skipped for the hash.
+before it); anything else is malformed. With `Options::strict_sei` a malformed SEI is
+`Error::MalformedSei`; without it the messages from the fault on are dropped (and the hash skipped).
 `fn compute(kind, planes of the decoded (uncropped) picture, bit depths) -> hash values`
 per spec D.3.19 (MD5 of the samples as bytes, 1 byte per sample when bit depth <= 8 else 2
 little-endian bytes; CRC-CCITT as the spec pseudo-code; checksum with the xorMask formula).
@@ -657,9 +657,9 @@ Implemented:
   hash (132) is also kept in the list; it is checked as before.
 - A malformed SEI (`sei::walk`: not one or more whole sei_message()s followed by exactly
   rbsp_trailing_bits, 7.3.2.4, 7.3.5) keeps the messages parsed before the fault and, with
-  `Options::metadata`, fails the decode with `Error::MalformedSei`, so a caller copying the
-  messages never loses the ones after it without knowing. With metadata off it is not an error
-  (the decoded picture hash is optional).
+  `Options::strict_sei` (default false), fails the decode with `Error::MalformedSei`, so a
+  caller copying the messages never loses the ones after it without knowing. Without it, it is
+  not an error (the photo paths stay lenient; the decoded picture hash is optional).
 - `Limits::max_metadata` (default 1 MiB): payload bytes plus `size_of::<SeiMessage>()` per
   message kept per picture; a message that would pass it is dropped, no error. The bytes are
   charged to the ledger when collected and stay booked with the output picture, like its planes
