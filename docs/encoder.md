@@ -578,8 +578,12 @@ Global rules for every task:
     to QP table.
   - The slice output is booked per CTU, from a worst-case bound for the bytes of one CTB with
     residual data.
-  - The context and Rice helpers (`residual::last_ctx`, `csbf_inc`, `g1_ctx_set`, `g1_inc`,
-    `g1_next`, `g2_inc`, `rice_next`) are shared by the decoder and the writer.
+  - The context helpers (`residual::last_ctx`, `csbf_inc`, `g1_ctx_set`, `g1_inc`, `g2_inc`)
+    are shared by the decoder and the writer. The two state updates, `g1_next` (greater1Ctx)
+    and `rice_next` (cRiceParam), are used by the writer only: with the decoder calling them,
+    the arm64 instruction count rose by 0.145% (heic) in `Cabac::bypass_wide`, also with an
+    `ENC` instance per caller. The decoder keeps its own lines for both; the writer-to-parser
+    round trips (every size, component and scan) check that the two agree.
   - `split_cu_flag`: its ctxInc (9.3.4.2.2) moved into `ctu::split_cu_inc`, which the decoder
     and `enc/pic.rs` both call.
   - `transform::reconstruct` and `clear` got the `ENC` parameter of section 11; the small pure

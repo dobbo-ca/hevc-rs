@@ -162,7 +162,7 @@ pub(crate) fn g1_inc(ctx_set: usize, g1_ctx: u32, chroma: bool) -> usize {
 }
 
 /// greater1Ctx after a coeff_abs_level_greater1_flag equal to `flag`.
-#[inline(always)]
+/// The writer's copy of the update in `coding`, which keeps its own lines (docs/encoder.md, E5).
 pub(crate) fn g1_next(g1_ctx: u32, flag: bool) -> u32 {
     if g1_ctx > 0 {
         if flag { 0 } else { g1_ctx + 1 }
@@ -178,8 +178,8 @@ pub(crate) fn g2_inc(ctx_set: usize, chroma: bool) -> usize {
 }
 
 /// cRiceParam after a coeff_abs_level_remaining of a coefficient with absolute value `abs`
-/// (9.3.3.11, persistent_rice_adaptation off).
-#[inline(always)]
+/// (9.3.3.11, persistent_rice_adaptation off). The writer's copy of the update in `coding`, which
+/// keeps its own lines (docs/encoder.md, E5).
 pub(crate) fn rice_next(rice: u32, abs: i64) -> u32 {
     if abs > 3 * (1i64 << rice) {
         (rice + 1).min(4)
@@ -440,7 +440,9 @@ fn coding(
                     last_g1 = Some(nu);
                 }
             }
-            g1_ctx = g1_next(g1_ctx, flag);
+            if g1_ctx > 0 {
+                g1_ctx = if flag { 0 } else { g1_ctx + 1 };
+            }
         }
         g1_carry = g1_ctx;
 
@@ -475,7 +477,9 @@ fn coding(
             if b == thr {
                 let rem = abs_level_remaining(cabac, rice)?;
                 abs += i64::from(rem);
-                rice = rice_next(rice, abs);
+                if abs > 3 * (1i64 << rice) {
+                    rice = (rice + 1).min(4);
+                }
             }
             sum_abs += abs as u64;
             let negative = if sign_hidden && nu == first_sig {
