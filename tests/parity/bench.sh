@@ -35,6 +35,8 @@ if [ "${1:-}" = enc ]; then
   med() { sort -g | awk '{ a[NR] = $1 } END { print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
   {
     echo "## hevc-rs encoder: seconds per 1080p picture (lower is better)"; echo
+    cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
+    echo "CPU: ${cpu:-unknown}."; echo
     echo "$(nproc) CPUs, $TH thread(s), 8 synthetic 8-bit 1920x1080 pictures, QP 26, median of $reps runs. Times only, no gate."; echo
     echo "| build | s/picture | bytes |"; echo "|---|---|---|"
     for b in base this; do
