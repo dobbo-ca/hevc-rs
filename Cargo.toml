@@ -21,3 +21,8 @@ opt-level = 1
 
 [profile.release]
 codegen-units = 1
+
+# The encoder oracle and bench (tests/parity/enc-oracle.sh, bench.sh enc); needs `hevc::fuzzing`.
+[[example]]
+name = "encx"
+required-features = ["fuzzing"]
