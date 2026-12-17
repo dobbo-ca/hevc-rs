@@ -1,7 +1,7 @@
 //! The forward transform: the inverse of the decoder's 8.6.4.2 for the residual of one transform
-//! block, with the matrices and the intermediate shifts of the HM reference encoder. A flat
-//! residual `r` gives the single coefficient `r * 2^(15 - bit_depth)` at DC, which the decoder's
-//! inverse transform turns back into `r`.
+//! block, with the matrices and the intermediate shifts of the HM reference encoder (HM
+//! TComTrQuant.cpp). A flat residual `r` gives the single coefficient `r * 2^(15 - bit_depth)`
+//! at DC, which the decoder's inverse transform turns back into `r`.
 
 use crate::error::{Error, Result};
 use crate::transform::{DCT, DST};

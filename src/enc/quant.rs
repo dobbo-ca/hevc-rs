@@ -4,8 +4,8 @@
 
 use crate::error::{Error, Result};
 
-/// Quantizer scale of qP % 6 (HM `g_quantScales`): `QUANT_SCALE[i] * levelScale[i] * 16` is
-/// close to 2^24, so the two cancel against the decoder's bdShift.
+/// Quantizer scale of qP % 6 (HM `g_quantScales`, TComRom.cpp): `QUANT_SCALE[i] *
+/// levelScale[i] * 16` is close to 2^24, so the two cancel against the decoder's bdShift.
 const QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
 
 /// Quantizes the `1 << (2 * log2)` coefficients in place and returns whether any level is

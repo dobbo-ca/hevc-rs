@@ -865,20 +865,19 @@ fn same_bytes_on_every_architecture() {
 /// Lambda of the rate-distortion cost in Q8 at qP 26.
 const LAMBDA_Q8: u64 = 3706;
 
-/// (input, bytes, sse) of the E5 encoder over 3 pictures; CI fills it from the `rd ...` lines of
-/// `rd_cost_not_above_e5`, run on the E5 encoder. Zeros are a
-/// placeholder, which the test refuses.
+/// (input, bytes, sse) of the E5 encoder over 3 pictures, printed by this test on E5 (identical
+/// on x86_64 and arm64).
 const E5_RD: [(&str, u64, u64); 10] = [
-    ("flat-64x64", 0, 0),
-    ("gradient-64x64", 0, 0),
-    ("noise-64x64", 0, 0),
-    ("edges-64x64", 0, 0),
-    ("mix-64x64", 0, 0),
-    ("flat-202x118", 0, 0),
-    ("gradient-202x118", 0, 0),
-    ("noise-202x118", 0, 0),
-    ("edges-202x118", 0, 0),
-    ("mix-202x118", 0, 0),
+    ("flat-64x64", 67, 0),
+    ("gradient-64x64", 4673, 234201),
+    ("noise-64x64", 11329, 329370),
+    ("edges-64x64", 4813, 116473),
+    ("mix-64x64", 4040, 158160),
+    ("flat-202x118", 157, 0),
+    ("gradient-202x118", 27559, 1298939),
+    ("noise-202x118", 68191, 1988878),
+    ("edges-202x118", 28743, 815008),
+    ("mix-202x118", 33926, 1172186),
 ];
 
 /// J = D + lambda * R, in integers: sse * 256 + lambda_q8 * 8 * bytes.
@@ -958,14 +957,21 @@ fn rd_cost_not_above_e5() {
     }
     let table = table.trim_end_matches(", ");
     println!("const E5_RD: [(&str, u64, u64); 10] = [{table}];");
+    let mut costs = Vec::new();
+    let (mut sum, mut base_sum) = (0, 0);
     for ((name, bytes, sse), (base_name, base_bytes, base_sse)) in rows.iter().zip(E5_RD) {
         assert_eq!(name, base_name);
         let (j, base_j) = (rd_j(*bytes, *sse), rd_j(base_bytes, base_sse));
-        let why = if base_j == 0 {
-            "baseline not set"
-        } else {
-            "rd cost above E5"
-        };
-        assert!(j <= base_j, "{name}: {why}: j={j} baseline={base_j}");
+        sum += j;
+        base_sum += base_j;
+        costs.push((name, j, base_j));
     }
+    println!("rd sum j={sum} baseline={base_sum}");
+    for (name, j, base_j) in costs {
+        assert!(j <= base_j, "{name}: above E5: j={j} base={base_j}");
+        if name.starts_with("gradient-") {
+            assert!(j < base_j, "{name}: not below E5: j={j} base={base_j}");
+        }
+    }
+    assert!(sum < base_sum, "rd sum not below E5");
 }
