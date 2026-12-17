@@ -1,6 +1,6 @@
 name: enc-bench
 on:
-  push: { branches: [main] }
+  push: { branches: [main, enc-oracle-e6m2] }
   workflow_dispatch:
     inputs:
       base:
