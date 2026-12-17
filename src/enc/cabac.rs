@@ -49,11 +49,24 @@ impl Enc {
         }
     }
 
-    /// An encoder whose output has room for `n` bytes. The caller books them.
-    pub(crate) fn with_capacity(n: usize) -> Result<Self> {
-        let mut out = Vec::new();
-        out.try_reserve_exact(n).map_err(|_| Error::OutOfMemory)?;
-        Ok(Self { out, ..Self::new() })
+    /// Bytes that fit in the output without a reallocation.
+    pub(crate) fn spare(&self) -> usize {
+        self.out.capacity().saturating_sub(self.out.len())
+    }
+
+    /// Bits that are not in the output yet but will be: the outstanding bits and the unfinished
+    /// byte.
+    pub(crate) fn pending_bits(&self) -> usize {
+        let outstanding = usize::try_from(self.outstanding).unwrap_or(usize::MAX);
+        outstanding.saturating_add(self.used as usize)
+    }
+
+    /// Makes room for `n` bytes more than the output has now. The caller books them.
+    pub(crate) fn grow(&mut self, n: usize) -> Result<()> {
+        let add = self.spare().checked_add(n).ok_or(Error::OutOfMemory)?;
+        self.out
+            .try_reserve_exact(add)
+            .map_err(|_| Error::OutOfMemory)
     }
 
     /// Starts a new substream (tile or WPP row): pads the

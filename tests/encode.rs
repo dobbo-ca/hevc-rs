@@ -2,9 +2,10 @@
 //! without a single allocation, the limits are checked before memory is taken, and the bytes do
 //! not depend on the number of threads.
 //!
-//! Every picture of this version is flat grey whatever the input is, so the round trip proves the
-//! syntax, not the content; the grids that the syntax depends on are compared with the decoder's
-//! in the unit tests of the picture coder.
+//! The pictures carry the content of the input (DC prediction and a quantized residual), so the
+//! round trip proves the syntax and the reconstruction: the decoder's pictures equal the
+//! encoder's own; the grids that the syntax depends on are compared with the decoder's in the
+//! unit tests of the picture coder.
 //!
 //! The counters of the allocator are per thread, so the tests may run in parallel.
 
@@ -703,7 +704,7 @@ fn limits_checked_before_alloc() {
 
     // The real heap stays within `max_alloc`, whether the call passes or not.
     let (mut passed, mut failed) = (false, false);
-    for step in 0..24 {
+    for step in 0..32 {
         let max_alloc = 60_000 + step * 8_000;
         let limits = Limits {
             max_alloc,
@@ -850,7 +851,7 @@ fn stream_hash() -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0xa3ee_34b7_f79f_8bae;
+const STREAM_HASH: u64 = 0x81af_6ecc_7b55_6903;
 
 #[test]
 fn same_bytes_on_every_architecture() {

@@ -76,9 +76,9 @@ impl Refs {
 /// writes it into the frame. `mode` is IntraPredModeY or IntraPredModeC.
 ///
 /// `ENC` is true for the encoder's calls and false for the decoder's: each caller gets its own
-/// instance of `predict`, `predict_in` and `gather`, so every function of the decoder's instance
-/// has one caller and is inlined as when the decoder was the only caller (docs/encoder.md
-/// section 11).
+/// instance of `predict`, `predict_in`, `gather` and `frame::Avail::at`, so every function of
+/// the decoder's instance has one caller and is inlined as when the decoder was the only caller
+/// (docs/encoder.md section 11).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn predict<const ENC: bool>(
     s: &mut Scratch,

@@ -85,9 +85,9 @@
 //!
 //! [`Encoder`] takes frames in presentation order and gives access units (MP4 samples) in decode
 //! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). Every push codes one IDR
-//! picture. The content of the image is not coded yet: every picture is flat grey, of the size and
-//! bit depth that were asked for, with the colour values and SEI messages that were given. The
-//! image is checked in full all the same. The encoder shares the decoder's `Limits`:
+//! picture, of the size and bit depth that were asked for, with the colour values and SEI
+//! messages that were given. The image is coded with DC prediction and a quantized residual at a
+//! fixed QP; the picture is checked in full. The encoder shares the decoder's `Limits`:
 //! `max_alloc` is its peak over its whole life, the access units not pulled yet included, and
 //! a frame over `max_metadata` is [`Error::InvalidInput`]. `quality`, `speed` and `force_idr`
 //! have no effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
