@@ -944,8 +944,8 @@ mod tests {
         let mpm = mpm_list::<true>((k * 3 % 35) as u32, (k * 7 % 35) as u32);
         write_luma_mode(b, ctx, mode, mpm);
         write_chroma_mode(b, ctx, (k % 5) as u32);
-        b.decision(&mut ctx.cbf_cb_cr[0], k % 2 == 0);
-        b.decision(&mut ctx.cbf_cb_cr[0], k % 3 == 0);
+        b.decision(&mut ctx.cbf_cb_cr[0], k.is_multiple_of(2));
+        b.decision(&mut ctx.cbf_cb_cr[0], k.is_multiple_of(3));
         b.decision(&mut ctx.cbf_luma[1], true);
         residual_coding(b, ctx, p, lv).unwrap();
     }
