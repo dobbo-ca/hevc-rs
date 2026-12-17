@@ -1,7 +1,9 @@
 //! residual_coding() (7.3.8.11) writer for the blocks the encoder produces: ChromaArrayType 1,
 //! no transform skip, no transquant bypass, no sign data hiding. It is the inverse of the
-//! decoder's `residual::residual_coding` and takes every context choice from the same helpers
-//! (`residual::g1_inc` and the others), so the two cannot drift apart.
+//! decoder's `residual::residual_coding` and takes the context choices from the same helpers
+//! (`residual::g1_inc` and the others). The greater1Ctx and cRiceParam updates (`g1_next`,
+//! `rice_next`) are the writer's own copies of the decoder's lines (docs/encoder.md, E5); the
+//! round trips through the decoder in the tests check that the two agree.
 
 use super::cabac::Enc;
 use crate::cabac::{Contexts, Ctx};
