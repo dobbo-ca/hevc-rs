@@ -299,7 +299,7 @@ mod tests {
     fn sparse(len: usize, den: u64, s: &mut u64) -> Vec<i32> {
         let mut c = vec![0; len];
         for v in &mut c {
-            if lcg(s) % den == 0 {
+            if lcg(s).is_multiple_of(den) {
                 *v = level(s);
             }
         }
