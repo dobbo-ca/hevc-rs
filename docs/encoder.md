@@ -471,6 +471,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
     `deblock::cu_edge_flags`, may keep a forced `#[inline(always)]`. This does not contradict the
     one-instance-per-caller rule. That rule is for functions that are not small and for their
     call chains, where forcing inline level by level is not used.
+  - The `ENC` instance does not help when the decoder's own instance compiles differently from
+    the old inline code (E5: `residual::g1_next` and `rice_next` in `coding`, +0.145% on arm64
+    HEIC with and without `ENC`). Then the decoder keeps its own lines for the parts that cause
+    it, and round trips between the encoder and the decoder prove that the two agree.
   - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
     threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
     does not merge before a review of the per-function counts.
