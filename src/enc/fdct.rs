@@ -109,13 +109,13 @@ mod tests {
         (*diffs.iter().max().unwrap(), diffs.iter().sum())
     }
 
-    /// The dead zone leaves up to 2/3 of a step per coefficient, so single samples can be off by
-    /// a few. The mean error stays below two (an empirical bound, 10-bit sees about one).
+    /// Noise at a quarter of the sample range: full-range noise drives the decoder into its 16-bit
+    /// intermediate clip (8.6.4.2), which real residuals do not reach.
     #[test]
     fn noise_comes_back_close() {
         let mut s = 1u64;
         for bit_depth in [8u32, 10] {
-            let max = (1i64 << bit_depth) - 1;
+            let max = (1i64 << bit_depth) / 4;
             for log2 in 2..=5u32 {
                 let kinds: &[bool] = if log2 == 2 { &[false, true] } else { &[false] };
                 for &dst in kinds {
@@ -125,8 +125,8 @@ mod tests {
                             .collect();
                         let (max, sum) = round_trip(&res, log2, bit_depth, dst);
                         let what = format!("B {bit_depth} log2 {log2} dst {dst}: {max} {sum}");
-                        assert!(max <= 8, "{what}");
-                        assert!(sum < 2 << (2 * log2), "{what}");
+                        assert!(max <= 4, "{what}");
+                        assert!(sum < 1 << (2 * log2), "{what}");
                     }
                 }
             }
