@@ -19,6 +19,9 @@ use std::alloc::{GlobalAlloc, Layout as MemLayout, System};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 
+#[path = "common/synth.rs"]
+mod synth;
+
 struct Counting;
 
 thread_local! {
@@ -857,4 +860,112 @@ const STREAM_HASH: u64 = 0x81af_6ecc_7b55_6903;
 fn same_bytes_on_every_architecture() {
     let h = stream_hash();
     assert_eq!(h, STREAM_HASH, "stream hash {h:#018x}");
+}
+
+/// Lambda of the rate-distortion cost in Q8 at qP 26.
+const LAMBDA_Q8: u64 = 3706;
+
+/// (input, bytes, sse) of the E5 encoder over 3 pictures; CI fills it from the `rd ...` lines of
+/// `rd_cost_not_above_e5`, run on the E5 encoder. Zeros are a
+/// placeholder, which the test refuses.
+const E5_RD: [(&str, u64, u64); 10] = [
+    ("flat-64x64", 0, 0),
+    ("gradient-64x64", 0, 0),
+    ("noise-64x64", 0, 0),
+    ("edges-64x64", 0, 0),
+    ("mix-64x64", 0, 0),
+    ("flat-202x118", 0, 0),
+    ("gradient-202x118", 0, 0),
+    ("noise-202x118", 0, 0),
+    ("edges-202x118", 0, 0),
+    ("mix-202x118", 0, 0),
+];
+
+/// J = D + lambda * R, in integers: sse * 256 + lambda_q8 * 8 * bytes.
+fn rd_j(bytes: u64, sse: u64) -> u64 {
+    sse * 256 + LAMBDA_Q8 * 8 * bytes
+}
+
+fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
+    Image {
+        width: w as u32,
+        height: h as u32,
+        bit_depth: 8,
+        layout: Layout::Yuv420,
+        planes: planes.each_ref().map(Vec::as_slice),
+        strides: [w, w / 2, w / 2],
+    }
+}
+
+#[test]
+fn rd_cost_not_above_e5() {
+    let color = ColorInfo {
+        colour_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coeffs: 1,
+        full_range: false,
+        chroma_sample_loc: None,
+    };
+    let timing = VideoTiming {
+        timescale: 25,
+        min_gap: Some(1),
+        decode_delay: 0,
+    };
+    let (opts, limits) = (EncodeOptions::default(), Limits::default());
+    let cancel = AtomicBool::new(false);
+    let mut rows = Vec::new();
+    for (w, h) in [(64, 64), (202, 118)] {
+        for p in synth::PATTERNS {
+            let pics: Vec<_> = (0..3).map(|k| synth::picture(p, w, h, k)).collect();
+            let images: Vec<_> = pics.iter().map(|q| rd_image(q, w, h)).collect();
+            let mut frames = Vec::new();
+            for (k, image) in images.iter().enumerate() {
+                frames.push(FrameIn {
+                    image,
+                    tag: k as u64,
+                    force_idr: false,
+                    sei: &[],
+                    rpu: None,
+                });
+            }
+            let new = Encoder::new(w as u32, h as u32, 8, &color, &timing, &opts, &limits);
+            let mut enc = new.unwrap();
+            let out = hevc::fuzzing::encode_debug(&mut enc, &frames, &cancel);
+            let out = out.unwrap();
+            let mut bytes = 0;
+            let mut sse = 0;
+            for ((unit, recon), pic) in out.iter().zip(&pics) {
+                bytes += unit.data.len() as u64;
+                for (plane, src) in recon.iter().zip(pic) {
+                    let Samples::U8(got) = plane else {
+                        panic!("8 bit");
+                    };
+                    assert_eq!(got.len(), src.len());
+                    for (&a, &b) in got.iter().zip(src) {
+                        let d = i64::from(a) - i64::from(b);
+                        sse += (d * d) as u64;
+                    }
+                }
+            }
+            rows.push((format!("{p}-{w}x{h}"), bytes, sse));
+        }
+    }
+    let mut table = String::new();
+    for (name, bytes, sse) in &rows {
+        let j = rd_j(*bytes, *sse);
+        println!("rd {name} bytes={bytes} sse={sse} j={j}");
+        table += &format!("({name:?}, {bytes}, {sse}), ");
+    }
+    let table = table.trim_end_matches(", ");
+    println!("const E5_RD: [(&str, u64, u64); 10] = [{table}];");
+    for ((name, bytes, sse), (base_name, base_bytes, base_sse)) in rows.iter().zip(E5_RD) {
+        assert_eq!(name, base_name);
+        let (j, base_j) = (rd_j(*bytes, *sse), rd_j(base_bytes, base_sse));
+        let why = if base_j == 0 {
+            "baseline not set"
+        } else {
+            "rd cost above E5"
+        };
+        assert!(j <= base_j, "{name}: {why}: j={j} baseline={base_j}");
+    }
 }
