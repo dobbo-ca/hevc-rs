@@ -1,6 +1,6 @@
 name: enc-bench
 on:
-  push: { branches: [main, enc-oracle-e6m2] }
+  push: { branches: [main] }
   workflow_dispatch:
     inputs:
       base:
@@ -58,7 +58,7 @@ jobs:
           push: false
           outputs: type=local,dest=enc-bench-out
           build-args: |
-            BENCH_RUN=${{ github.run_id }}
+            BENCH_RUN=${{ github.run_id }}-${{ github.run_attempt }}
             BENCH_THREADS=${{ matrix.threads }}
           cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
           cache-to: type=gha,mode=max,scope=hevc-rs-enc-bench${{ matrix.scope }}
