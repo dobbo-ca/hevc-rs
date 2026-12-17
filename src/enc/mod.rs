@@ -10,10 +10,13 @@ mod api;
 mod bitwriter;
 pub(crate) mod cabac;
 pub(crate) mod cost;
+mod fdct;
 mod level;
 mod nal;
 mod pic;
 mod ps;
+mod quant;
+mod residual;
 mod sei;
 mod slice;
 

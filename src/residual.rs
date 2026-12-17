@@ -7,11 +7,11 @@ use crate::error::{Error, Result};
 
 const BAD: Error = Error::InvalidData("residual_coding index out of range");
 
-fn get<T: Copy>(a: &[T], i: usize) -> Result<T> {
+pub(crate) fn get<T: Copy>(a: &[T], i: usize) -> Result<T> {
     a.get(i).copied().ok_or(BAD)
 }
 
-fn put<T>(a: &mut [T], i: usize, v: T) -> Result<()> {
+pub(crate) fn put<T>(a: &mut [T], i: usize, v: T) -> Result<()> {
     *a.get_mut(i).ok_or(BAD)? = v;
     Ok(())
 }
@@ -94,6 +94,7 @@ pub(crate) const CTX_IDX_MAP: [u8; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7,
 
 /// scanIdx of 7.4.9.11 for an intra CU with ChromaArrayType 0 or 1 (`pred_mode_intra` is the
 /// luma mode for cIdx 0, else the chroma mode).
+#[inline(always)]
 pub(crate) fn scan_idx(log2_size: u32, c_idx: usize, pred_mode_intra: u32) -> u32 {
     if log2_size == 2 || (log2_size == 3 && c_idx == 0) {
         match pred_mode_intra {
@@ -126,13 +127,70 @@ pub(crate) struct ResidualOut {
     pub ext: (usize, usize),
 }
 
-/// last_sig_coeff_{x,y}_prefix: TR with cMax = (log2 << 1) - 1, ctxInc by 9.3.4.2.3.
-fn last_prefix(cabac: &mut Cabac, ctxs: &mut [Ctx], log2: u32, c_idx: usize) -> Result<u32> {
-    let (offset, shift) = if c_idx == 0 {
+/// ctxOffset and ctxShift of last_sig_coeff_{x,y}_prefix (9.3.4.2.3): bin `b` uses the context
+/// `(b >> shift) + offset`.
+#[inline(always)]
+pub(crate) fn last_ctx(log2: u32, c_idx: usize) -> (u32, u32) {
+    if c_idx == 0 {
         (3 * (log2 - 2) + ((log2 - 1) >> 2), (log2 + 1) >> 2)
     } else {
         (15, log2 - 2)
-    };
+    }
+}
+
+/// ctxInc of coded_sub_block_flag (9.3.4.2.4).
+#[inline(always)]
+pub(crate) fn csbf_inc(any_neighbour: bool, chroma: bool) -> usize {
+    usize::from(any_neighbour) + if chroma { 2 } else { 0 }
+}
+
+/// ctxSet of coeff_abs_level_greater1_flag for sub-block `i` (9.3.4.2.6); `carry` is the
+/// greater1Ctx the previous sub-block left (1 at the start).
+#[inline(always)]
+pub(crate) fn g1_ctx_set(i: usize, chroma: bool, carry: u32) -> usize {
+    let mut ctx_set = if i == 0 || chroma { 0 } else { 2 };
+    if carry == 0 {
+        ctx_set += 1;
+    }
+    ctx_set
+}
+
+/// ctxInc of coeff_abs_level_greater1_flag (9.3.4.2.6).
+#[inline(always)]
+pub(crate) fn g1_inc(ctx_set: usize, g1_ctx: u32, chroma: bool) -> usize {
+    ctx_set * 4 + g1_ctx.min(3) as usize + if chroma { 16 } else { 0 }
+}
+
+/// greater1Ctx after a coeff_abs_level_greater1_flag equal to `flag`.
+#[inline(always)]
+pub(crate) fn g1_next(g1_ctx: u32, flag: bool) -> u32 {
+    if g1_ctx > 0 {
+        if flag { 0 } else { g1_ctx + 1 }
+    } else {
+        g1_ctx
+    }
+}
+
+/// ctxInc of coeff_abs_level_greater2_flag (9.3.4.2.7).
+#[inline(always)]
+pub(crate) fn g2_inc(ctx_set: usize, chroma: bool) -> usize {
+    ctx_set + if chroma { 4 } else { 0 }
+}
+
+/// cRiceParam after a coeff_abs_level_remaining of a coefficient with absolute value `abs`
+/// (9.3.3.11, persistent_rice_adaptation off).
+#[inline(always)]
+pub(crate) fn rice_next(rice: u32, abs: i64) -> u32 {
+    if abs > 3 * (1i64 << rice) {
+        (rice + 1).min(4)
+    } else {
+        rice
+    }
+}
+
+/// last_sig_coeff_{x,y}_prefix: TR with cMax = (log2 << 1) - 1, ctxInc by 9.3.4.2.3.
+fn last_prefix(cabac: &mut Cabac, ctxs: &mut [Ctx], log2: u32, c_idx: usize) -> Result<u32> {
+    let (offset, shift) = last_ctx(log2, c_idx);
     let c_max = (log2 << 1) - 1;
     let mut v = 0;
     while v < c_max && cabac.decode(ctx_mut(ctxs, ((v >> shift) + offset) as usize)?)? {
@@ -187,6 +245,7 @@ static SIG_PAT: [[u8; 16]; 4] = build_sig_pat();
 
 /// The `yP * 4 + xP` table of sigCtx for a sub-block: Table 9-50 for a 4x4 block, else by
 /// prevCsbf.
+#[inline(always)]
 pub(crate) fn sig_pattern(log2: u32, prev_csbf: usize) -> Result<&'static [u8; 16]> {
     if log2 == 2 {
         Ok(&CTX_IDX_MAP)
@@ -197,6 +256,7 @@ pub(crate) fn sig_pattern(log2: u32, prev_csbf: usize) -> Result<&'static [u8; 1
 
 /// What 9.3.4.2.5 adds to the pattern value for the sub-block (xS, yS), chroma offset 27
 /// included. The DC of the whole block (sub-block 0, position 0) is `27 * (cIdx > 0)` instead.
+#[inline(always)]
 pub(crate) fn sig_offset(log2: u32, c_idx: usize, scan_idx: u32, xs: usize, ys: usize) -> usize {
     if log2 == 2 {
         if c_idx == 0 { 0 } else { 27 }
@@ -312,7 +372,7 @@ fn coding(
         let mut infer_dc = false;
         let coded = if i < last_sb && i > 0 {
             // 9.3.4.2.4
-            let inc = usize::from(right + below > 0) + if chroma { 2 } else { 0 };
+            let inc = csbf_inc(right + below > 0, chroma);
             infer_dc = true;
             cabac.decode(ctx_mut(&mut ctx.coded_sub_block_flag, inc)?)?
         } else {
@@ -362,10 +422,7 @@ fn coding(
         let first_sig = sig.trailing_zeros() as usize;
 
         // 9.3.4.2.6: ctxSet for this sub-block.
-        let mut ctx_set = if i == 0 || chroma { 0 } else { 2 };
-        if g1_carry == 0 {
-            ctx_set += 1;
-        }
+        let ctx_set = g1_ctx_set(i, chroma, g1_carry);
         let mut g1_ctx = 1u32;
         let mut base = [1u8; 16];
         let mut num_g1 = 0;
@@ -374,7 +431,7 @@ fn coding(
         while m != 0 && num_g1 < 8 {
             let nu = 15 - m.leading_zeros() as usize;
             m &= !(1u16 << nu);
-            let inc = ctx_set * 4 + g1_ctx.min(3) as usize + if chroma { 16 } else { 0 };
+            let inc = g1_inc(ctx_set, g1_ctx, chroma);
             let flag = cabac.decode(ctx_mut(&mut ctx.greater1, inc)?)?;
             num_g1 += 1;
             if flag {
@@ -383,9 +440,7 @@ fn coding(
                     last_g1 = Some(nu);
                 }
             }
-            if g1_ctx > 0 {
-                g1_ctx = if flag { 0 } else { g1_ctx + 1 };
-            }
+            g1_ctx = g1_next(g1_ctx, flag);
         }
         g1_carry = g1_ctx;
 
@@ -393,7 +448,7 @@ fn coding(
 
         // 9.3.4.2.7
         if let Some(n2) = last_g1 {
-            let inc = ctx_set + if chroma { 4 } else { 0 };
+            let inc = g2_inc(ctx_set, chroma);
             if cabac.decode(ctx_mut(&mut ctx.greater2, inc)?)? {
                 put(&mut base, n2, 3)?;
             }
@@ -420,9 +475,7 @@ fn coding(
             if b == thr {
                 let rem = abs_level_remaining(cabac, rice)?;
                 abs += i64::from(rem);
-                if abs > 3 * (1i64 << rice) {
-                    rice = (rice + 1).min(4);
-                }
+                rice = rice_next(rice, abs);
             }
             sum_abs += abs as u64;
             let negative = if sign_hidden && nu == first_sig {

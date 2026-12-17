@@ -24,7 +24,7 @@ pub(crate) struct TuParams {
 }
 
 /// Equation 8-316: `DST[j][i]` multiplies x[j] into y[i].
-const DST: [[i32; 4]; 4] = [
+pub(crate) const DST: [[i32; 4]; 4] = [
     [29, 55, 74, 84],
     [74, 74, 0, -74],
     [84, -29, -74, 55],
@@ -33,7 +33,7 @@ const DST: [[i32; 4]; 4] = [
 
 /// Equations 8-318 to 8-321, one printed row per entry: `DCT[k][n]` is the weight of frequency k
 /// at sample n (the spec's transMatrix[n][k]); an nTbS transform uses rows k * (32 / nTbS).
-const DCT: [[i32; 32]; 32] = [
+pub(crate) const DCT: [[i32; 32]; 32] = [
     [
         64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64, 64,
         64, 64, 64, 64, 64, 64, 64, 64, 64,
@@ -164,7 +164,7 @@ const DCT: [[i32; 32]; 32] = [
     ],
 ];
 
-const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
+pub(crate) const LEVEL_SCALE: [i64; 6] = [40, 45, 51, 57, 64, 72];
 
 /// 8.6.4.2: y[i] = sum_j M[j][i] * x[j] for the n outputs, over the first `nin` inputs (the
 /// others are zero; `nin` = n is the full transform). `stride` picks DCT rows.
@@ -551,7 +551,7 @@ fn list_for<'a>(list: Option<&'a ScalingList>, p: &TuParams) -> Option<&'a Scali
 
 /// The oracle: residual of one transform block (8.6.2 to 8.6.4) by the full scalar transform of
 /// the whole block, in place; returns the first n * n entries of `coeffs`.
-fn residual_full<'a>(
+pub(crate) fn residual_full<'a>(
     coeffs: &'a mut [i32],
     list: Option<&ScalingList>,
     p: &TuParams,
@@ -619,8 +619,11 @@ pub(crate) fn extent(coeffs: &[i32], n: usize) -> (usize, usize) {
 /// to the bit depth (8.6.7). `res` is scratch of n * n entries. `coeffs` is all zero again on
 /// return, also on error: only the extent is cleared, so the caller can keep one buffer that
 /// residual_coding fills without clearing it first.
+///
+/// `ENC` is false for the decoder and true for the encoder: each gets its own instance of
+/// `reconstruct` and `clear` (docs/encoder.md section 11).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn reconstruct(
+pub(crate) fn reconstruct<const ENC: bool>(
     frame: &mut Frame,
     act: &Active,
     c_idx: usize,
@@ -633,7 +636,7 @@ pub(crate) fn reconstruct(
 ) -> Result<()> {
     let tier = simd::tier();
     let out = residual_block(tier, coeffs, ext, act.scaling(), p, res);
-    clear(coeffs, p.log2_size, ext);
+    clear::<ENC>(coeffs, p.log2_size, ext);
     let out = out?;
     // 8.6.7.
     let n = 1usize << p.log2_size;
@@ -647,8 +650,8 @@ pub(crate) fn reconstruct(
 
 /// Zeroes the first `rows` rows and `cols` columns of the n x n block in `coeffs`: the only
 /// entries that residual_coding and the scaling write. The whole buffer when `log2_size` is not
-/// a transform size.
-fn clear(coeffs: &mut [i32], log2_size: u32, (rows, cols): (usize, usize)) {
+/// a transform size. `ENC` as for [`reconstruct`].
+fn clear<const ENC: bool>(coeffs: &mut [i32], log2_size: u32, (rows, cols): (usize, usize)) {
     if !(2..=5).contains(&log2_size) {
         coeffs.fill(0);
         return;
@@ -1022,7 +1025,7 @@ mod tests {
     ) -> Result<()> {
         let ext = extent(c, 1 << p.log2_size.clamp(2, 5));
         let mut res = [0x5A5A_5A5A; 1024];
-        let r = reconstruct(f, act, c_idx, x, y, c, ext, &mut res, p);
+        let r = reconstruct::<false>(f, act, c_idx, x, y, c, ext, &mut res, p);
         assert!(
             c.iter().all(|&v| v == 0),
             "coefficients left after the block"

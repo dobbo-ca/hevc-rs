@@ -467,6 +467,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
     decoder's instance then has one caller again and is compiled as before; the encoder runs
     the same source. The count run proves it (first case: `intra::predict`, `predict_in` and
     `gather`, then `frame::Avail::at`, in E4). Forced inlining level by level is not used for this.
+  - A small function (a few lines) that a count shows must stay inlined in the decoder, such as
+    `deblock::cu_edge_flags`, may keep a forced `#[inline(always)]`. This does not contradict the
+    one-instance-per-caller rule. That rule is for functions that are not small and for their
+    call chains, where forcing inline level by level is not used.
   - Times: all streams together below +1% in every cell, and HEIC on arm64 below +1% at 1 and 4
     threads. An arm64 HEIC cell at or above +1% runs once more; if it is there again, the change
     does not merge before a review of the per-function counts.
@@ -568,9 +572,19 @@ Global rules for every task:
   `residual.rs` (last position, sub-block flags, significance, greater1/greater2, remaining
   levels with Rice parameter, signs; sign hiding off).
 - Recon through `transform::reconstruct`. Tests: round trip on noise images at QP 0, 22, 37, 51.
-- `split_cu_flag`: its ctxInc (9.3.4.2.2) is inline in `ctu.rs`, and E4 has a second copy in
-  `enc/pic.rs`. This task (or E13a, whichever changes `ctu.rs` first) moves it into one shared
-  function that both call, under the count rule of section 11.
+- Done in E5:
+  - CUs are at most 32x32 until E7, so each CU is one transform unit (a 64x64 block splits).
+  - `PicCoder` takes the QP as a parameter. The API stays at QP 26 until E9 owns the quality
+    to QP table.
+  - The slice output is booked per CTU, from a worst-case bound for the bytes of one CTB with
+    residual data.
+  - The context and Rice helpers (`residual::last_ctx`, `csbf_inc`, `g1_ctx_set`, `g1_inc`,
+    `g1_next`, `g2_inc`, `rice_next`) are shared by the decoder and the writer.
+  - `split_cu_flag`: its ctxInc (9.3.4.2.2) moved into `ctu::split_cu_inc`, which the decoder
+    and `enc/pic.rs` both call.
+  - `transform::reconstruct` and `clear` got the `ENC` parameter of section 11; the small pure
+    helpers (`residual::sig_pattern`, `sig_offset`, `scan_idx`, `ctu::qp_c`, the new context
+    helpers) got `#[inline(always)]`.
 
 ### E6 Oracle and bench jobs
 

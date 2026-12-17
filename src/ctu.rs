@@ -167,6 +167,7 @@ fn align_zero(r: &mut BitReader) -> Result<()> {
 }
 
 /// Table 8-10 for ChromaArrayType 1.
+#[inline(always)]
 pub(crate) fn qp_c(qpi: i32) -> i32 {
     match qpi {
         ..=29 => qpi,
@@ -192,6 +193,20 @@ pub(crate) fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
         _ => return luma,
     };
     if m == luma { 34 } else { m }
+}
+
+/// ctxInc of split_cu_flag (9.3.4.2.2): the available left and above blocks of the CB at
+/// (x0, y0) whose CtDepth is above `depth`.
+#[inline(always)]
+pub(crate) fn split_cu_inc(frame: &Frame, act: &Active, x0: usize, y0: usize, depth: u32) -> usize {
+    let (xi, yi) = (x0 as i32, y0 as i32);
+    let cond = |xn: i32, yn: i32| {
+        frame.available(act, xi, yi, xn, yn)
+            && frame
+                .ct_depth_at(xn as usize, yn as usize)
+                .is_some_and(|d| u32::from(d) > depth)
+    };
+    usize::from(cond(xi - 1, yi)) + usize::from(cond(xi, yi - 1))
 }
 
 /// 8.4.2 candidate mode of the neighbour (xn, yn) of the PB at (x, y).
@@ -736,15 +751,7 @@ impl Dec<'_, '_> {
         let min_cb = self.sps().min_cb_log2_size_y;
         let size = 1usize << log2;
         let split = if x0 + size <= pw && y0 + size <= ph && log2 > min_cb {
-            // 9.3.4.2.2: ctxInc from the CtDepth of the left and above blocks.
-            let (xi, yi) = (x0 as i32, y0 as i32);
-            let cond = |s: &Self, xn: i32, yn: i32| {
-                s.frame.available(s.act, xi, yi, xn, yn)
-                    && s.frame
-                        .ct_depth_at(xn as usize, yn as usize)
-                        .is_some_and(|d| u32::from(d) > depth)
-            };
-            let inc = usize::from(cond(self, xi - 1, yi)) + usize::from(cond(self, xi, yi - 1));
+            let inc = split_cu_inc(self.frame, self.act, x0, y0, depth);
             let c = ctx_at(&mut self.ctx.split_cu_flag, inc)?;
             self.cabac.decode(c)?
         } else {
@@ -1420,7 +1427,7 @@ impl Dec<'_, '_> {
             matrix_id: c + 3 * usize::from(inter),
             log2_size: log2,
         };
-        reconstruct(
+        reconstruct::<false>(
             self.frame,
             self.act,
             c,

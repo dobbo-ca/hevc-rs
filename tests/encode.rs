@@ -2,9 +2,10 @@
 //! without a single allocation, the limits are checked before memory is taken, and the bytes do
 //! not depend on the number of threads.
 //!
-//! Every picture of this version is flat grey whatever the input is, so the round trip proves the
-//! syntax, not the content; the grids that the syntax depends on are compared with the decoder's
-//! in the unit tests of the picture coder.
+//! The pictures carry the content of the input (DC prediction and a quantized residual), so the
+//! round trip proves the syntax and the reconstruction: the decoder's pictures equal the
+//! encoder's own; the grids that the syntax depends on are compared with the decoder's in the
+//! unit tests of the picture coder.
 //!
 //! The counters of the allocator are per thread, so the tests may run in parallel.
 
@@ -703,7 +704,7 @@ fn limits_checked_before_alloc() {
 
     // The real heap stays within `max_alloc`, whether the call passes or not.
     let (mut passed, mut failed) = (false, false);
-    for step in 0..24 {
+    for step in 0..32 {
         let max_alloc = 60_000 + step * 8_000;
         let limits = Limits {
             max_alloc,

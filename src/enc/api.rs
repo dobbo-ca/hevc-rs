@@ -1,12 +1,12 @@
 //! The encoder API: `Encoder` and the types of its calls.
 //!
-//! Every `push` codes one IDR picture and queues its access unit. No sample of the image is coded
-//! yet: every picture is flat grey, with the size, bit depth, colour values and SEI messages that
-//! were asked for.
+//! Every `push` codes one IDR picture and queues its access unit. The picture is coded with DC
+//! intra prediction and a transformed, quantized residual at a fixed QP, with the size, bit
+//! depth, colour values and SEI messages that were asked for.
 
 use super::level::{VideoTiming, choose_level};
 use super::pic::PicCoder;
-use super::ps::{PsConfig, hvcc_record};
+use super::ps::{INIT_QP, PsConfig, hvcc_record};
 use super::sei::{self, Sei};
 #[cfg(feature = "fuzzing")]
 use crate::Samples;
@@ -76,7 +76,7 @@ pub enum Speed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
     /// 0 to 100 (default 85); above 100 is `Error::InvalidInput`. Has no effect yet: the
-    /// quantizer is fixed.
+    /// quantizer is fixed at QP 26.
     pub quality: u8,
     /// Has no effect yet.
     pub speed: Speed,
@@ -148,7 +148,7 @@ pub struct Encoder {
 }
 
 /// Width and height of plane `c` of a 4:2:0 picture of `w` x `h` luma samples.
-fn plane_size(c: usize, w: usize, h: usize) -> (usize, usize) {
+pub(super) fn plane_size(c: usize, w: usize, h: usize) -> (usize, usize) {
     let shift = usize::from(c > 0);
     (w >> shift, h >> shift)
 }
@@ -322,7 +322,8 @@ impl Encoder {
         self.grow_ready()?;
         let threads = self.limits.max_threads;
         let (coder, ledger) = (&self.coder, &self.ledger);
-        let (data, pic) = coder.encode_idr(frame.sei, threads, ledger, cancel)?;
+        let (data, pic) =
+            coder.encode_idr(frame.image, INIT_QP, frame.sei, threads, ledger, cancel)?;
         self.last_tag = Some(frame.tag);
         self.ready.push_back(AccessUnit {
             data,
