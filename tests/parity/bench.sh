@@ -13,8 +13,44 @@
 # Classes (from `hevc-oracle probe`): main (8-bit 4:2:0), main10 (10-bit 4:2:0), rext (the rest:
 # 12-bit, 4:0:0), heic (the HEIC corpus; examples/heic and heic-oracle, HEIC_THREADS=1 for the
 # 1-thread columns).
+# `bench.sh enc <report-dir>`: the encoder (see below).
 set -u
 export LC_ALL=C
+# bench.sh enc <report-dir>: encoder speed (enc-bench.yml). hevc-encx bench (8 synthetic 1080p
+# pictures, BENCH_THREADS threads) REPS times (default 3); in A/B mode hevc-encx-base too, the two
+# in alternating order (this build first in odd runs). Seconds per picture: median of the runs;
+# ratio: median of the per-run ratios this / base. Times only, no gate.
+if [ "${1:-}" = enc ]; then
+  REP=$2 reps=${REPS:-3} TH=${BENCH_THREADS:-1} T=/tmp/enc.tsv bad=0 AB=0
+  command -v hevc-encx-base > /dev/null 2>&1 && AB=1
+  mkdir -p "$REP"; : > $T; i=1
+  while [ $i -le "$reps" ]; do
+    o="this base"; [ $((i & 1)) = 0 ] && o="base this"; [ $AB = 1 ] || o=this
+    for b in $o; do
+      x=hevc-encx; [ $b = base ] && x=hevc-encx-base
+      r=$($x bench --threads "$TH" --pictures 8) && echo "$i $b $r" >> $T || bad=1
+    done
+    i=$((i + 1))
+  done
+  med() { sort -g | awk '{ a[NR] = $1 } END { print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+  {
+    echo "## hevc-rs encoder: seconds per 1080p picture (lower is better)"; echo
+    cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
+    echo "CPU: ${cpu:-unknown}."; echo
+    echo "$(nproc) CPUs, $TH thread(s), 8 synthetic 8-bit 1920x1080 pictures, QP 26, median of $reps runs. Times only, no gate."; echo
+    echo "| build | s/picture | bytes |"; echo "|---|---|---|"
+    for b in base this; do
+      grep -q " $b " $T || continue
+      echo "| $b | $(awk -v b=$b '$2 == b { print $3 }' $T | med) | $(awk -v b=$b '$2 == b { print $4; exit }' $T) |"
+    done
+    if [ $AB = 1 ]; then
+      r=$(awk '{ t[$1, $2] = $3 } END { for (k = 1; t[k, "this"] != ""; k++) if (t[k, "base"] > 0) print t[k, "this"] / t[k, "base"] }' $T | med)
+      echo; echo "Ratio this / base (median of the per-run ratios): $r"
+    fi
+  } > "$REP/summary.md"
+  cp $T "$REP/enc.tsv"; [ -s $T ] || bad=1
+  exit $bad
+fi
 REP=$1 reps=${REPS:-3} W=/work NP=$(nproc) TH=${BENCH_THREADS:-1}
 rm -rf $W; mkdir -p "$REP" $W/in $W/prefix $W/probe
 find /data/x -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort |

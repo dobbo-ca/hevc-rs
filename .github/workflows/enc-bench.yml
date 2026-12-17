@@ -1,0 +1,75 @@
+name: enc-bench
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+    inputs:
+      base:
+        description: A/B mode, a commit or branch built and timed beside this ref (same host per cell); its Cargo.lock must equal this ref's
+        default: ''
+permissions:
+  contents: read
+# A new run waits for the one before it; it never cancels it (a measurement).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  # Not a required check, no gate. examples/encx.rs encodes synthetic 1080p pictures; with a base
+  # both builds run in one container, so the ratio compares the same machine.
+  enc-bench:
+    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    name: enc-bench ${{ matrix.arch }} ${{ matrix.threads }}t
+    runs-on: ${{ matrix.runner }}
+    # x86_64 and arm64, 1 and 4 threads, one job each.
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON('{"include":[{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":1},{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":4},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":1},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":4}]}') }}
+    timeout-minutes: 45
+    steps:
+      # The CPU model in the job summary (arm64 /proc/cpuinfo has no "model name" line).
+      - name: CPU
+        run: |
+          model=$(lscpu | sed -n 's/^Model name: *//p' | head -n1)
+          echo "CPU: $model, $(nproc) CPUs" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false }
+      # A/B mode: the base source in base/, which the enc-bench stage builds as hevc-encx-base.
+      - if: inputs.base != ''
+        env: { BASE: "${{ inputs.base }}" }
+        run: |
+          git fetch -q --depth 1 origin "$BASE"
+          mkdir base && git archive FETCH_HEAD | tar -x -C base
+          echo "A/B base: $BASE at $(git rev-parse FETCH_HEAD), head $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_KEY }}
+          owner: dobbo-ca
+          repositories: isobmff-rs
+          permission-contents: read
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: enc-bench-report
+          push: false
+          outputs: type=local,dest=enc-bench-out
+          build-args: |
+            BENCH_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+            BENCH_THREADS=${{ matrix.threads }}
+          cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=hevc-rs-enc-bench${{ matrix.scope }}
+          secrets: |
+            gh_token=${{ steps.app.outputs.token }}
+      - if: always()
+        run: '[ ! -f enc-bench-out/summary.md ] || cat enc-bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enc-bench-${{ matrix.arch }}-${{ matrix.threads }}
+          path: enc-bench-out
+          if-no-files-found: ignore
+      - run: exit "$(cat enc-bench-out/status)"

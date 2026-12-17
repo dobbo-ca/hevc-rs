@@ -12,8 +12,8 @@ jobs:
   # token (while that repo is private), passed as the BuildKit secret gh_token.
   # The layers are saved to the Actions cache (one scope per job). Fork pull requests get no
   # secrets, so these jobs skip on them.
-  # A PR needs `test` and avx512-sde (no Docker, every event); arm64, parity, parity-ref and
-  # parity-arm64 run on main and on workflow_dispatch.
+  # A PR needs `test` and avx512-sde (no Docker, every event); arm64, parity, parity-ref,
+  # parity-arm64 and enc-oracle run on main and on workflow_dispatch.
   test:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
@@ -167,6 +167,47 @@ jobs:
           path: parity-out
           if-no-files-found: ignore
       - run: exit "$(cat parity-out/status)"
+
+  # examples/encx.rs writes synthetic streams and the encoder's own pictures; libde265 (dec265) and
+  # ffmpeg decode each stream, and the output must equal the pictures (tests/parity/enc-oracle.sh).
+  # The stage never fails on a diff: the report is the build output, and the last step fails on its
+  # status file.
+  enc-oracle:
+    if: github.event_name != 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false }
+      - id: app
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          app-id: ${{ vars.CI_READ_APP_ID }}
+          private-key: ${{ secrets.CI_READ_APP_KEY }}
+          owner: dobbo-ca
+          repositories: isobmff-rs
+          permission-contents: read
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: .github/ci/Dockerfile
+          target: enc-oracle-report
+          push: false
+          outputs: type=local,dest=enc-oracle-out
+          cache-from: type=gha,scope=hevc-rs-enc-oracle
+          cache-to: type=gha,mode=max,scope=hevc-rs-enc-oracle
+          secrets: |
+            gh_token=${{ steps.app.outputs.token }}
+      - if: always()
+        run: '[ ! -f enc-oracle-out/summary.md ] || cat enc-oracle-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enc-oracle
+          path: enc-oracle-out
+          if-no-files-found: ignore
+      - run: exit "$(cat enc-oracle-out/status)"
 
   # The x86_64 reference tree of the oracle on the prefix and whole streams (tests/parity/run.sh ref), for
   # parity-arm64.

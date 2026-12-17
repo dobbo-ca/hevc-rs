@@ -23,14 +23,14 @@ WORKDIR /src
 # is a layer that only a change to them rebuilds.
 COPY Cargo.toml Cargo.lock ./
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
-RUN mkdir -p src tests/fuzz/fuzz_targets && touch src/lib.rs \
+RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs examples/encx.rs \
     && for t in annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN --mount=type=secret,id=gh_token \
     git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
     && git config --global --unset-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf \
-    && rm -rf src tests/fuzz/fuzz_targets
+    && rm -rf src examples tests/fuzz/fuzz_targets
 
 FROM toolchain AS src
 ENV CARGO_NET_OFFLINE=true
@@ -196,6 +196,21 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
 FROM scratch AS parity-report
 COPY --from=parity /report /
 
+# Encoder oracle (ci.yml enc-oracle, tests/parity/enc-oracle.sh): examples/encx writes synthetic
+# streams and the encoder's pictures; dec265 and ffmpeg must decode each to the same bytes. The
+# report is the build output; the workflow fails on `status`.
+FROM ffmpeg-oracle AS enc-oracle
+COPY . .
+COPY --from=c-oracle /usr/local/bin/dec265 /usr/local/bin/dec265
+RUN --mount=type=cache,id=hevc-rs-target-enc,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features fuzzing --example encx \
+    && cp target/release/examples/encx /usr/local/bin/hevc-encx
+RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report; echo $? > /report/status; }
+
+FROM scratch AS enc-oracle-report
+COPY --from=enc-oracle /report /
+
 # The x86_64 reference tree (prefix and whole streams) as a build output (job parity-ref uploads it for parity-arm64).
 FROM scratch AS x86-ref-out
 COPY --from=x86-ref /ref /
@@ -307,6 +322,28 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
 
 FROM scratch AS bench-report
 COPY --from=bench /report /
+
+# Encoder speed (enc-bench.yml, tests/parity/bench.sh enc). A/B mode as in `bench`: the base
+# source in base/, same Cargo.lock. A base without examples/encx.rs gets this one (it needs the
+# encoder API and hevc::fuzzing, E4 or later).
+FROM src AS enc-bench
+RUN --mount=type=cache,id=hevc-rs-target-enc-bench,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features fuzzing --example encx \
+    && cp target/release/examples/encx /usr/local/bin/hevc-encx
+RUN --mount=type=cache,id=hevc-rs-target-enc-bench-base,sharing=locked,target=/src/base/target \
+    if [ -f base/Cargo.toml ]; then \
+      cd base && { [ -f examples/encx.rs ] || cp ../examples/encx.rs examples/; } \
+      && find src examples tests -name '*.rs' -exec touch {} + \
+      && cargo build --locked --release --features fuzzing --example encx \
+      && cp target/release/examples/encx /usr/local/bin/hevc-encx-base; \
+    fi
+ARG BENCH_RUN=0
+ARG BENCH_THREADS=1
+RUN echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh enc /report; echo $? > /report/status; }
+
+FROM scratch AS enc-bench-report
+COPY --from=enc-bench /report /
 
 # Where the time goes (profile.yml, tests/parity/profile.sh): perf (and valgrind's callgrind as
 # the fallback when the host does not allow perf events) on the bench example built with line

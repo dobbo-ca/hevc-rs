@@ -409,10 +409,12 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Same bytes.** A hash of the output for fixed inputs, equal for every `max_threads` and both
   SIMD tiers, on x86_64 and aarch64: one constant in `tests/encode.rs`, which the x86_64 and the
   aarch64 jobs both compare with (from E4).
-- **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` writes each
-  synthetic input's Annex B stream and reconstruction; libde265 `dec265` and ffmpeg decode each
-  stream; each output is compared byte for byte with the reconstruction. A minimum file count
-  fails the job if inputs go missing. From E11, stress streams: MVs at and past the picture edges
+- **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
+  `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
+  15 synthetic 8-bit inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
+  pictures each, QP 26). `tests/parity/enc-oracle.sh` decodes each with dec265 and ffmpeg (raw
+  yuv420p, conformance window) and compares the output byte for byte. Fewer than 15 streams fails
+  the job. From E11, stress streams: MVs at and past the picture edges
   (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
 - **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
   in samples; `hvcC` parsed back by `probe_hvcc` with its profile bytes equal to the SPS; no
@@ -450,7 +452,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
-  CPU model is recorded.
+  CPU model is recorded. `encx bench`: seconds per picture over 8 synthetic 8-bit 1080p pictures,
+  median of 3 runs (8 bit until E8), with the bytes; `tests/parity/bench.sh enc` runs base and
+  head alternately and reports the median per-run ratio. Times only.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
@@ -602,9 +606,11 @@ Global rules for every task:
 
 ### E6 Oracle and bench jobs
 
-- `.github/ci/Dockerfile` stages for `dec265` and ffmpeg (already present for the parity job) and
-  x265 for later comparisons; `tests/parity/enc-oracle.sh`; `examples/encx.rs`;
-  `.github/workflows/enc-bench.yml` and `tests/parity/bench.sh enc` (A/B as section 11).
+- `.github/ci/Dockerfile` stages `enc-oracle` and `enc-bench` (reusing `dec265` of `c-oracle` and
+  ffmpeg of `ffmpeg-oracle`); `examples/encx.rs` (`required-features = ["fuzzing"]`);
+  `tests/parity/enc-oracle.sh` and the `enc-oracle` job in `ci.yml`;
+  `.github/workflows/enc-bench.yml` and `tests/parity/bench.sh enc` (A/B as section 11). No x265
+  (E9).
 
 ### E7 Intra RD
 
@@ -621,7 +627,12 @@ Global rules for every task:
 ### E9 Intra quality gate
 
 - `tests/parity/enc-quality.sh`, `examples/encq.rs`, the corpus list with licences. Sets the
-  quality-to-QP table and its default. The README gets the encoder quick start.
+  quality-to-QP table and its default. The README gets the encoder quick start. The x265
+  Dockerfile stage for the byte comparison of section 10 (moved here from E6).
+- Natural content: the synthetic inputs of the oracle miss the paths that natural images take,
+  so the quality job also encodes openly licensed photographs, as in av1-rs: a corpus list with
+  the licence, page and SHA-256 of each file, fetched once into the Actions cache, a hash check
+  after each restore, and a failed job if fewer files than listed are present.
 - Done: p5 >= 80 at the default, 8 and 10 bit, in the job summary. The intra part ends here: the
   API can give an all-intra HEVC track.
 
