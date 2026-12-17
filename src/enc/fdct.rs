@@ -89,8 +89,8 @@ mod tests {
     }
 
     /// `forward`, `quantize` at qP 4 (step 1) and the decoder's inverse: the largest difference
-    /// to the input.
-    fn round_trip(res: &[i32], log2: u32, bit_depth: u32, dst: bool) -> i32 {
+    /// to the input and the sum of the differences.
+    fn round_trip(res: &[i32], log2: u32, bit_depth: u32, dst: bool) -> (i32, i32) {
         let n = 1usize << log2;
         let mut c = vec![0; n * n];
         forward(res, log2, bit_depth, dst, &mut c).unwrap();
@@ -105,12 +105,14 @@ mod tests {
             log2_size: log2,
         };
         let back = residual_full(&mut c, None, &p).unwrap();
-        let diffs = back.iter().zip(res).map(|(a, b)| (a - b).abs());
-        diffs.max().unwrap()
+        let diffs: Vec<i32> = back.iter().zip(res).map(|(a, b)| (a - b).abs()).collect();
+        (*diffs.iter().max().unwrap(), diffs.iter().sum())
     }
 
+    /// The dead zone leaves up to 2/3 of a step per coefficient, so single samples can be off by
+    /// a few; the mean error stays below one.
     #[test]
-    fn noise_comes_back_within_two() {
+    fn noise_comes_back_close() {
         let mut s = 1u64;
         for bit_depth in [8u32, 10] {
             let max = (1i64 << bit_depth) - 1;
@@ -121,8 +123,10 @@ mod tests {
                         let res: Vec<i32> = (0..1usize << (2 * log2))
                             .map(|_| (lcg(&mut s) as i64 % (2 * max + 1) - max) as i32)
                             .collect();
-                        let d = round_trip(&res, log2, bit_depth, dst);
-                        assert!(d <= 2, "B {bit_depth} log2 {log2} dst {dst}: {d}");
+                        let (max, sum) = round_trip(&res, log2, bit_depth, dst);
+                        let what = format!("B {bit_depth} log2 {log2} dst {dst}: {max} {sum}");
+                        assert!(max <= 8, "{what}");
+                        assert!(sum < 1 << (2 * log2), "{what}");
                     }
                 }
             }
@@ -136,7 +140,7 @@ mod tests {
             for log2 in 2..=5u32 {
                 for r in [-max, -37, -1, 0, 1, 100, max] {
                     let res = vec![r; 1usize << (2 * log2)];
-                    assert_eq!(round_trip(&res, log2, bit_depth, false), 0);
+                    assert_eq!(round_trip(&res, log2, bit_depth, false), (0, 0));
                     let mut c = vec![0; res.len()];
                     forward(&res, log2, bit_depth, false, &mut c).unwrap();
                     let dc = r * (1 << (15 - bit_depth));

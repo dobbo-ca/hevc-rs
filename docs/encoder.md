@@ -585,6 +585,12 @@ Global rules for every task:
   - `transform::reconstruct` and `clear` got the `ENC` parameter of section 11; the small pure
     helpers (`residual::sig_pattern`, `sig_offset`, `scan_idx`, `ctu::qp_c`, the new context
     helpers) got `#[inline(always)]`.
+- Later tuning items (E5 defaults, each to be measured against the quality gate of section 10):
+  - QP fixed at 26 in the public API (E9 maps quality to QP).
+  - CUs at most 32x32 with one transform unit each (E7 adds 64x64 CUs and the RQT search).
+  - Intra dead-zone rounding offset 171/512 (1/3); inter gets its own offset in E10.
+  - Flat scaling lists (`scaling_list_enabled_flag` 0).
+  - Sign data hiding off.
 
 ### E6 Oracle and bench jobs
 

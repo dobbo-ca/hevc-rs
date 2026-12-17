@@ -702,9 +702,7 @@ mod tests {
             let planes = noise(&cfg, 5);
             let img = image(&cfg, &planes);
             let max = coder.ctbs().unwrap() * CTB_MAX + SLACK;
-            let (data, booked) = coder
-                .code_slice(&mut f, &img, 0, &ledger, &cancel)
-                .unwrap();
+            let (data, booked) = coder.code_slice(&mut f, &img, 0, &ledger, &cancel).unwrap();
             assert!(data.len() <= max, "{what}");
             assert_eq!(data.capacity(), booked, "{what}");
         }

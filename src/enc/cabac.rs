@@ -64,7 +64,9 @@ impl Enc {
     /// Makes room for `n` bytes more than the output has now. The caller books them.
     pub(crate) fn grow(&mut self, n: usize) -> Result<()> {
         let add = self.spare().checked_add(n).ok_or(Error::OutOfMemory)?;
-        self.out.try_reserve_exact(add).map_err(|_| Error::OutOfMemory)
+        self.out
+            .try_reserve_exact(add)
+            .map_err(|_| Error::OutOfMemory)
     }
 
     /// Starts a new substream (tile or WPP row): pads the
