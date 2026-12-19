@@ -458,9 +458,15 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
-  CPU model is recorded. `encx bench`: seconds per picture over 8 synthetic 8-bit 1080p pictures,
-  median of 3 runs (8 bit until E8), with the bytes; `tests/parity/bench.sh enc` runs base and
-  head alternately and reports the median per-run ratio. Times only.
+  CPU model is recorded. Inputs: `mix` (8 synthetic 8-bit 1080p pictures) and the three
+  photographs of `tests/parity/enc-photos.txt` (CC0 or public domain, from Wikimedia Commons),
+  converted in CI to one 1080p 8-bit 4:2:0 picture each and encoded 8 times (`encx bench --yuv`).
+  Dispatch input `speed` (`slow`, `default` or `fast`; push runs use `default`). `encx bench`:
+  seconds per picture, median of 3 runs (8 bit until E8); `tests/parity/bench.sh enc` runs base
+  and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,
+  PSNR-Y and PSNR-YUV (6:1:1) of picture 0, base and head, and a row `all` sums the times and
+  bytes over the inputs. A change of the encoder's decisions is judged on all inputs, not on `mix`
+  alone. No gate.
 - **Profile job** (`enc-profile.yml`, dispatch only, `ubuntu-24.04`, 1 thread; not a check):
   `tests/parity/enc-profile.sh` times `encx bench --speed default` and `--speed fast` on 2
   pictures, runs callgrind on 1 picture of each (AVX2 tier, since callgrind cannot run AVX-512;

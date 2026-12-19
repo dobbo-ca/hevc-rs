@@ -157,6 +157,17 @@ RUN --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked \
     echo "corpus run $CORPUS_RUN" && sh /parity/heic-fetch.sh /parity/heic-corpus.toml /heic \
     && (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list
 
+# The photographs of the encoder bench (tests/parity/enc-photos.txt: CC0 or public domain, from
+# Wikimedia Commons), each converted by ffmpeg to one 1920x1080 8-bit 4:2:0 picture
+# (tests/parity/enc-photos.sh). The PNGs (/photos/png) and the pictures (/photos/yuv) are kept in
+# the layer, which the Actions cache saves, so a build fetches them only when the list or the
+# script changes. enc-bench checks them again in every build.
+FROM debian:bookworm-slim AS photos
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
+COPY tests/parity/enc-photos.sh tests/parity/enc-photos.txt /parity/
+RUN sh /parity/enc-photos.sh fetch /parity/enc-photos.txt /photos
+
 # The reference tree of hevc-rs on the first 20 corpus streams and the streams of ARM_SET
 # (tests/parity/run.sh: 10 and 12 bits, 4:0:0, PCM, transform skip, scaling lists, lossless,
 # deblocking overrides, tiles, SAO) and the whole streams of INTER_SET (P and B pictures), one thread, x86_64: the
@@ -323,9 +334,11 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
 FROM scratch AS bench-report
 COPY --from=bench /report /
 
-# Encoder speed (enc-bench.yml, tests/parity/bench.sh enc). A/B mode as in `bench`: the base
-# source in base/, same Cargo.lock. A base without examples/encx.rs gets this one (it needs the
-# encoder API and hevc::fuzzing, E4 or later).
+# Encoder speed, bytes and PSNR on mix and the photographs (enc-bench.yml, tests/parity/bench.sh
+# enc). A/B mode as in `bench`: the base source in base/, same Cargo.lock. The base is always built
+# with this ref's examples/encx.rs over its own, since an older one has no --yuv and no rd; it
+# needs only the public encoder API and hevc::fuzzing, which every base since the encoder profile
+# job has.
 FROM src AS enc-bench
 RUN --mount=type=cache,id=hevc-rs-target-enc-bench,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
@@ -333,13 +346,18 @@ RUN --mount=type=cache,id=hevc-rs-target-enc-bench,sharing=locked,target=/src/ta
     && cp target/release/examples/encx /usr/local/bin/hevc-encx
 RUN --mount=type=cache,id=hevc-rs-target-enc-bench-base,sharing=locked,target=/src/base/target \
     if [ -f base/Cargo.toml ]; then \
-      cd base && { [ -f examples/encx.rs ] || cp ../examples/encx.rs examples/; } \
+      cd base && cp ../examples/encx.rs examples/ \
       && find src examples tests -name '*.rs' -exec touch {} + \
       && cargo build --locked --release --features fuzzing --example encx \
       && cp target/release/examples/encx /usr/local/bin/hevc-encx-base; \
     fi
+COPY --from=photos /photos /photos
 ARG BENCH_RUN=0
+# BENCH_RUN changes per run, so this check of the photographs (sha256 of every PNG, size of every
+# picture, one picture per list line) runs in every build, also after a restored photos layer.
+RUN echo "run $BENCH_RUN" && sh tests/parity/enc-photos.sh check tests/parity/enc-photos.txt /photos
 ARG BENCH_THREADS=1
+ARG BENCH_SPEED=default
 RUN echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh enc /report; echo $? > /report/status; }
 
 FROM scratch AS enc-bench-report

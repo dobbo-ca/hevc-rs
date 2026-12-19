@@ -16,39 +16,57 @@
 # `bench.sh enc <report-dir>`: the encoder (see below).
 set -u
 export LC_ALL=C
-# bench.sh enc <report-dir>: encoder speed (enc-bench.yml). hevc-encx bench (8 synthetic 1080p
-# pictures, BENCH_THREADS threads) REPS times (default 3); in A/B mode hevc-encx-base too, the two
-# in alternating order (this build first in odd runs). Seconds per picture: median of the runs;
-# ratio: median of the per-run ratios this / base. Times only, no gate.
+# bench.sh enc <report-dir>: encoder speed, bytes and quality (enc-bench.yml). Inputs: mix (8
+# synthetic 1080p pictures) and every /photos/yuv/*.yuv (tests/parity/enc-photos.txt, one 1080p
+# picture repeated 8 times). Per input, hevc-encx bench (BENCH_THREADS threads, speed BENCH_SPEED)
+# REPS times (default 3); in A/B mode hevc-encx-base too, the two in alternating order (this build
+# first in odd runs). Seconds per picture: median of the runs; ratio: median of the per-run ratios
+# this / base. Bytes and PSNR: hevc-encx rd (picture 0, one encode per build). Row "all": per run
+# the sum over the inputs. No gate.
 if [ "${1:-}" = enc ]; then
-  REP=$2 reps=${REPS:-3} TH=${BENCH_THREADS:-1} T=/tmp/enc.tsv bad=0 AB=0
+  REP=$2 reps=${REPS:-3} TH=${BENCH_THREADS:-1} SP=${BENCH_SPEED:-default} T=/tmp/enc.tsv R=/tmp/enc-rd.tsv
+  bad=0 AB=0 ins=
   command -v hevc-encx-base > /dev/null 2>&1 && AB=1
-  mkdir -p "$REP"; : > $T; i=1
-  while [ $i -le "$reps" ]; do
-    o="this base"; [ $((i & 1)) = 0 ] && o="base this"; [ $AB = 1 ] || o=this
+  mkdir -p "$REP"; : > $T; : > $R
+  for f in mix /photos/yuv/*.yuv; do
+    [ "$f" = mix ] || [ -f "$f" ] || continue
+    n=$(basename "$f" .yuv) y=; [ "$f" = mix ] || y="--yuv $f"
+    ins="$ins $n" i=1
+    while [ $i -le "$reps" ]; do
+      o="this base"; [ $((i & 1)) = 0 ] && o="base this"; [ $AB = 1 ] || o=this
+      for b in $o; do
+        x=hevc-encx; [ $b = base ] && x=hevc-encx-base
+        r=$($x bench --threads "$TH" --pictures 8 --speed "$SP" $y) && echo "$n $i $b $r" >> $T || bad=1
+      done
+      i=$((i + 1))
+    done
+    o=this; [ $AB = 1 ] && o="this base"
     for b in $o; do
       x=hevc-encx; [ $b = base ] && x=hevc-encx-base
-      r=$($x bench --threads "$TH" --pictures 8) && echo "$i $b $r" >> $T || bad=1
+      r=$($x rd --threads "$TH" --speed "$SP" $y) && echo "$n $b $r" >> $R || bad=1
     done
-    i=$((i + 1))
   done
-  med() { sort -g | awk '{ a[NR] = $1 } END { print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+  med() { sort -g | awk '{ a[NR] = $1 } END { if (NR) print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
+  # sp <input|all> <build>: s/picture; ratio <input|all>; rd <input|all> <build> <column of encx rd>.
+  sp() { awk -v n=$1 -v b=$2 '$3 == b && (n == "all" || $1 == n) { t[$2] += $4 } END { for (k in t) print t[k] }' $T | med; }
+  ratio() { awk -v n=$1 'n == "all" || $1 == n { t[$2, $3] += $4 } END { for (k = 1; t[k, "this"] != ""; k++) if (t[k, "base"] > 0) print t[k, "this"] / t[k, "base"] }' $T | med; }
+  rd() { awk -v n=$1 -v b=$2 -v c=$3 '$2 == b && (n == "all" || $1 == n) { s += $c; v = $c; k++ } END { if (k > 1) print s; else if (k) print v }' $R; }
+  pct() { awk -v t="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%+.2f%%", (t - b) * 100 / b }'; }
   {
-    echo "## hevc-rs encoder: seconds per 1080p picture (lower is better)"; echo
+    echo "## hevc-rs encoder: seconds per 1080p picture (lower is better), bytes and PSNR"; echo
     cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
     echo "CPU: ${cpu:-unknown}."; echo
-    echo "$(nproc) CPUs, $TH thread(s), 8 synthetic 8-bit 1920x1080 pictures, QP 26, median of $reps runs. Times only, no gate."; echo
-    echo "| build | s/picture | bytes |"; echo "|---|---|---|"
-    for b in base this; do
-      grep -q " $b " $T || continue
-      echo "| $b | $(awk -v b=$b '$2 == b { print $3 }' $T | med) | $(awk -v b=$b '$2 == b { print $4; exit }' $T) |"
+    echo "$(nproc) CPUs, $TH thread(s), speed $SP, QP 26. s/picture: 8 8-bit 1920x1080 pictures per input, median of $reps runs; ratio this / base: median of the per-run ratios. Bytes and PSNR (dB, YUV weighted 6:1:1): picture 0, \`encx rd\`. Row all: sum over the inputs. No gate."; echo
+    echo "| input | s/picture base | s/picture this | ratio | bytes base | bytes this | bytes change | PSNR-Y base | PSNR-Y this | PSNR-YUV base | PSNR-YUV this |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|"
+    for n in $ins all; do
+      bb=$(rd $n base 3) bt=$(rd $n this 3) q=
+      [ $n = all ] || q="$(rd $n base 4) | $(rd $n this 4) | $(rd $n base 5) | $(rd $n this 5)"
+      [ $n = all ] && q=" | | |"
+      echo "| $n | $(sp $n base) | $(sp $n this) | $(ratio $n) | $bb | $bt | $(pct "$bt" "$bb") | $q |"
     done
-    if [ $AB = 1 ]; then
-      r=$(awk '{ t[$1, $2] = $3 } END { for (k = 1; t[k, "this"] != ""; k++) if (t[k, "base"] > 0) print t[k, "this"] / t[k, "base"] }' $T | med)
-      echo; echo "Ratio this / base (median of the per-run ratios): $r"
-    fi
   } > "$REP/summary.md"
-  cp $T "$REP/enc.tsv"; [ -s $T ] || bad=1
+  cp $T "$REP/enc.tsv"; cp $R "$REP/enc-rd.tsv"; [ -s $T ] || bad=1
   exit $bad
 fi
 REP=$1 reps=${REPS:-3} W=/work NP=$(nproc) TH=${BENCH_THREADS:-1}

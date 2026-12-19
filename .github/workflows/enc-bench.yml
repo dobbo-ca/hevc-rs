@@ -6,6 +6,11 @@ on:
       base:
         description: A/B mode, a commit or branch built and timed beside this ref (same host per cell); its Cargo.lock must equal this ref's
         default: ''
+      speed:
+        description: Encoder speed of every input (encx --speed)
+        type: choice
+        options: [slow, default, fast]
+        default: default
 permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement).
@@ -13,7 +18,8 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 jobs:
-  # Not a required check, no gate. examples/encx.rs encodes synthetic 1080p pictures; with a base
+  # Not a required check, no gate. examples/encx.rs encodes synthetic 1080p pictures and the
+  # photographs of tests/parity/enc-photos.txt (fetched in the image build, no secret); with a base
   # both builds run in one container, so the ratio compares the same machine.
   enc-bench:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -23,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON('{"include":[{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":1},{"runner":"ubuntu-24.04","arch":"x86","scope":"","threads":4},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":1},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64","threads":4}]}') }}
-    timeout-minutes: 45
+    timeout-minutes: 120
     steps:
       # The CPU model in the job summary (arm64 /proc/cpuinfo has no "model name" line).
       - name: CPU
@@ -60,6 +66,7 @@ jobs:
           build-args: |
             BENCH_RUN=${{ github.run_id }}-${{ github.run_attempt }}
             BENCH_THREADS=${{ matrix.threads }}
+            BENCH_SPEED=${{ inputs.speed || 'default' }}
           cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
           cache-to: type=gha,mode=max,scope=hevc-rs-enc-bench${{ matrix.scope }}
           secrets: |
