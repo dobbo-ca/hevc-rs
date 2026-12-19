@@ -617,7 +617,7 @@ mod gate {
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
     pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
     /// Do not search the split of a block whose 2Nx2N J is at most [`bound`].
-    pub(super) const SKIP_SPLIT_J_BOUND: bool = true;
+    pub(super) const SKIP_SPLIT_J_BOUND: bool = false;
     /// K of [`bound`] in Q8 at `Slow`: the bound is K_Q8 / 256 times lambda per luma sample.
     pub(super) const K_Q8_SLOW: u64 = 256;
     /// K of [`bound`] in Q8 at `Default`; 256 keeps the earlier behaviour.
