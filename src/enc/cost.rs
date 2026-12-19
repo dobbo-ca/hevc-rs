@@ -14,8 +14,7 @@
 //! `log2` by repeated squaring of the mantissa (16 fraction bits, so the error is far below the
 //! 1/256 rounding).
 
-#![allow(dead_code)]
-
+use super::cabac::Bins;
 use crate::cabac::{Ctx, RANGE_TAB_LPS};
 
 /// The cost of a bypass bin, 1 bit.
@@ -79,6 +78,30 @@ pub(crate) fn bin_cost(ctx: Ctx, bin: bool) -> u32 {
     // The packed state is pStateIdx << 1 | valMps, so this is pStateIdx << 1 | is_lps.
     let i = usize::from(ctx.s ^ u8::from(bin));
     COST.get(i).map_or(0, |&c| u32::from(c))
+}
+
+/// A bin sink that adds up the cost of its bins and updates the contexts as the arithmetic
+/// encoder does.
+#[derive(Debug, Default)]
+pub(crate) struct Cost {
+    /// The total cost in 1/256 bit.
+    pub(crate) q8: u64,
+}
+
+impl Bins for Cost {
+    fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
+        self.q8 = self.q8.saturating_add(u64::from(bin_cost(*ctx, bin)));
+        ctx.update(bin);
+    }
+
+    fn bypass(&mut self, _bin: bool) {
+        self.q8 = self.q8.saturating_add(u64::from(BYPASS_COST));
+    }
+
+    fn bypass_bits(&mut self, _v: u32, n: u32) {
+        let bits = u64::from(n.min(32)) * u64::from(BYPASS_COST);
+        self.q8 = self.q8.saturating_add(bits);
+    }
 }
 
 #[cfg(test)]

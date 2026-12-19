@@ -1,24 +1,28 @@
 //! One IDR picture: the slice segment data, the reconstruction and the access unit.
 //!
-//! Every CU is the largest one that fits the picture, up to 32x32, and one transform unit. It is
-//! predicted with DC for luma and chroma (chroma mode 4); the residual of the source is
-//! transformed, quantized with the QP of the picture and written with `residual_coding`. SAO
-//! type is 0. The reconstruction is made by the decoder's own code (`intra::predict`,
+//! Every CU is still the largest one that fits the picture, up to 32x32, and one transform unit.
+//! Its luma and chroma modes are chosen by RD cost (`intra`, `rdo`): for each candidate the
+//! residual of the source is transformed, quantized with the QP of the picture, costed with the
+//! bins of `residual_coding` and reconstructed; the winner is written. SAO type is 0. The
+//! reconstruction is made by the decoder's own code (`intra::predict`,
 //! `transform::reconstruct`, `deblock`, `sao`) over the decoder's `Frame`, so the encoder and
 //! the decoder cannot disagree on a sample; the grids that the syntax depends on (CtDepth,
 //! IntraPredModeY, edges, QpY) are filled in the order of the decoder's CU loop.
 
 use super::api::{Image, plane_size};
-use super::cabac::Enc;
+use super::cabac::{Bins, Enc};
+use super::cost::Cost;
 use super::fdct::forward;
+use super::intra::{luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode};
 use super::nal::{IDR_N_LP, access_unit, access_unit_len, nal_bound};
 use super::ps::{INIT_QP, LOG2_CTB, PsConfig, pps_nal, sps_nal};
 use super::quant::quantize;
+use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, sqrt_lambda_q8};
 use super::residual::residual_coding;
 use super::sei::{Sei, prefix_sei, sei_bound};
 use super::slice::{SliceParams, SliceType, slice_nal};
 use crate::cabac::{Contexts, Ctx, init_type};
-use crate::ctu::{qp_c, split_cu_inc};
+use crate::ctu::{cand_mode, chroma_pred_mode, mpm_list, qp_c, split_cu_inc};
 use crate::deblock::{self, CuEdges};
 use crate::decoder::filter_workers;
 use crate::error::{Error, Result};
@@ -34,8 +38,11 @@ use crate::transform::{TuParams, extent, reconstruct};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Most slice data bytes of one CTB without residual: 602 bins (64 CUs of 8x8 with 9 bins each,
-/// 21 split flags, 4 SAO flags, the end flag) of at most 6 bits.
+/// Most slice data bytes of one CTB without residual. A CU of 8x8 has 7 context-coded bins
+/// (part_mode, prev_intra_luma_pred_flag, intra_chroma_pred_mode, split_transform_flag and 3
+/// cbf) of at most 6 bits and at most 7 bypass bins (5 of rem_intra_luma_pred_mode, 2 of
+/// intra_chroma_pred_mode): 49 bits. With 64 of them, 21 split flags, 4 SAO flags and the end
+/// flag of at most 6 bits each, a CTB has at most 3292 bits, 412 bytes.
 const CTB_BYTES: usize = 512;
 /// Most slice data bytes that the residual data of one CTB adds. Per coefficient (6144 in a
 /// CTB): significance and greater1 flags of at most 6 bits each (a context-coded bin costs at
@@ -210,10 +217,22 @@ impl PicCoder {
             pred: Scratch::default(),
             rs: 0,
             levels: [[0; 1024]; 3],
+            best: [[0; 1024]; 3],
+            orig: [[0; 1024]; 3],
             blk: [0; 1024],
             res: [0; 1024],
+            lambda: 0,
+            sqrt_lambda: 0,
+            w: [256; 3],
             booked: 0,
         };
+        // qP of luma and of each chroma component, as the transform derives it.
+        let qp_y = c.tu_params(0, 2).qp;
+        let (qp_cb, qp_cr) = (c.tu_params(1, 2).qp, c.tu_params(2, 2).qp);
+        let w = |qp: i32| chroma_weight_q8(qp_y - qp);
+        c.lambda = lambda_q8(qp_y)?;
+        c.sqrt_lambda = sqrt_lambda_q8(qp_y)?;
+        c.w = [256, w(qp_cb)?, w(qp_cr)?];
         let done = c.ctus(slice, ctbs, ledger, cancel);
         let booked = c.booked;
         match done.and_then(|()| c.enc.into_bytes()) {
@@ -252,6 +271,119 @@ fn component(c: usize, x0: usize, y0: usize, log2: u32) -> (usize, usize, u32) {
     }
 }
 
+/// The choices of one CU.
+struct Cu {
+    log2: u32,
+    /// IntraPredModeY.
+    mode: u32,
+    /// candModeList of the CU.
+    mpm: [u32; 3],
+    /// intra_chroma_pred_mode.
+    icpm: u32,
+    /// IntraPredModeC.
+    chroma_mode: u32,
+    /// cbf_luma, cbf_cb and cbf_cr.
+    cbf: [bool; 3],
+}
+
+/// coding_unit (7.3.8.5) of a 2Nx2N intra CU that is one transform unit, in syntax order (I
+/// slice, no PCM, no transquant bypass, no cu_qp_delta), with the levels of Y, Cb and Cr.
+fn write_cu<B: Bins>(
+    b: &mut B,
+    ctx: &mut Contexts,
+    cu: &Cu,
+    levels: &[[i32; 1024]; 3],
+) -> Result<()> {
+    if cu.log2 == 3 {
+        // part_mode 2Nx2N, present at the minimum CB size only.
+        b.decision(ctx_at(&mut ctx.part_mode, 0)?, true);
+    }
+    write_luma_mode(b, ctx, cu.mode, cu.mpm);
+    write_chroma_mode(b, ctx, cu.icpm);
+    // split_transform_flag 0: log2 is at most 5 (the largest TB), above 2 and at depth 0.
+    let split = ctx_at(&mut ctx.split_transform_flag, 5 - cu.log2 as usize)?;
+    b.decision(split, false);
+    let [cbf_y, cbf_cb, cbf_cr] = cu.cbf;
+    b.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, cbf_cb);
+    b.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, cbf_cr);
+    b.decision(ctx_at(&mut ctx.cbf_luma, 1)?, cbf_y);
+    for (c, (lv, &coded)) in levels.iter().zip(&cu.cbf).enumerate() {
+        if coded {
+            let (_, _, l) = component(c, 0, 0, cu.log2);
+            let mode = if c == 0 { cu.mode } else { cu.chroma_mode };
+            residual(b, ctx, c, l, mode, lv)?;
+        }
+    }
+    Ok(())
+}
+
+/// residual_coding of component `c`, a block of `l` (log2) predicted with `mode`.
+fn residual<B: Bins>(
+    b: &mut B,
+    ctx: &mut Contexts,
+    c: usize,
+    l: u32,
+    mode: u32,
+    lv: &[i32],
+) -> Result<()> {
+    let p = ResidualParams {
+        log2_size: l,
+        c_idx: c,
+        scan_idx: scan_idx(l, c, mode),
+        transform_skip_allowed: false,
+        bypass: false,
+        sign_hiding: false,
+    };
+    residual_coding(b, ctx, &p, lv)
+}
+
+// The rates below cost only their own syntax elements, from a copy of the contexts. That is
+// exact: luma and chroma use disjoint contexts (the mode flags, cbf_luma and cbf_cb_cr are
+// different fields; the residual ctxInc ranges of chroma in sig_coeff_flag, greater1, greater2,
+// the last position and coded_sub_block_flag are their own), and part_mode and
+// split_transform_flag are the same for every candidate.
+
+/// The rate in 1/256 bit of the luma mode, cbf_luma and the luma residual levels `lv`.
+fn luma_rate(
+    ctx: &Contexts,
+    mode: u32,
+    mpm: [u32; 3],
+    cbf: bool,
+    lv: &[i32],
+    log2: u32,
+) -> Result<u64> {
+    let (mut ctx, mut b) = (ctx.clone(), Cost::default());
+    write_luma_mode(&mut b, &mut ctx, mode, mpm);
+    b.decision(ctx_at(&mut ctx.cbf_luma, 1)?, cbf);
+    if cbf {
+        residual(&mut b, &mut ctx, 0, log2, mode, lv)?;
+    }
+    Ok(b.q8)
+}
+
+/// The rate in 1/256 bit of intra_chroma_pred_mode `icpm` (IntraPredModeC `mode`), cbf_cb,
+/// cbf_cr and the levels `lv` of Cb and Cr, blocks of `l` (log2).
+fn chroma_rate(
+    ctx: &Contexts,
+    icpm: u32,
+    mode: u32,
+    cbf: [bool; 2],
+    lv: [&[i32]; 2],
+    l: u32,
+) -> Result<u64> {
+    let (mut ctx, mut b) = (ctx.clone(), Cost::default());
+    write_chroma_mode(&mut b, &mut ctx, icpm);
+    for coded in cbf {
+        b.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, coded);
+    }
+    for (c, (coded, lv)) in cbf.into_iter().zip(lv).enumerate() {
+        if coded {
+            residual(&mut b, &mut ctx, c + 1, l, mode, lv)?;
+        }
+    }
+    Ok(b.q8)
+}
+
 /// The state of the CTU loop.
 struct Coder<'a> {
     frame: &'a mut Frame,
@@ -264,12 +396,21 @@ struct Coder<'a> {
     pred: Scratch,
     /// CtbAddrInRs of the CTB being coded.
     rs: usize,
-    /// The quantized levels of Y, Cb and Cr of the current block; all zero between blocks.
+    /// The quantized levels of Y, Cb and Cr of the candidate being tried; they stay after it.
     levels: [[i32; 1024]; 3],
-    /// The residual of the current component.
+    /// The levels of the best candidate so far of each component.
+    best: [[i32; 1024]; 3],
+    /// The source of Y, Cb and Cr of the CU, extended past the edge of the picture.
+    orig: [[u16; 1024]; 3],
+    /// The residual that `forward` takes, then the levels that `reconstruct` takes (and clears).
     blk: [i32; 1024],
     /// Scratch of `reconstruct`.
     res: [i32; 1024],
+    /// Lambda and its square root in Q8 at the qP of luma.
+    lambda: u64,
+    sqrt_lambda: u64,
+    /// The distortion weights in Q8 of Y, Cb and Cr.
+    w: [u64; 3],
     /// Bytes booked for the capacity of the output.
     booked: usize,
 }
@@ -360,7 +501,8 @@ impl Coder<'_> {
         Ok(())
     }
 
-    /// coding_unit (7.3.8.5), 2Nx2N intra, and the grids that the decoder fills for it.
+    /// coding_unit (7.3.8.5), 2Nx2N intra with the modes of the lowest RD cost, its
+    /// reconstruction, and the grids that the decoder fills for it.
     fn coding_unit(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) -> Result<()> {
         let n = 1usize << log2;
         let (filter_left, filter_top) =
@@ -373,21 +515,123 @@ impl Coder<'_> {
             filter_top,
         };
         self.frame.fill_ct_depth(x0, y0, n, n, depth as u8)?;
-        self.frame.fill_intra_mode(x0, y0, n, n, 1)?;
-        let Self { enc, ctx, .. } = &mut *self;
-        if log2 == 3 {
-            // part_mode 2Nx2N.
-            enc.decision(ctx_at(&mut ctx.part_mode, 0)?, true);
+        for c in 0..3 {
+            let (x, y, l) = component(c, x0, y0, log2);
+            self.load_source(c, x, y, l)?;
         }
-        enc.decision(&mut ctx.prev_intra_luma_pred_flag, true);
-        // mpm_idx 1: every neighbour is DC or unavailable (DC), so the list is [planar, DC, 26]
-        // and index 1 is DC, the mode that is stored above.
-        enc.bypass_bits(0b10, 2);
-        // intra_chroma_pred_mode 4: chroma uses the luma mode.
-        enc.decision(&mut ctx.intra_chroma_pred_mode, false);
-        self.transform_unit(&edges, x0, y0, log2)?;
+        let (xi, yi) = (x0 as i32, y0 as i32);
+        let a = cand_mode::<true>(self.frame, self.act, x0, y0, xi - 1, yi, false);
+        let b = cand_mode::<true>(self.frame, self.act, x0, y0, xi, yi - 1, true);
+        let mpm = mpm_list::<true>(a, b);
+        let (mode, cbf_y) = self.search_luma(x0, y0, log2, mpm)?;
+        self.frame.fill_intra_mode(x0, y0, n, n, mode as u8)?;
+        let (icpm, chroma_mode, [cbf_cb, cbf_cr]) = self.search_chroma(x0, y0, log2, mode)?;
+        let cu = Cu {
+            log2,
+            mode,
+            mpm,
+            icpm,
+            chroma_mode,
+            cbf: [cbf_y, cbf_cb, cbf_cr],
+        };
+        write_cu(&mut self.enc, &mut self.ctx, &cu, &self.best)?;
+        deblock::mark_tb(self.frame, self.act, &edges, x0, y0, log2)?;
         let qp = i8::try_from(self.qp).map_err(|_| Error::InvalidInput("qp"))?;
         self.frame.fill_qp_y(x0, y0, n, n, qp)
+    }
+
+    /// The luma mode of the lowest RD cost on the shortlist, with `mpm` the candModeList: its
+    /// levels are left in `best[0]` and its reconstruction in the frame. Returns the mode and
+    /// its cbf.
+    fn search_luma(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        mpm: [u32; 3],
+    ) -> Result<(u32, bool)> {
+        let sqrt_lambda = self.sqrt_lambda;
+        let (list, len) = luma_shortlist(mpm, |m| {
+            let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
+            let sad = self.pred_satd(x0, y0, log2, m)?;
+            let rate = sqrt_lambda.saturating_mul(bits) >> 8;
+            Ok(sad.saturating_mul(256).saturating_add(rate))
+        })?;
+        let [w, ..] = self.w;
+        let mut best: Option<(u64, u32, bool)> = None;
+        let mut last = None;
+        for &m in list.get(..len).ok_or(BAD)? {
+            let cbf = self.trial(0, x0, y0, log2, m)?;
+            let [lv, ..] = &self.levels;
+            let r = luma_rate(&self.ctx, m, mpm, cbf, lv, log2)?;
+            if cbf {
+                self.recon(0, x0, y0, log2, false)?;
+            }
+            let d = self.sse(0, x0, y0, log2)?.saturating_mul(w);
+            let j = rd_cost(d, self.lambda, r);
+            if best.is_none_or(|(bj, bm, _)| (j, m) < (bj, bm)) {
+                best = Some((j, m, cbf));
+                self.keep(0, 1 << (2 * log2))?;
+            }
+            last = Some(m);
+        }
+        let (_, mode, cbf) = best.ok_or(BAD)?;
+        if last != Some(mode) {
+            intra::predict::<true>(&mut self.pred, self.frame, self.act, 0, x0, y0, log2, mode)?;
+            if cbf {
+                self.recon(0, x0, y0, log2, true)?;
+            }
+        }
+        Ok((mode, cbf))
+    }
+
+    /// The intra_chroma_pred_mode of the lowest RD cost for the luma mode `luma`: the levels of
+    /// Cb and Cr are left in `best` and their reconstruction in the frame. Returns it, the
+    /// chroma mode and the cbf of Cb and Cr.
+    fn search_chroma(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        luma: u32,
+    ) -> Result<(u32, u32, [bool; 2])> {
+        let (x, y, l) = component(1, x0, y0, log2);
+        let [_, w_cb, w_cr] = self.w;
+        let mut best: Option<(u64, u32, u32, [bool; 2])> = None;
+        // The 5 chroma modes are distinct (Table 8-2 puts 34 in place of the luma mode).
+        for icpm in 0..=4 {
+            let mode = chroma_pred_mode::<true>(icpm, luma);
+            let cbf_cb = self.trial(1, x, y, l, mode)?;
+            let cbf = [cbf_cb, self.trial(2, x, y, l, mode)?];
+            let [_, cb, cr] = &self.levels;
+            let lv = [cb.as_slice(), cr.as_slice()];
+            let r = chroma_rate(&self.ctx, icpm, mode, cbf, lv, l)?;
+            let mut d = 0u64;
+            for ((c, coded), w) in [1, 2].into_iter().zip(cbf).zip([w_cb, w_cr]) {
+                if coded {
+                    self.recon(c, x, y, l, false)?;
+                }
+                let e = self.sse(c, x, y, l)?.saturating_mul(w);
+                d = d.saturating_add(e);
+            }
+            let j = rd_cost(d, self.lambda, r);
+            if best.is_none_or(|(bj, bi, ..)| (j, icpm) < (bj, bi)) {
+                best = Some((j, icpm, mode, cbf));
+                self.keep(1, 1 << (2 * l))?;
+                self.keep(2, 1 << (2 * l))?;
+            }
+        }
+        let (_, icpm, mode, cbf) = best.ok_or(BAD)?;
+        if icpm != 4 {
+            // Not the last one tried: predict and reconstruct it again.
+            for (c, coded) in [1, 2].into_iter().zip(cbf) {
+                intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
+                if coded {
+                    self.recon(c, x, y, l, true)?;
+                }
+            }
+        }
+        Ok((icpm, mode, cbf))
     }
 
     /// The transform parameters of component `c`, a block of `log2` samples: qP of 8.6.2 as the
@@ -417,80 +661,104 @@ impl Coder<'_> {
         }
     }
 
-    /// Predicts component `c` of the CU at luma (x0, y0) with DC and leaves the quantized
-    /// residual of the source in `levels[c]`. True when a level is not zero (the cbf). The
-    /// source is extended past its edge by repeating the last row and column.
-    fn quantized(&mut self, c: usize, x0: usize, y0: usize, log2: u32) -> Result<bool> {
-        let (x, y, l) = component(c, x0, y0, log2);
-        intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, 1)?;
-        let tu = self.tu_params(c, l);
+    /// Copies the source of component `c` over the block of `l` (log2) at (x, y) into
+    /// `orig[c]`, extended past the edge of the picture by repeating the last row and column.
+    fn load_source(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
         let n = 1usize << l;
         let (w, h) = (self.src.width as usize, self.src.height as usize);
         let (pw, ph) = plane_size(c, w, h);
         let src = *self.src.planes.get(c).ok_or(BAD)?;
         let src_stride = *self.src.strides.get(c).ok_or(BAD)?;
-        let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
-        let stride = *self.frame.stride.get(c).ok_or(BAD)?;
+        let orig = self.orig.get_mut(c).ok_or(BAD)?.as_mut_slice();
         for j in 0..n {
             let src_row = (y + j).min(ph.saturating_sub(1)).checked_mul(src_stride);
             let src_row = src_row.ok_or(BAD)?;
-            let row = (y + j) * stride + x;
             for i in 0..n {
                 let s = get(src, src_row + (x + i).min(pw.saturating_sub(1)))?;
+                put(orig, j * n + i, s)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `blk` = `orig[c]` minus the frame over the block of `l` (log2) at (x, y).
+    fn diff(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
+        let n = 1usize << l;
+        let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
+        let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
+        let stride = *self.frame.stride.get(c).ok_or(BAD)?;
+        for j in 0..n {
+            let row = (y + j) * stride + x;
+            for i in 0..n {
+                let s = get(orig, j * n + i)?;
                 let p = get(plane, row + i)?;
                 put(&mut self.blk, j * n + i, i32::from(s) - i32::from(p))?;
             }
         }
+        Ok(())
+    }
+
+    /// Predicts component `c` over the block of `l` (log2) at (x, y) with `mode` and leaves the
+    /// quantized residual of the source in `levels[c]`. True when a level is not zero (the cbf).
+    fn trial(&mut self, c: usize, x: usize, y: usize, l: u32, mode: u32) -> Result<bool> {
+        intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
+        self.diff(c, x, y, l)?;
+        let tu = self.tu_params(c, l);
         let out = self.levels.get_mut(c).ok_or(BAD)?;
         forward(&self.blk, l, tu.bit_depth, tu.dst, out)?;
         quantize(out, tu.qp, l, tu.bit_depth)
     }
 
-    /// transform_tree and transform_unit (7.3.8.8, 7.3.8.10) of a CU that is one transform
-    /// block, its reconstruction and its deblocking edges.
-    fn transform_unit(&mut self, edges: &CuEdges, x0: usize, y0: usize, log2: u32) -> Result<()> {
-        let mut cbf = [false; 3];
-        for (c, coded) in cbf.iter_mut().enumerate() {
-            *coded = self.quantized(c, x0, y0, log2)?;
+    /// The SATD of the luma prediction with `mode` of the block of `l` (log2) at (x, y).
+    fn pred_satd(&mut self, x: usize, y: usize, l: u32, mode: u32) -> Result<u64> {
+        intra::predict::<true>(&mut self.pred, self.frame, self.act, 0, x, y, l, mode)?;
+        self.diff(0, x, y, l)?;
+        satd(&self.blk, l)
+    }
+
+    /// Adds the residual of the levels of component `c` (of `best[c]` or of `levels[c]`) to the
+    /// prediction in the frame over the block of `l` (log2) at (x, y).
+    fn recon(&mut self, c: usize, x: usize, y: usize, l: u32, from_best: bool) -> Result<()> {
+        let n = 1usize << l;
+        let tu = self.tu_params(c, l);
+        let levels = if from_best { &self.best } else { &self.levels };
+        let lv = levels.get(c).and_then(|v| v.get(..n * n)).ok_or(BAD)?;
+        let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
+        for (b, &v) in blk.iter_mut().zip(lv) {
+            *b = v;
         }
-        let [cbf_y, cbf_cb, cbf_cr] = cbf;
-        let Self {
-            enc, ctx, levels, ..
-        } = &mut *self;
-        let split = ctx_at(&mut ctx.split_transform_flag, 5 - log2 as usize)?;
-        enc.decision(split, false);
-        enc.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, cbf_cb);
-        enc.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, cbf_cr);
-        enc.decision(ctx_at(&mut ctx.cbf_luma, 1)?, cbf_y);
-        for (c, (lv, &coded)) in levels.iter().zip(&cbf).enumerate() {
-            if !coded {
-                continue;
+        let ext = extent(blk, n);
+        let (frame, act, res) = (&mut *self.frame, self.act, &mut self.res);
+        reconstruct::<true>(frame, act, c, x, y, blk, ext, res, &tu)
+    }
+
+    /// The sum of squared differences between the frame and `orig[c]` over the whole block of
+    /// `l` (log2) at (x, y), including any part past the edge of the picture.
+    fn sse(&self, c: usize, x: usize, y: usize, l: u32) -> Result<u64> {
+        let n = 1usize << l;
+        let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
+        let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
+        let stride = *self.frame.stride.get(c).ok_or(BAD)?;
+        let mut sum = 0u64;
+        for j in 0..n {
+            let row = (y + j) * stride + x;
+            for i in 0..n {
+                let d = i32::from(get(plane, row + i)?) - i32::from(get(orig, j * n + i)?);
+                let d = u64::from(d.unsigned_abs());
+                sum = sum.saturating_add(d * d);
             }
-            let (_, _, l) = component(c, x0, y0, log2);
-            let p = ResidualParams {
-                log2_size: l,
-                c_idx: c,
-                scan_idx: scan_idx(l, c, 1),
-                transform_skip_allowed: false,
-                bypass: false,
-                sign_hiding: false,
-            };
-            residual_coding(enc, ctx, &p, lv.get(..1 << (2 * l)).ok_or(BAD)?)?;
         }
-        for (c, &coded) in cbf.iter().enumerate() {
-            if !coded {
-                continue;
-            }
-            let (x, y, l) = component(c, x0, y0, log2);
-            let n = 1usize << l;
-            let tu = self.tu_params(c, l);
-            let coeffs = self.levels.get_mut(c).and_then(|v| v.get_mut(..n * n));
-            let coeffs = coeffs.ok_or(BAD)?;
-            let ext = extent(coeffs, n);
-            let (frame, act, res) = (&mut *self.frame, self.act, &mut self.res);
-            reconstruct::<true>(frame, act, c, x, y, coeffs, ext, res, &tu)?;
+        Ok(sum)
+    }
+
+    /// Keeps the first `len` levels of component `c` in `best[c]`.
+    fn keep(&mut self, c: usize, len: usize) -> Result<()> {
+        let from = self.levels.get(c).and_then(|v| v.get(..len)).ok_or(BAD)?;
+        let to = self.best.get_mut(c).ok_or(BAD)?;
+        for (t, &f) in to.iter_mut().zip(from) {
+            *t = f;
         }
-        deblock::mark_tb(self.frame, self.act, edges, x0, y0, log2)
+        Ok(())
     }
 }
 
@@ -501,6 +769,7 @@ mod tests {
     use crate::ctu::{SliceState, decode_slice_segment};
     use crate::enc::Layout;
     use crate::enc::ps::tests::config;
+    use crate::enc::residual::tests::cases as residual_cases;
     use crate::ledger::SMALL;
     use crate::ps::tests::ledger;
     use crate::ps::{Pps, Sps};
@@ -663,8 +932,48 @@ mod tests {
             if cfg.width == 130 {
                 assert!(f.edge_v.contains(&2), "{what} no edge");
                 assert!(f.ct_depth.iter().any(|&d| d > 0), "{what} no depth");
+                assert!(f.intra_mode.iter().any(|&m| m != 1), "{what} only DC");
             }
         }
+    }
+
+    /// The bins of a CU-like sequence for residual block `k`: a luma mode, a chroma mode, three
+    /// cbf flags and the residual.
+    fn cu_bins<B: Bins>(b: &mut B, ctx: &mut Contexts, k: usize, p: &ResidualParams, lv: &[i32]) {
+        let mode = (k % 35) as u32;
+        let mpm = mpm_list::<true>((k * 3 % 35) as u32, (k * 7 % 35) as u32);
+        write_luma_mode(b, ctx, mode, mpm);
+        write_chroma_mode(b, ctx, (k % 5) as u32);
+        b.decision(&mut ctx.cbf_cb_cr[0], k.is_multiple_of(2));
+        b.decision(&mut ctx.cbf_cb_cr[0], k.is_multiple_of(3));
+        b.decision(&mut ctx.cbf_luma[1], true);
+        residual_coding(b, ctx, p, lv).unwrap();
+    }
+
+    #[test]
+    fn cost_sink_matches_the_encoder() {
+        let mut enc = Enc::new();
+        let mut cost = Cost::default();
+        let mut ectx = Contexts::init(26, 0);
+        let mut cctx = ectx.clone();
+        for (k, (log2, c_idx, scan_idx, lv)) in residual_cases().into_iter().enumerate() {
+            let p = ResidualParams {
+                log2_size: log2,
+                c_idx,
+                scan_idx,
+                transform_skip_allowed: false,
+                bypass: false,
+                sign_hiding: false,
+            };
+            cu_bins(&mut enc, &mut ectx, k, &p, &lv);
+            cu_bins(&mut cost, &mut cctx, k, &p, &lv);
+        }
+        assert_eq!(ectx, cctx);
+        enc.terminate(true);
+        let bits = enc.bit_len() as u64;
+        let est = cost.q8 / 256;
+        println!("cost sink {est} bits, encoder {bits} bits");
+        assert!(est.abs_diff(bits) <= bits / 50, "{est} against {bits}");
     }
 
     #[test]

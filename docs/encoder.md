@@ -449,6 +449,11 @@ and by browsers. These hold from task E4 and are tested in this crate:
   GitHub-hosted `ubuntu-24.04` (x86_64): interim 40 min at 1 thread and 12 min at 4 threads,
   final 10 min and 3 min. Reported from E6 (intra: seconds per 1080p picture, no bar before E9;
   inter from E10: minutes per minute of video, extrapolated from a 10 s clip).
+- **Speed targets (accepted 2026-12-17).** Seconds per 1080p intra picture: `Default` 1.0 s at
+  1 thread and 0.30 s at 4 threads; `Fast` 0.4 s and 0.12 s. The 4-thread numbers apply from
+  E13 (WPP). Derivation: the final target above, 10 min at 1 thread and 3 min at 4 threads per
+  minute of 1080p30 (1800 pictures), is 0.33 s and 0.10 s per picture on average, and an intra
+  picture may cost about 3 times the average.
 - **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
@@ -614,9 +619,33 @@ Global rules for every task:
 
 ### E7 Intra RD
 
+- E7 lands in four steps: mode search; CU quadtree and `Speed`; TU tree, NxN and chroma 4x4;
+  RDOQ-light. Each step passes the RD test against E5 and the round trips, and runs the oracle
+  job before merge.
 - `rdo.rs`, `intra.rs`, `cu.rs`: CU quadtree 64 to 8, TU split, the mode search and RDOQ-light of
   section 5; `Slow` and `Fast`.
 - Tests: RD cost falls against E5 on the synthetic set; round trips at every speed.
+- Done in E7 so far:
+  - `rdo.rs`:
+    - lambda by qP (0.57 * 2^((qP - 12) / 3), HM's intra factor) and its square root, as Q8
+      tables from integer `const fn`s;
+    - J = D * 256 + lambda * R in `u64` (R in 1/256 bit);
+    - chroma SSE weighted by 2^((QpY - QpC) / 3) in Q8;
+    - SATD by Hadamard 8x8 (4x4 for 4x4 blocks) with HM's normalisation.
+  - Rate from real bin costs: `Bins` is implemented by the CABAC encoder and by `cost::Cost`,
+    which updates contexts the same way. `residual_coding` and the CU writer are generic over
+    it, and each candidate starts from a copy of the contexts. A unit test compares the
+    contexts and the bit count of the two sinks.
+  - Luma mode search (the `Default` set of section 5 until `Speed` is wired):
+    - SATD of planar, DC and modes 2 to 34 in steps of 4, refined by ±2 then ±1 around the best
+      angular mode;
+    - full RD on the best 3 plus the 3 MPMs;
+    - modes coded with prev_intra_luma_pred_flag, mpm_idx or rem_intra_luma_pred_mode.
+  - Chroma: full RD on the 5 intra_chroma_pred_mode values after luma.
+  - Distortion is the SSE of the reconstruction before the in-loop filters, against the source
+    extended past its edge, over the whole block. Ties go to the lower mode index.
+  - CU shape still E5's: the largest CU that fits, up to 32x32, one TU.
+  - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
 
 ### E8 Filters and Main 10
 

@@ -184,7 +184,9 @@ pub(crate) fn qp_c(qpi: i32) -> i32 {
 }
 
 /// Table 8-2 for ChromaArrayType 1.
-pub(crate) fn chroma_pred_mode(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
+///
+/// `ENC`: one instance per caller (docs/encoder.md section 11).
+pub(crate) fn chroma_pred_mode<const ENC: bool>(intra_chroma_pred_mode: u32, luma: u32) -> u32 {
     let m = match intra_chroma_pred_mode {
         0 => 0,
         1 => 26,
@@ -210,8 +212,10 @@ pub(crate) fn split_cu_inc(frame: &Frame, act: &Active, x0: usize, y0: usize, de
 }
 
 /// 8.4.2 candidate mode of the neighbour (xn, yn) of the PB at (x, y).
+///
+/// `ENC`: one instance per caller (docs/encoder.md section 11).
 #[inline]
-pub(crate) fn cand_mode(
+pub(crate) fn cand_mode<const ENC: bool>(
     frame: &Frame,
     act: &Active,
     x: usize,
@@ -232,8 +236,10 @@ pub(crate) fn cand_mode(
 }
 
 /// 8.4.2 candModeList from the candidate modes `a` (left) and `b` (above).
+///
+/// `ENC`: one instance per caller (docs/encoder.md section 11).
 #[inline]
-pub(crate) fn mpm_list(a: u32, b: u32) -> [u32; 3] {
+pub(crate) fn mpm_list<const ENC: bool>(a: u32, b: u32) -> [u32; 3] {
     if a == b {
         if a < 2 {
             [0, 1, 26]
@@ -1175,9 +1181,9 @@ impl Dec<'_, '_> {
         let mut first_mode = 1;
         for (i, &flag) in prev.iter().enumerate().take(parts) {
             let (x, y) = (x0 + (i & 1) * pb, y0 + (i >> 1) * pb);
-            let a = cand_mode(self.frame, self.act, x, y, x as i32 - 1, y as i32, false);
-            let b = cand_mode(self.frame, self.act, x, y, x as i32, y as i32 - 1, true);
-            let mut l = mpm_list(a, b);
+            let a = cand_mode::<false>(self.frame, self.act, x, y, x as i32 - 1, y as i32, false);
+            let b = cand_mode::<false>(self.frame, self.act, x, y, x as i32, y as i32 - 1, true);
+            let mut l = mpm_list::<false>(a, b);
             let mode = if flag {
                 // mpm_idx: TR cMax 2, bypass.
                 let idx = if !self.cabac.bypass()? {
@@ -1208,7 +1214,7 @@ impl Dec<'_, '_> {
             } else {
                 4
             };
-            self.cu.chroma_mode = chroma_pred_mode(icpm, first_mode);
+            self.cu.chroma_mode = chroma_pred_mode::<false>(icpm, first_mode);
         }
         Ok(())
     }
@@ -1462,13 +1468,13 @@ mod tests {
     #[test]
     fn chroma_mode_table_8_2() {
         // intra_chroma_pred_mode 0..=3 give 0, 26, 10, 1 unless equal to the luma mode (then 34).
-        assert_eq!(chroma_pred_mode(0, 5), 0);
-        assert_eq!(chroma_pred_mode(0, 0), 34);
-        assert_eq!(chroma_pred_mode(1, 26), 34);
-        assert_eq!(chroma_pred_mode(2, 10), 34);
-        assert_eq!(chroma_pred_mode(3, 1), 34);
-        assert_eq!(chroma_pred_mode(3, 7), 1);
-        assert_eq!(chroma_pred_mode(4, 33), 33);
+        assert_eq!(chroma_pred_mode::<false>(0, 5), 0);
+        assert_eq!(chroma_pred_mode::<false>(0, 0), 34);
+        assert_eq!(chroma_pred_mode::<false>(1, 26), 34);
+        assert_eq!(chroma_pred_mode::<false>(2, 10), 34);
+        assert_eq!(chroma_pred_mode::<false>(3, 1), 34);
+        assert_eq!(chroma_pred_mode::<false>(3, 7), 1);
+        assert_eq!(chroma_pred_mode::<false>(4, 33), 33);
     }
 
     /// QP of the contexts in these tests.

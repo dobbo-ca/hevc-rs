@@ -19,6 +19,9 @@ use std::alloc::{GlobalAlloc, Layout as MemLayout, System};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 
+#[path = "common/synth.rs"]
+mod synth;
+
 struct Counting;
 
 thread_local! {
@@ -851,10 +854,124 @@ fn stream_hash() -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0x81af_6ecc_7b55_6903;
+const STREAM_HASH: u64 = 0xe5f3_4cce_1861_3c32;
 
 #[test]
 fn same_bytes_on_every_architecture() {
     let h = stream_hash();
     assert_eq!(h, STREAM_HASH, "stream hash {h:#018x}");
+}
+
+/// Lambda of the rate-distortion cost in Q8 at qP 26.
+const LAMBDA_Q8: u64 = 3706;
+
+/// (input, bytes, sse) of the E5 encoder over 3 pictures, printed by this test on E5 (identical
+/// on x86_64 and arm64).
+const E5_RD: [(&str, u64, u64); 10] = [
+    ("flat-64x64", 67, 0),
+    ("gradient-64x64", 4673, 234201),
+    ("noise-64x64", 11329, 329370),
+    ("edges-64x64", 4813, 116473),
+    ("mix-64x64", 4040, 158160),
+    ("flat-202x118", 157, 0),
+    ("gradient-202x118", 27559, 1298939),
+    ("noise-202x118", 68191, 1988878),
+    ("edges-202x118", 28743, 815008),
+    ("mix-202x118", 33926, 1172186),
+];
+
+/// J = D + lambda * R, in integers: sse * 256 + lambda_q8 * 8 * bytes.
+fn rd_j(bytes: u64, sse: u64) -> u64 {
+    sse * 256 + LAMBDA_Q8 * 8 * bytes
+}
+
+fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
+    Image {
+        width: w as u32,
+        height: h as u32,
+        bit_depth: 8,
+        layout: Layout::Yuv420,
+        planes: planes.each_ref().map(Vec::as_slice),
+        strides: [w, w / 2, w / 2],
+    }
+}
+
+#[test]
+fn rd_cost_not_above_e5() {
+    let color = ColorInfo {
+        colour_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coeffs: 1,
+        full_range: false,
+        chroma_sample_loc: None,
+    };
+    let timing = VideoTiming {
+        timescale: 25,
+        min_gap: Some(1),
+        decode_delay: 0,
+    };
+    let (opts, limits) = (EncodeOptions::default(), Limits::default());
+    let cancel = AtomicBool::new(false);
+    let mut rows = Vec::new();
+    for (w, h) in [(64, 64), (202, 118)] {
+        for p in synth::PATTERNS {
+            let pics: Vec<_> = (0..3).map(|k| synth::picture(p, w, h, k)).collect();
+            let images: Vec<_> = pics.iter().map(|q| rd_image(q, w, h)).collect();
+            let mut frames = Vec::new();
+            for (k, image) in images.iter().enumerate() {
+                frames.push(FrameIn {
+                    image,
+                    tag: k as u64,
+                    force_idr: false,
+                    sei: &[],
+                    rpu: None,
+                });
+            }
+            let new = Encoder::new(w as u32, h as u32, 8, &color, &timing, &opts, &limits);
+            let mut enc = new.unwrap();
+            let out = hevc::fuzzing::encode_debug(&mut enc, &frames, &cancel);
+            let out = out.unwrap();
+            let mut bytes = 0;
+            let mut sse = 0;
+            for ((unit, recon), pic) in out.iter().zip(&pics) {
+                bytes += unit.data.len() as u64;
+                for (plane, src) in recon.iter().zip(pic) {
+                    let Samples::U8(got) = plane else {
+                        panic!("8 bit");
+                    };
+                    assert_eq!(got.len(), src.len());
+                    for (&a, &b) in got.iter().zip(src) {
+                        let d = i64::from(a) - i64::from(b);
+                        sse += (d * d) as u64;
+                    }
+                }
+            }
+            rows.push((format!("{p}-{w}x{h}"), bytes, sse));
+        }
+    }
+    let mut table = String::new();
+    for (name, bytes, sse) in &rows {
+        let j = rd_j(*bytes, *sse);
+        println!("rd {name} bytes={bytes} sse={sse} j={j}");
+        table += &format!("({name:?}, {bytes}, {sse}), ");
+    }
+    let table = table.trim_end_matches(", ");
+    println!("const E5_RD: [(&str, u64, u64); 10] = [{table}];");
+    let mut costs = Vec::new();
+    let (mut sum, mut base_sum) = (0, 0);
+    for ((name, bytes, sse), (base_name, base_bytes, base_sse)) in rows.iter().zip(E5_RD) {
+        assert_eq!(name, base_name);
+        let (j, base_j) = (rd_j(*bytes, *sse), rd_j(base_bytes, base_sse));
+        sum += j;
+        base_sum += base_j;
+        costs.push((name, j, base_j));
+    }
+    println!("rd sum j={sum} baseline={base_sum}");
+    for (name, j, base_j) in costs {
+        assert!(j <= base_j, "{name}: above E5: j={j} base={base_j}");
+        if name.starts_with("gradient-") {
+            assert!(j < base_j, "{name}: not below E5: j={j} base={base_j}");
+        }
+    }
+    assert!(sum < base_sum, "rd sum not below E5");
 }

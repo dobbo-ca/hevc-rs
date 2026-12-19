@@ -4,14 +4,14 @@
 
 use crate::error::{Error, Result};
 
-/// Quantizer scale of qP % 6 (HM `g_quantScales`): `QUANT_SCALE[i] * levelScale[i] * 16` is
-/// close to 2^24, so the two cancel against the decoder's bdShift.
+/// Quantizer scale of qP % 6 (HM `g_quantScales`, TComRom.cpp): `QUANT_SCALE[i] *
+/// levelScale[i] * 16` is close to 2^24, so the two cancel against the decoder's bdShift.
 const QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
 
 /// Quantizes the `1 << (2 * log2)` coefficients in place and returns whether any level is
 /// non-zero (the coded block flag). `qp` is qP of 8.6.2, QpBdOffset included. The level is
 /// `sign(c) * ((|c| * scale + offset) >> qbits)` clipped to 16 bits, with the offset 171 / 512
-/// of one step (about 1/3: the dead zone of HM for intra blocks).
+/// of one step (about 1/3: the dead zone of HM for intra blocks, xQuant in TComTrQuant.cpp).
 pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -> Result<bool> {
     const BAD: Error = Error::InvalidInput("quantize");
     if !(0..=99).contains(&qp) || !(2..=5).contains(&log2) || !(8..=10).contains(&bit_depth) {

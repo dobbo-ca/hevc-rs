@@ -3,9 +3,10 @@
 //! decoder's `residual::residual_coding` and takes the context choices from the same helpers
 //! (`residual::g1_inc` and the others). The greater1Ctx and cRiceParam updates (`g1_next`,
 //! `rice_next`) are the writer's own copies of the decoder's lines (docs/encoder.md, E5); the
-//! round trips through the decoder in the tests check that the two agree.
+//! round trips through the decoder in the tests check that the two agree. The writer is generic
+//! over the bin sink ([`Bins`]): the arithmetic encoder, or `cost::Cost` for the rate.
 
-use super::cabac::Enc;
+use super::cabac::Bins;
 use crate::cabac::{Contexts, Ctx};
 use crate::error::{Error, Result};
 use crate::residual::{
@@ -53,7 +54,12 @@ fn last_bins(v: u32) -> (u32, u32, u32) {
 }
 
 /// last_sig_coeff_{x,y}_prefix: `prefix` ones and, below cMax, a zero.
-fn write_prefix(enc: &mut Enc, ctxs: &mut [Ctx], p: &ResidualParams, prefix: u32) -> Result<()> {
+fn write_prefix<B: Bins>(
+    enc: &mut B,
+    ctxs: &mut [Ctx],
+    p: &ResidualParams,
+    prefix: u32,
+) -> Result<()> {
     let (offset, shift) = last_ctx(p.log2_size, p.c_idx);
     let c_max = (p.log2_size << 1) - 1;
     for b in 0..c_max.min(prefix + 1) {
@@ -64,16 +70,19 @@ fn write_prefix(enc: &mut Enc, ctxs: &mut [Ctx], p: &ResidualParams, prefix: u32
 }
 
 /// coeff_abs_level_remaining `v` with Rice parameter `rice` (9.3.3.11).
-fn write_remaining(enc: &mut Enc, rice: u32, v: u32) {
-    let ones = |enc: &mut Enc, k: u32| (0..k).for_each(|_| enc.bypass(true));
+fn write_remaining<B: Bins>(enc: &mut B, rice: u32, v: u32) {
     if v < 4 << rice {
-        ones(enc, v >> rice);
+        for _ in 0..v >> rice {
+            enc.bypass(true);
+        }
         enc.bypass(false);
         enc.bypass_bits(v & ((1 << rice) - 1), rice);
     } else {
         let w = (v - (2 << rice)) >> rice;
         let m = (31 - w.leading_zeros()) - 1;
-        ones(enc, 4 + m);
+        for _ in 0..4 + m {
+            enc.bypass(true);
+        }
         enc.bypass(false);
         enc.bypass_bits(v - (((2 << m) + 2) << rice), m + 1 + rice);
     }
@@ -82,8 +91,8 @@ fn write_remaining(enc: &mut Enc, rice: u32, v: u32) {
 /// Writes one residual block: `coeffs` is raster, `coeffs[y * n + x]` with n = 1 << log2_size,
 /// and has at least one non-zero entry of at most 32768 in magnitude. The decoder reads back
 /// the same coefficients.
-pub(crate) fn residual_coding(
-    enc: &mut Enc,
+pub(crate) fn residual_coding<B: Bins>(
+    enc: &mut B,
     ctx: &mut Contexts,
     p: &ResidualParams,
     coeffs: &[i32],
@@ -255,10 +264,11 @@ pub(crate) fn residual_coding(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bits::BitReader;
     use crate::cabac::Cabac;
+    use crate::enc::cabac::Enc;
     use crate::transform::extent;
 
     const QP: i32 = 30;
@@ -321,7 +331,7 @@ mod tests {
         c
     }
 
-    fn cases() -> Vec<(u32, usize, u32, Vec<i32>)> {
+    pub(crate) fn cases() -> Vec<(u32, usize, u32, Vec<i32>)> {
         let mut s = 5u64;
         let mut v = Vec::new();
         for log2 in 2..=5u32 {

@@ -14,6 +14,31 @@
 use crate::cabac::Ctx;
 use crate::error::{Error, Result};
 
+/// Where bins go: the arithmetic encoder writes them, `cost::Cost` adds up their cost.
+pub(crate) trait Bins {
+    /// A context-coded bin; `ctx` is updated.
+    fn decision(&mut self, ctx: &mut Ctx, bin: bool);
+    /// A bypass bin.
+    fn bypass(&mut self, bin: bool);
+    /// The low `n` bits of `v` (`n` at most 32; more means 32) as bypass bins, the most
+    /// significant first.
+    fn bypass_bits(&mut self, v: u32, n: u32);
+}
+
+impl Bins for Enc {
+    fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
+        Enc::decision(self, ctx, bin);
+    }
+
+    fn bypass(&mut self, bin: bool) {
+        Enc::bypass(self, bin);
+    }
+
+    fn bypass_bits(&mut self, v: u32, n: u32) {
+        Enc::bypass_bits(self, v, n);
+    }
+}
+
 /// The arithmetic encoder and its output bytes.
 #[derive(Debug)]
 pub(crate) struct Enc {
