@@ -1,9 +1,12 @@
 //! `encx oracle <out-dir>` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
 //! with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
-//! synthetic input at every speed. `encx bench [--threads N] [--pictures N] [--speed S]` encodes N
-//! (default 8) synthetic 1920x1080 pictures at speed S (`slow`, `default` or `fast`; default
-//! `default`) and prints `<seconds per picture> <bytes>`. Exit 2 on bad usage. Needs the feature
-//! `fuzzing`.
+//! synthetic input at every speed. `encx bench [--threads N] [--pictures N] [--speed S] [--yuv F]`
+//! encodes N (default 8) synthetic 1920x1080 pictures at speed S (`slow`, `default` or `fast`;
+//! default `default`) and prints `<seconds per picture> <bytes>`. With `--yuv F` the pictures are
+//! the 8-bit 4:2:0 1920x1080 frames of the raw file F, repeated cyclically to N. `encx rd` (same
+//! options) encodes picture 0 once, not timed, and prints `<bytes> <psnr_y> <psnr_yuv>` of its
+//! reconstruction (PSNR 10 log10(255^2 / MSE) per plane, 99.9999 for MSE 0; psnr_yuv weighs Y, Cb
+//! and Cr 6:1:1). Exit 2 on bad usage. Needs the feature `fuzzing`.
 
 use hevc::{
     ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Speed, VideoTiming,
@@ -139,8 +142,11 @@ fn oracle(dir: &str) {
     }
 }
 
-fn bench(mut args: impl Iterator<Item = String>) {
-    let (mut threads, mut n, mut speed) = (None, 8, Speed::Default);
+/// The options of `bench` and `rd`: threads, pictures, speed and the raw file.
+fn options(
+    mut args: impl Iterator<Item = String>,
+) -> (Option<usize>, usize, Speed, Option<String>) {
+    let (mut threads, mut n, mut speed, mut yuv) = (None, 8, Speed::Default, None);
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();
         let named = SPEEDS.iter().find(|s| s.1 == v);
@@ -148,11 +154,39 @@ fn bench(mut args: impl Iterator<Item = String>) {
             ("--threads", Some(t), _) => threads = Some(t),
             ("--pictures", Some(c), _) => n = c,
             ("--speed", _, Some(&(s, _))) => speed = s,
+            ("--yuv", _, _) => yuv = Some(v),
             _ => usage(),
         }
     }
+    (threads, n, speed, yuv)
+}
+
+/// N 1920x1080 pictures: the synthetic mix, or the frames of the raw 8-bit 4:2:0 file, repeated.
+fn pictures(yuv: Option<&str>, n: usize) -> Vec<[Vec<u16>; 3]> {
+    const FRAME: usize = 1920 * 1080 * 3 / 2;
+    let Some(path) = yuv else {
+        return (0..n).map(|k| picture("mix", 1920, 1080, k)).collect();
+    };
+    let data = std::fs::read(path).unwrap();
+    if data.is_empty() || !data.len().is_multiple_of(FRAME) {
+        eprintln!("{path}: {} bytes, not a multiple of {FRAME}", data.len());
+        std::process::exit(2);
+    }
+    let frames = data.len() / FRAME;
+    (0..n)
+        .map(|k| {
+            let f = &data[(k % frames) * FRAME..][..FRAME];
+            let (y, c) = f.split_at(1920 * 1080);
+            let (u, v) = c.split_at(1920 * 1080 / 4);
+            [y, u, v].map(|p| p.iter().map(|&s| u16::from(s)).collect::<Vec<_>>())
+        })
+        .collect()
+}
+
+fn bench(args: impl Iterator<Item = String>) {
+    let (threads, n, speed, yuv) = options(args);
     let (w, h) = (1920, 1080);
-    let pics: Vec<_> = (0..n).map(|k| picture("mix", w, h, k)).collect();
+    let pics = pictures(yuv.as_deref(), n);
     let images: Vec<_> = pics.iter().map(|q| image(q, w, h)).collect();
     let mut enc = encoder(w, h, threads, speed).unwrap();
     let cancel = AtomicBool::new(false);
@@ -168,6 +202,38 @@ fn bench(mut args: impl Iterator<Item = String>) {
     println!("{:.6} {bytes}", secs / n as f64);
 }
 
+fn rd(args: impl Iterator<Item = String>) {
+    let (threads, _, speed, yuv) = options(args);
+    let (w, h) = (1920, 1080);
+    let pics = pictures(yuv.as_deref(), 1);
+    let img = image(&pics[0], w, h);
+    let mut enc = encoder(w, h, threads, speed).unwrap();
+    let cancel = AtomicBool::new(false);
+    let out = encode_debug(&mut enc, &[frame(&img, 0)], &cancel).unwrap();
+    let bytes: usize = out.iter().map(|(u, _)| u.data.len()).sum();
+    let psnr: Vec<f64> = pics[0]
+        .iter()
+        .zip(&out[0].1)
+        .map(|(src, rec)| {
+            let hevc::Samples::U8(rec) = rec else {
+                panic!("8 bit");
+            };
+            let sse: u64 = src
+                .iter()
+                .zip(rec)
+                .map(|(&a, &b)| u64::from(a.abs_diff(u16::from(b))).pow(2))
+                .sum();
+            if sse == 0 {
+                99.9999
+            } else {
+                10.0 * (255.0 * 255.0 * src.len() as f64 / sse as f64).log10()
+            }
+        })
+        .collect();
+    let yuv = (6.0 * psnr[0] + psnr[1] + psnr[2]) / 8.0;
+    println!("{bytes} {:.4} {yuv:.4}", psnr[0]);
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -176,6 +242,7 @@ fn main() {
             None => usage(),
         },
         Some("bench") => bench(args),
+        Some("rd") => rd(args),
         _ => usage(),
     }
 }
@@ -183,7 +250,8 @@ fn main() {
 fn usage() -> ! {
     eprintln!(
         "usage: encx oracle <out-dir> | encx bench [--threads N] [--pictures N] \
-         [--speed slow|default|fast]"
+         [--speed slow|default|fast] [--yuv <file>] | encx rd [--speed slow|default|fast] \
+         [--yuv <file>]"
     );
     std::process::exit(2);
 }

@@ -1,0 +1,8 @@
+# Photographs of the encoder bench (tests/parity/enc-photos.sh, enc-bench.yml), all from Wikimedia
+# Commons. One file per line: sha256 <SHA-256> <url> <local name> <licence> <page that states the
+# licence>. Licences: CC0-1.0 or public-domain only. All are 8-bit PNG; the bench converts each to
+# one 1920x1080 8-bit 4:2:0 picture: scaled to cover 1920x1080 keeping the aspect ratio, then
+# centre-cropped.
+sha256 d0eb3a5b54306f17d0a1e4d522b69edaf9fcf4286d9b55707bf076395c2a6948 https://upload.wikimedia.org/wikipedia/commons/9/9a/A_white_car_drives_through_heavy_rain_towards_the_exit_of_the_park._%28aaa71d7b-a06d-4573-b978-04f484f50c19%29.png photos/a-white-car-drives-through-heavy-rain-to.png public-domain https://commons.wikimedia.org/wiki/File:A_white_car_drives_through_heavy_rain_towards_the_exit_of_the_park._(aaa71d7b-a06d-4573-b978-04f484f50c19).png
+sha256 0059e753df83425328ee2ea9700e4e7634859126b75b5e5cbaf1bc44f45a6896 https://upload.wikimedia.org/wikipedia/commons/d/db/Carnivorous_plant_habitat_%2849917605526%29.png photos/carnivorous-plant-habitat-49917605526.png public-domain https://commons.wikimedia.org/wiki/File:Carnivorous_plant_habitat_(49917605526).png
+sha256 69648f2079d6d1848da5dc51b243722ec9b17350098925a26b8161dc5f6665f9 https://upload.wikimedia.org/wikipedia/commons/b/ba/Church_of_Saint_Wenceslaus_%28Vr%C5%A1ovice%29_IMG_6439.png photos/church-of-saint-wenceslaus-vr-ovice-img.png CC0-1.0 https://commons.wikimedia.org/wiki/File:Church_of_Saint_Wenceslaus_(Vr%C5%A1ovice)_IMG_6439.png
