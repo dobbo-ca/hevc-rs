@@ -659,7 +659,7 @@ mod gate {
         Off,
     }
     /// The RDOQ-light pass at `Default`.
-    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
+    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Off;
     /// The RDOQ-light pass at `Fast`.
     pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
 
