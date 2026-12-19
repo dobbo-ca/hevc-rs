@@ -940,7 +940,7 @@ impl Coder<'_> {
             None
         };
         let max_log2 = match self.speed {
-            Speed::Slow => LOG2_CTB,
+            Speed::Slow => 5,
             Speed::Default => gate::MAX_CU_LOG2_DEFAULT,
             Speed::Fast => 5,
         };
