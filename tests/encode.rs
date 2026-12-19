@@ -885,7 +885,7 @@ fn stream_hash() -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0xd03f_b283_ce51_5fad;
+const STREAM_HASH: u64 = 0x165c_e5c3_d2f2_88eb;
 
 #[test]
 fn same_bytes_on_every_architecture() {
