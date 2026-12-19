@@ -671,9 +671,15 @@ Global rules for every task:
     MPMs; `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs. Shortlists are
     sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and `Default`, DM only at `Fast`.
     The parameter sets are the same at every speed.
-  - Two early exits of the split search, both off until an ablation measures them (`gate` in
-    `pic.rs`): no split search when the CU has no coded residual, or when its J is at most
-    K * lambda * area (K = K_Q8 / 256 per luma sample).
+  - Two early exits of the split search (`gate` in `pic.rs`), both on at every speed: no split
+    search when the CU has no coded residual, or when its J is at most K * lambda * area
+    (K = K_Q8 / 256 per luma sample, K = 1). Each was measured alone against the full search
+    (enc-bench, 8 synthetic 1080p pictures; the RD test's sums):
+    - no residual: time -0.5%, the same bytes and RD sums;
+    - K = 1/4: time -4%, bytes +0.002%, the same RD sums;
+    - K = 1: time -7%, bytes +0.37%, RD sums +0.03% (`Slow`), -0.01% (`Default`), +0.00%
+      (`Fast`).
+    The rule was to keep an exit if it keeps the bytes within +1% and the RD test passes.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes; a unit test asserts that each

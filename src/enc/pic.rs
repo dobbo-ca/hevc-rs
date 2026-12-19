@@ -397,13 +397,14 @@ enum Part {
     All,
 }
 
-/// Early exits of the CU quadtree search (docs/encoder.md section 12). Both are off until an
-/// ablation measures them; off, the search is the full search. Each is flipped by its `const`.
+/// Early exits of the CU quadtree search, on after an ablation against the full search
+/// (docs/encoder.md section 12 has the numbers). Each is turned off by its `const`; with both
+/// off, the search is the full search.
 mod gate {
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
-    pub(super) const SKIP_SPLIT_IF_CBF0: bool = false;
+    pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
     /// Do not search the split of a block whose 2Nx2N J is at most [`bound`].
-    pub(super) const SKIP_SPLIT_J_BOUND: bool = false;
+    pub(super) const SKIP_SPLIT_J_BOUND: bool = true;
     /// K of [`bound`] in Q8: the bound is K_Q8 / 256 times lambda per luma sample.
     pub(super) const K_Q8: u64 = 256;
 
