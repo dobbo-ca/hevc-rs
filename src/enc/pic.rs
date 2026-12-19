@@ -623,7 +623,7 @@ mod gate {
     /// K of [`bound`] in Q8 at `Default`; 256 keeps the earlier behaviour.
     pub(super) const K_Q8_DEFAULT: u64 = 256;
     /// K of [`bound`] in Q8 at `Fast`; 256 keeps the earlier behaviour.
-    pub(super) const K_Q8_FAST: u64 = 256;
+    pub(super) const K_Q8_FAST: u64 = 0;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
     pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
