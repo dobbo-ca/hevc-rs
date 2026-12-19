@@ -82,14 +82,9 @@ fn forward_1d<const N: usize>(x: &[i32; N], dst: bool, shift: u32) -> [i32; N] {
 /// The N x N transform: rows of `res` into the rows of `out`, then each column of `out` in place.
 /// `res` and `out` hold at least `N * N` entries.
 fn forward_n<const N: usize>(res: &[i32], dst: bool, shift1: u32, shift2: u32, out: &mut [i32]) {
-    for (src, row) in res.chunks_exact(N).zip(out.chunks_exact_mut(N)).take(N) {
-        let mut x = [0; N];
-        for (a, &b) in x.iter_mut().zip(src) {
-            *a = b;
-        }
-        for (o, v) in row.iter_mut().zip(forward_1d(&x, dst, shift1)) {
-            *o = v;
-        }
+    let rows = res.as_chunks::<N>().0.iter();
+    for (src, row) in rows.zip(out.as_chunks_mut::<N>().0).take(N) {
+        *row = forward_1d(src, dst, shift1);
     }
     for u in 0..N {
         let mut col = [0; N];
