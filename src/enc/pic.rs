@@ -1596,7 +1596,8 @@ impl Coder<'_> {
         }
         if !split {
             let mut run = self.ctx.clone();
-            let root = Node::root(&cu); self.rdoq_tt(&mut cu, root, &mut run)?;
+            let root = Node::root(&cu);
+            self.rdoq_tt(&mut cu, root, &mut run)?;
             write_cu(
                 &mut b,
                 &mut self.ctx,
