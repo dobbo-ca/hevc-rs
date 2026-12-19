@@ -465,7 +465,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
   seconds per picture, median of 3 runs (8 bit until E8); `tests/parity/bench.sh enc` runs base
   and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,
   PSNR-Y and PSNR-YUV (6:1:1) of picture 0, base and head, and a row `all` sums the times and
-  bytes over the inputs. A change of the encoder's decisions is judged on all inputs, not on `mix`
+  bytes over the inputs. The ffmpeg of x86_64 and of aarch64 convert a photograph to slightly
+  different pictures, so the photo rows compare base and head within one cell, not across
+  architectures. A change of the encoder's decisions is judged on all inputs, not on `mix`
   alone. No gate.
 - **Profile job** (`enc-profile.yml`, dispatch only, `ubuntu-24.04`, 1 thread; not a check):
   `tests/parity/enc-profile.sh` times `encx bench --speed default` and `--speed fast` on 2
