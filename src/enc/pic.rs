@@ -626,7 +626,7 @@ mod gate {
     pub(super) const K_Q8_FAST: u64 = 256;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
-    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
+    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 6;
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
     pub(super) const NXN_NEEDS_CBF: bool = true;
@@ -952,7 +952,7 @@ impl Coder<'_> {
             }
             let start = self.ctx.clone();
             let (j, coded) = self.search_cu(x0, y0, log2, depth, flag)?;
-            if (gate::SKIP_SPLIT_IF_CBF0 && !coded)
+            if (gate::SKIP_SPLIT_IF_CBF0 && log2 < 6 && !coded)
                 || (gate::SKIP_SPLIT_J_BOUND && j <= gate::bound(self.speed, self.lambda, log2))
             {
                 return Ok(j);
