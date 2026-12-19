@@ -629,7 +629,7 @@ mod gate {
     pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 6;
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
-    pub(super) const NXN_NEEDS_CBF: bool = false;
+    pub(super) const NXN_NEEDS_CBF: bool = true;
     /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
     /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
     /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
