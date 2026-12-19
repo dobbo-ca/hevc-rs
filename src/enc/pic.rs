@@ -637,7 +637,7 @@ mod gate {
     /// The MPMs compete in the ranking of the luma shortlist at `Default`, costed by SATD and
     /// mode bits like the other modes, and the list is the best K overall; false (the earlier
     /// behaviour) appends the MPMs that are not among the best K.
-    pub(super) const RANK_MPMS_DEFAULT: bool = false;
+    pub(super) const RANK_MPMS_DEFAULT: bool = true;
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
