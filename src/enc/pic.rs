@@ -2332,10 +2332,12 @@ mod tests {
             }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
-            if speed == Speed::Slow {
-                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
-            } else {
+            // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
+            // 32x32 CU the split into 16x16 CUs wins instead.
+            if speed != Speed::Slow {
                 assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
+            } else if gate::MAX_CU_LOG2_SLOW == LOG2_CTB {
+                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
             }
             let cu64 = match speed {
                 Speed::Slow => gate::MAX_CU_LOG2_SLOW == LOG2_CTB,
