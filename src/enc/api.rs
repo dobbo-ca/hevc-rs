@@ -154,6 +154,8 @@ pub struct Encoder {
     ready: VecDeque<AccessUnit>,
     /// The bytes booked for the capacity of `ready`.
     ready_booked: usize,
+    /// The QP of the pictures coded next.
+    qp: i32,
 }
 
 /// Width and height of plane `c` of a 4:2:0 picture of `w` x `h` luma samples.
@@ -213,6 +215,7 @@ impl Encoder {
             last_tag: None,
             ready: VecDeque::new(),
             ready_booked: 0,
+            qp: INIT_QP,
         })
     }
 
@@ -332,7 +335,7 @@ impl Encoder {
         let threads = self.limits.max_threads;
         let (coder, ledger) = (&self.coder, &self.ledger);
         let (data, pic) =
-            coder.encode_idr(frame.image, INIT_QP, frame.sei, threads, ledger, cancel)?;
+            coder.encode_idr(frame.image, self.qp, frame.sei, threads, ledger, cancel)?;
         self.last_tag = Some(frame.tag);
         self.ready.push_back(AccessUnit {
             data,
@@ -411,4 +414,16 @@ pub fn encode_debug(
     }
     enc.flush(cancel)?;
     Ok(out)
+}
+
+/// Sets the QP of the pictures coded after this call (0 to 51; default 26); other values are
+/// `Error::InvalidInput("qp")`. For measurement only (rate-distortion curves); the public options
+/// do not set the QP yet.
+#[cfg(feature = "fuzzing")]
+pub fn set_qp(enc: &mut Encoder, qp: i32) -> Result<()> {
+    if !(0..=51).contains(&qp) {
+        return Err(Error::InvalidInput("qp"));
+    }
+    enc.qp = qp;
+    Ok(())
 }

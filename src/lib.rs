@@ -433,5 +433,5 @@ pub mod __fuzz_deblock {
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
-    pub use crate::enc::encode_debug;
+    pub use crate::enc::{encode_debug, set_qp};
 }

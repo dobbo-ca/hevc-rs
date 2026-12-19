@@ -1021,3 +1021,28 @@ fn rd_cost_not_above_e5() {
     let kept = default <= PREV_DEFAULT_SUM;
     assert!(kept, "rd sum: Default {default} above {PREV_DEFAULT_SUM}");
 }
+
+#[test]
+fn qp_hook_trades_bytes() {
+    let pic = synth::picture("mix", 64, 64, 0);
+    let image = rd_image(&pic, 64, 64);
+    let frame = FrameIn {
+        image: &image,
+        tag: 0,
+        force_idr: false,
+        sei: &[],
+        rpu: None,
+    };
+    let cancel = AtomicBool::new(false);
+    let bytes = |qp| {
+        let mut enc = plain(64, 64, 8);
+        hevc::fuzzing::set_qp(&mut enc, qp).unwrap();
+        let out = hevc::fuzzing::encode_debug(&mut enc, &[frame], &cancel).unwrap();
+        out[0].0.data.len()
+    };
+    let (fine, coarse) = (bytes(22), bytes(37));
+    assert!(coarse < fine, "QP 37 {coarse} bytes, QP 22 {fine}");
+    let mut enc = plain(64, 64, 8);
+    assert!(hevc::fuzzing::set_qp(&mut enc, 52).is_err());
+    assert!(hevc::fuzzing::set_qp(&mut enc, -1).is_err());
+}

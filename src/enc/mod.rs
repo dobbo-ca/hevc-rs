@@ -25,6 +25,8 @@ mod slice;
 
 #[cfg(feature = "fuzzing")]
 pub use api::encode_debug;
+#[cfg(feature = "fuzzing")]
+pub use api::set_qp;
 pub use api::{AccessUnit, ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Speed};
 pub use level::{VideoTiming, choose_level};
 pub use ps::MAX_NUM_REORDER_PICS;
