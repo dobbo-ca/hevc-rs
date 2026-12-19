@@ -465,7 +465,11 @@ and by browsers. These hold from task E4 and are tested in this crate:
   seconds per picture, median of 3 runs (8 bit until E8); `tests/parity/bench.sh enc` runs base
   and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,
   PSNR-Y and PSNR-YUV (6:1:1) of picture 0, base and head, and a row `all` sums the times and
-  bytes over the inputs. The ffmpeg of x86_64 and of aarch64 convert a photograph to slightly
+  bytes over the inputs. Column J change: the change of J = SSE * 256 + lambda_q8 * 8 * bytes
+  (SSE of Y, Cb and Cr, QP 26), head vs base, summed in row `all`; column BD-rate: the
+  Bjontegaard rate of head vs base, bytes at equal PSNR-YUV from `encx rd --qp` at QP 22, 27, 32
+  and 37 (cubic fit of log bytes), and in row `all` the mean over the inputs. The ffmpeg of
+  x86_64 and of aarch64 convert a photograph to slightly
   different pictures, so the photo rows compare base and head within one cell, not across
   architectures. A change of the encoder's decisions is judged on all inputs, not on `mix`
   alone. No gate.
@@ -752,6 +756,10 @@ Global rules for every task:
       CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
+    Lever rule amended 2026-12-19: BD-rate over 4 QPs. The bytes of the rule are the BD-rate
+    (bytes at equal PSNR-YUV over QP 22, 27, 32 and 37, per input and as the mean over the
+    inputs), not the bytes at QP 26; at least 5% less time per +0.1% BD-rate, and the total of
+    the levers that are on stays within +2% BD-rate. The J change at QP 26 is a diagnostic.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform

@@ -21,13 +21,16 @@ export LC_ALL=C
 # picture repeated 8 times). Per input, hevc-encx bench (BENCH_THREADS threads, speed BENCH_SPEED)
 # REPS times (default 3); in A/B mode hevc-encx-base too, the two in alternating order (this build
 # first in odd runs). Seconds per picture: median of the runs; ratio: median of the per-run ratios
-# this / base. Bytes and PSNR: hevc-encx rd (picture 0, one encode per build). Row "all": per run
-# the sum over the inputs. No gate.
+# this / base. Bytes, PSNR and J: hevc-encx rd at QP 26 (picture 0, one encode per build), with
+# J = SSE * 256 + lambda_q8 * 8 * bytes (SSE of Y, Cb and Cr). BD-rate (Bjontegaard, A/B mode):
+# bytes of this vs base at equal PSNR-YUV, from hevc-encx rd at QP 22, 27, 32 and 37 (cubic fit of
+# log10 bytes over PSNR-YUV, integrated over the PSNR range of both builds). Row "all": per run
+# the sum over the inputs; for BD-rate the mean of the per-input values. No gate.
 if [ "${1:-}" = enc ]; then
   REP=$2 reps=${REPS:-3} TH=${BENCH_THREADS:-1} SP=${BENCH_SPEED:-default} T=/tmp/enc.tsv R=/tmp/enc-rd.tsv
-  bad=0 AB=0 ins=
+  Q=/tmp/enc-qp.tsv bad=0 AB=0 ins=
   command -v hevc-encx-base > /dev/null 2>&1 && AB=1
-  mkdir -p "$REP"; : > $T; : > $R
+  mkdir -p "$REP"; : > $T; : > $R; : > $Q
   for f in mix /photos/yuv/*.yuv; do
     [ "$f" = mix ] || [ -f "$f" ] || continue
     n=$(basename "$f" .yuv) y=; [ "$f" = mix ] || y="--yuv $f"
@@ -44,6 +47,9 @@ if [ "${1:-}" = enc ]; then
     for b in $o; do
       x=hevc-encx; [ $b = base ] && x=hevc-encx-base
       r=$($x rd --threads "$TH" --speed "$SP" $y) && echo "$n $b $r" >> $R || bad=1
+      for qp in 22 27 32 37; do
+        r=$($x rd --threads "$TH" --speed "$SP" --qp $qp $y) && echo "$n $b $qp $r" >> $Q || bad=1
+      done
     done
   done
   med() { sort -g | awk '{ a[NR] = $1 } END { if (NR) print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
@@ -52,21 +58,65 @@ if [ "${1:-}" = enc ]; then
   ratio() { awk -v n=$1 'n == "all" || $1 == n { t[$2, $3] += $4 } END { for (k = 1; t[k, "this"] != ""; k++) if (t[k, "base"] > 0) print t[k, "this"] / t[k, "base"] }' $T | med; }
   rd() { awk -v n=$1 -v b=$2 -v c=$3 '$2 == b && (n == "all" || $1 == n) { s += $c; v = $c; k++ } END { if (k > 1) print s; else if (k) print v }' $R; }
   pct() { awk -v t="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%+.2f%%", (t - b) * 100 / b }'; }
+  # bd <input|all>: BD-rate this vs base from $Q (n b qp bytes psnr_y psnr_yuv j); empty when a
+  # point is missing or the PSNR ranges do not overlap. Row all: the mean over the inputs.
+  bd() {
+    awk -v n=$1 '
+      n == "all" || $1 == n { k = $1 SUBSEP $2; c[k]++; x[k, c[k]] = $6; y[k, c[k]] = log($4) / log(10); seen[$1] }
+      # f(k, t): the cubic through the 4 points of k (Lagrange) at PSNR t.
+      function f(k, t,  i, j, p, s) {
+        for (i = 1; i <= 4; i++) {
+          p = y[k, i]
+          for (j = 1; j <= 4; j++) if (j != i) p *= (t - x[k, j]) / (x[k, i] - x[k, j])
+          s += p
+        }
+        return s
+      }
+      # fit(k): 1 when the 4 PSNRs of k are distinct; sets L and H to their min and max.
+      function fit(k,  i, j) {
+        L = H = x[k, 1]
+        for (i = 1; i <= 4; i++) {
+          if (x[k, i] < L) L = x[k, i]
+          if (x[k, i] > H) H = x[k, i]
+          for (j = 1; j < i; j++) if (x[k, i] == x[k, j]) return 0
+        }
+        return 1
+      }
+      # rate(i): Simpson over [lo, hi] (exact for a cubic); d = mean log10 bytes this - base.
+      function rate(i,  a, b, lo, hi, m, d) {
+        a = i SUBSEP "this"; b = i SUBSEP "base"
+        if (c[a] != 4 || c[b] != 4 || !fit(a)) return ""
+        lo = L; hi = H
+        if (!fit(b)) return ""
+        if (L > lo) lo = L
+        if (H < hi) hi = H
+        if (hi <= lo) return ""
+        m = (lo + hi) / 2
+        d = (f(a, lo) + 4 * f(a, m) + f(a, hi) - f(b, lo) - 4 * f(b, m) - f(b, hi)) / 6
+        return (exp(d * log(10)) - 1) * 100
+      }
+      END {
+        for (i in seen) if ((v = rate(i)) != "") { s += v; m++ }
+        if (m) printf "%+.2f%%", s / m
+      }
+    ' $Q
+  }
   {
     echo "## hevc-rs encoder: seconds per 1080p picture (lower is better), bytes and PSNR"; echo
     cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
     echo "CPU: ${cpu:-unknown}."; echo
-    echo "$(nproc) CPUs, $TH thread(s), speed $SP, QP 26. s/picture: 8 8-bit 1920x1080 pictures per input, median of $reps runs; ratio this / base: median of the per-run ratios. Bytes and PSNR (dB, YUV weighted 6:1:1): picture 0, \`encx rd\`. Row all: sum over the inputs. No gate."; echo
-    echo "| input | s/picture base | s/picture this | ratio | bytes base | bytes this | bytes change | PSNR-Y base | PSNR-Y this | PSNR-YUV base | PSNR-YUV this |"
-    echo "|---|---|---|---|---|---|---|---|---|---|---|"
+    echo "$(nproc) CPUs, $TH thread(s), speed $SP, QP 26. s/picture: 8 8-bit 1920x1080 pictures per input, median of $reps runs; ratio this / base: median of the per-run ratios. Bytes and PSNR (dB, YUV weighted 6:1:1): picture 0, \`encx rd\`. J change: this vs base at QP 26, J = SSE * 256 + lambda_q8 * 8 * bytes (SSE of Y, Cb and Cr). BD-rate: bytes of this vs base at equal PSNR-YUV over QP 22, 27, 32 and 37 (Bjontegaard, cubic fit). Row all: sum over the inputs; BD-rate: mean over the inputs. No gate."; echo
+    echo "| input | s/picture base | s/picture this | ratio | bytes base | bytes this | bytes change | PSNR-Y base | PSNR-Y this | PSNR-YUV base | PSNR-YUV this | J change | BD-rate |"
+    echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     for n in $ins all; do
       bb=$(rd $n base 3) bt=$(rd $n this 3) q=
       [ $n = all ] || q="$(rd $n base 4) | $(rd $n this 4) | $(rd $n base 5) | $(rd $n this 5)"
       [ $n = all ] && q=" | | |"
-      echo "| $n | $(sp $n base) | $(sp $n this) | $(ratio $n) | $bb | $bt | $(pct "$bt" "$bb") | $q |"
+      j=$(pct "$(rd $n this 6)" "$(rd $n base 6)")
+      echo "| $n | $(sp $n base) | $(sp $n this) | $(ratio $n) | $bb | $bt | $(pct "$bt" "$bb") | $q | $j | $(bd $n) |"
     done
   } > "$REP/summary.md"
-  cp $T "$REP/enc.tsv"; cp $R "$REP/enc-rd.tsv"; [ -s $T ] || bad=1
+  cp $T "$REP/enc.tsv"; cp $R "$REP/enc-rd.tsv"; cp $Q "$REP/enc-qp.tsv"; [ -s $T ] || bad=1
   exit $bad
 fi
 REP=$1 reps=${REPS:-3} W=/work NP=$(nproc) TH=${BENCH_THREADS:-1}
