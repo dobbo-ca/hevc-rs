@@ -60,15 +60,19 @@ pub struct Image<'a> {
     pub strides: [usize; 3],
 }
 
-/// The effort of the encoder.
+/// The effort of the encoder's search (docs/encoder.md section 5). The coding tools, and so the
+/// parameter sets and the `hvcC`, are the same at every speed; the bytes differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Speed {
-    /// The slowest and best.
+    /// The slowest and best: CUs of 64x64 to 8x8; the SATD of all 35 luma modes, full RD on the
+    /// best 8 (8x8 CUs) or 4 and the most probable modes; RD on the 5 chroma modes.
     Slow,
-    /// The default; the same as the other values until they differ.
+    /// The default: CUs of 64x64 to 8x8; the SATD of 11 luma modes refined around the best,
+    /// full RD on the best 3 and the most probable modes; RD on the 5 chroma modes.
     Default,
-    /// The fastest.
+    /// The fastest: CUs of 32x32 to 8x8; the SATD as `Default`, full RD on the best luma mode
+    /// and the most probable modes; chroma takes the luma mode.
     Fast,
 }
 
@@ -78,7 +82,7 @@ pub struct EncodeOptions {
     /// 0 to 100 (default 85); above 100 is `Error::InvalidInput`. Has no effect yet: the
     /// quantizer is fixed at QP 26.
     pub quality: u8,
-    /// Has no effect yet.
+    /// The search effort (default `Speed::Default`).
     pub speed: Speed,
     /// Every picture an IDR (default true). `false` (inter pictures) is `Error::InvalidInput` in
     /// this version; when it is allowed, frames may wait until `flush`, so do not rely on a unit
@@ -194,7 +198,7 @@ impl Encoder {
         let ledger = Ledger::default();
         ledger.reset(limits.max_alloc, 0)?;
         let hvcc = hvcc_record(&cfg)?;
-        let coder = PicCoder::new(cfg, limits, &ledger)?;
+        let coder = PicCoder::new(cfg, opts.speed, limits, &ledger)?;
         Ok(Self {
             coder,
             hvcc,
