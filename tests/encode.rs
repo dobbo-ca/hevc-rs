@@ -927,9 +927,9 @@ fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
     }
 }
 
-/// The sum of J at `Speed::Default` of the previous encoder step (printed by this test): a later
+/// The sum of J at `Speed::Default` of the present encoder (printed by this test): a later
 /// step may not cost more.
-const PREV_DEFAULT_SUM: u64 = 4_915_457_744;
+const PREV_DEFAULT_SUM: u64 = 4_911_376_384;
 
 #[test]
 fn rd_cost_not_above_e5() {
