@@ -626,6 +626,13 @@ Global rules for every task:
 - `rdo.rs`, `intra.rs`, `cu.rs`: CU quadtree 64 to 8, TU split, the mode search and RDOQ-light of
   section 5; `Slow` and `Fast`.
 - Tests: RD cost falls against E5 on the synthetic set; round trips at every speed.
+  - At `Slow` and `Default`, J of each input is at most E5's.
+  - At `Fast`, only the sum of J is below E5's. The `gradient` inputs are strictly below E5 at
+    every speed. The reason: `Fast` does full RD on one SATD candidate plus the MPMs. E5 coded
+    every CU with DC. On noise, SATD does not pick DC, and DC is often not an MPM. One 64x64
+    noise input then costs 0.13% more than E5.
+  - `Slow`'s sum is at most `Fast`'s. Each step's `Default` sum is at most that of the step
+    before it (`PREV_DEFAULT_SUM`).
 - Done in E7 so far:
   - `rdo.rs`:
     - lambda by qP (0.57 * 2^((qP - 12) / 3), HM's intra factor) and its square root, as Q8
