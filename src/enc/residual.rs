@@ -43,7 +43,7 @@ fn sub_block(
 }
 
 /// Prefix, suffix and suffix length in bits of a last significant position (7-74 to 7-77).
-fn last_bins(v: u32) -> (u32, u32, u32) {
+pub(super) fn last_bins(v: u32) -> (u32, u32, u32) {
     if v < 4 {
         return (v, 0, 0);
     }
@@ -54,7 +54,7 @@ fn last_bins(v: u32) -> (u32, u32, u32) {
 }
 
 /// last_sig_coeff_{x,y}_prefix: `prefix` ones and, below cMax, a zero.
-fn write_prefix<B: Bins>(
+pub(super) fn write_prefix<B: Bins>(
     enc: &mut B,
     ctxs: &mut [Ctx],
     p: &ResidualParams,
@@ -70,7 +70,7 @@ fn write_prefix<B: Bins>(
 }
 
 /// coeff_abs_level_remaining `v` with Rice parameter `rice` (9.3.3.11).
-fn write_remaining<B: Bins>(enc: &mut B, rice: u32, v: u32) {
+pub(super) fn write_remaining<B: Bins>(enc: &mut B, rice: u32, v: u32) {
     if v < 4 << rice {
         for _ in 0..v >> rice {
             enc.bypass(true);

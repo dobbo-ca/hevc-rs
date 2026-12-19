@@ -26,6 +26,9 @@ Third-party code and data
    - TComRom.cpp: g_quantScales (QUANT_SCALE in src/enc/quant.rs).
    - TComTrQuant.cpp: the forward transform's intermediate shifts (src/enc/fdct.rs), and the
      intra dead-zone offset 171 / 512 of one step with its qbits (src/enc/quant.rs).
+   - TComTrQuant.cpp: the structure of RDOQ-light after xRateDistOptQuant: 0 tried only for
+     levels below 3, the zeroing of a sub-block, and the pass over the last position
+     (src/enc/rdoq.rs).
    HM license:
 
    The copyright in this software is being made available under the BSD
