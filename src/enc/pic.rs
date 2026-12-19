@@ -609,8 +609,8 @@ enum Part {
 
 /// Early exits of the CU quadtree search, on after an ablation against the full search
 /// (docs/encoder.md section 12 has the numbers). Each is turned off by its `const`; with both
-/// off, the search is the full search. Then the levers of the search, each measured on its own;
-/// each value below keeps the earlier behaviour.
+/// off, no split search is cut short. Then the levers of the search, each measured on its own
+/// against the earlier behaviour that its doc names; section 12 lists which are on and why.
 mod gate {
     use super::Speed;
 
@@ -626,10 +626,10 @@ mod gate {
     pub(super) const K_Q8_FAST: u64 = 256;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
-    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 6;
+    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
-    pub(super) const NXN_NEEDS_CBF: bool = false;
+    pub(super) const NXN_NEEDS_CBF: bool = true;
     /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
     /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
     /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
@@ -641,12 +641,12 @@ mod gate {
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
-    pub(super) const LUMA_LIST_DEFAULT: usize = 3;
+    pub(super) const LUMA_LIST_DEFAULT: usize = 2;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_FAST: usize = 1;
     /// The RDOQ-light pass at `Default` and at `Fast` (`Slow` uses RDOQ-light in every candidate
     /// and has no pass).
-    #[allow(dead_code)] // Only `Winner` is set today; the others are for measurement.
+    #[allow(dead_code)] // Only `Final` is set today; the others are for measurement.
     #[derive(Clone, Copy)]
     pub(super) enum Rdoq {
         /// The chosen CU of every searched CU is coded again with RDOQ-light, and that J goes
@@ -659,9 +659,9 @@ mod gate {
         Off,
     }
     /// The RDOQ-light pass at `Default`.
-    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
+    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Final;
     /// The RDOQ-light pass at `Fast`.
-    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
+    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Final;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
