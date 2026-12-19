@@ -129,7 +129,7 @@ have passed.
 | the tables of the active parameter sets | `Encoder::new` | never |
 | the picture being coded | `push` | the end of the `push` |
 | the CABAC output, NAL unit and SEI scratch | `push` | the end of the `push` |
-| the search scratch (CTU record, kept candidates; 57,472 bytes on 64-bit targets) | `push` | the end of the slice data of the `push` |
+| the search scratch (CTU record, kept candidates; 60,032 bytes on 64-bit targets) | `push` | the end of the slice data of the `push` |
 | the data of a coded access unit | `push` | `pull` |
 | the queue of access units (its capacity) | `push` | the `pull` that empties the queue |
 

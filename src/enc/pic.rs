@@ -427,15 +427,17 @@ const CTB_LEVELS: usize = 6144;
 /// Cb and Cr of its block, 4096 + 2 * 1024, 1024 + 2 * 256, 256 + 2 * 64 and 64 + 2 * 16
 /// values. Depth 3 keeps the 2Nx2N CU while NxN is tried.
 const KEPT_AT: [usize; 4] = [0, 6144, 7680, 8064];
-/// Start of the kept copy of a transform tree node of 8x8, 16x16 and 32x32: luma only, 64, 256
-/// and 1024 values. A 64x64 node always splits and a 4x4 node never does, so they keep none.
-const KEPT_TU_AT: [usize; 3] = [8160, 8224, 8480];
-/// Values of the kept copies: 6144 + 1536 + 384 + 96 + 64 + 256 + 1024.
-const KEPT: usize = 9504;
+/// Start of the kept copy of a transform tree node of 8x8, 16x16 and 32x32: Y only at 8x8, 64
+/// values (its split leaves chroma as it is); Y, Cb and Cr at 16x16 and 32x32, 256 + 2 * 64
+/// and 1024 + 2 * 256 values. A 64x64 node always splits and a 4x4 node never does, so they
+/// keep none.
+const KEPT_TU_AT: [usize; 3] = [8160, 8224, 8608];
+/// Values of the kept copies: 6144 + 1536 + 384 + 96 + 64 + 384 + 1536.
+const KEPT: usize = 10144;
 /// Heap bytes of [`Work`]: 64 CU records, the 6144 levels (i16) of a CTB, and the kept samples
-/// (u16) and levels (i16) of quadtree depths 0 to 3 and of the transform tree nodes, 9504 of
-/// each. On 64-bit targets a `Cu` is 112 bytes: 64 * 112 + 6144 * 2 + 9504 * (2 + 2) = 7168 +
-/// 12288 + 38016 = 57472 bytes.
+/// (u16) and levels (i16) of quadtree depths 0 to 3 and of the transform tree nodes, 10144 of
+/// each. On 64-bit targets a `Cu` is 112 bytes: 64 * 112 + 6144 * 2 + 10144 * (2 + 2) = 7168 +
+/// 12288 + 40576 = 60032 bytes.
 const WORK_BYTES: usize = MAX_CUS * size_of::<Cu>()
     + CTB_LEVELS * size_of::<i16>()
     + KEPT * (size_of::<u16>() + size_of::<i16>());
@@ -950,29 +952,42 @@ impl Coder<'_> {
 
     /// prev_intra_luma_pred_flag and mpm_idx or rem_intra_luma_pred_mode of the 2Nx2N `cu` (mode
     /// set), and its transform tree searched to trafoDepth `max`, from a copy of the contexts.
-    /// Returns the weighted SSE and the J of its luma syntax.
+    /// The tree search tries chroma with the DM mode (intra_chroma_pred_mode 4); the chroma
+    /// cbfs are left 0 for [`Self::search_chroma`]. Returns the weighted SSE and the J of its
+    /// luma syntax.
     fn luma_mode(&mut self, cu: &mut Cu, max: u32) -> Result<(u64, u64)> {
         let ([m, ..], [mpm, ..]) = (cu.mode, cu.mpm);
         let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
         write_luma_mode(&mut b, &mut ctx, m, mpm);
+        cu.chroma_mode = chroma_pred_mode::<true>(4, m);
+        // The chroma contexts of the writer at the start of the tree: intra_chroma_pred_mode,
+        // written before it, has a context of its own.
+        let mut cctx = self.ctx.clone();
         let root = Node::root(cu);
-        let (d, j) = self.luma_tt(cu, root, max, &mut ctx)?;
+        let (d, j) = self.luma_tt(cu, root, max, &mut ctx, &mut cctx)?;
+        let [_, cb, cr] = &mut cu.cbf;
+        (*cb, *cr) = (0, 0);
         Ok((d, rd_cost(0, self.lambda, b.q8).saturating_add(j)))
     }
 
     /// The transform tree search of luma below node `t` of `cu` (modes set) to trafoDepth `max`:
     /// the transform unit, then the split into four where split_transform_flag is coded and `t`
     /// is above `max` (a tie keeps the transform unit), or the split alone where it is inferred.
+    /// At a node of 16x16 or more the split also splits the 4:2:0 chroma blocks, so there the
+    /// two are compared on the J of luma plus the J of their Cb and Cr blocks with the chroma
+    /// mode of `cu` (DM); at 8x8 the chroma block is the same either way and luma alone decides.
     /// Each transform unit is predicted from the reconstruction of the ones before it. Sets the
-    /// split and cbf_luma bits of the subtree, and leaves the winner's levels in the record, its
-    /// reconstruction in the frame and `ctx` after its syntax. Returns its weighted SSE and the J
-    /// of its luma syntax.
+    /// split and cbf bits of the subtree, and leaves the winner's levels in the record, its
+    /// reconstruction in the frame, `ctx` after its luma syntax and `cctx` after the chroma
+    /// syntax of the nodes where chroma was compared. Returns its weighted SSE and the J of its
+    /// luma syntax.
     fn luma_tt(
         &mut self,
         cu: &mut Cu,
         t: Node,
         max: u32,
         ctx: &mut Contexts,
+        cctx: &mut Contexts,
     ) -> Result<(u64, u64)> {
         let coded = split_coded(cu.nxn, t);
         let below = t.bit() | t.below();
@@ -980,8 +995,9 @@ impl Coder<'_> {
         if !split_inferred(cu.nxn, t) {
             let start = (coded && t.depth < max).then(|| ctx.clone());
             cu.split &= !below;
-            let [y, ..] = &mut cu.cbf;
-            *y &= !below;
+            for m in &mut cu.cbf {
+                *m &= !below;
+            }
             let d = self.luma_leaf(cu, t)?;
             let mut b = Cost::default();
             write_tt(
@@ -997,11 +1013,19 @@ impl Coder<'_> {
             let Some(start) = start else {
                 return Ok((d, j));
             };
+            let (ju_all, c_un) = if t.log2 > 3 {
+                let (jc, after) = self.chroma_j(cu, t, cctx)?;
+                (j.saturating_add(jc), Some(after))
+            } else {
+                (j, None)
+            };
             self.keep_tu(t, true)?;
-            let [y, ..] = cu.cbf;
-            unsplit = Some((d, j, std::mem::replace(ctx, start), y & t.bit()));
+            let f = cu.cbf.map(|m| m & t.bit());
+            unsplit = Some((d, j, ju_all, std::mem::replace(ctx, start), c_un, f));
         }
-        // The split, the last candidate.
+        // The split, the last candidate. Its chroma is costed from the chroma contexts at the
+        // start of the node, as the unsplit one was.
+        let cstart = (unsplit.is_some() && t.log2 > 3).then(|| cctx.clone());
         let mut b = Cost::default();
         if coded {
             let i = 5usize.saturating_sub(t.log2 as usize);
@@ -1012,22 +1036,68 @@ impl Coder<'_> {
         *y &= !t.bit();
         let (mut d, mut j) = (0u64, rd_cost(0, self.lambda, b.q8));
         for blk in 0..4 {
-            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx)?;
+            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx)?;
             d = d.saturating_add(dc);
             j = j.saturating_add(jc);
         }
+        let js_all = match &cstart {
+            Some(c) => {
+                let (jc, after) = self.chroma_j(cu, t, c)?;
+                *cctx = after;
+                j.saturating_add(jc)
+            }
+            None => j,
+        };
         match unsplit {
-            Some((du, ju, after, f)) if ju <= j => {
+            Some((du, ju, ju_all, after, c_un, f)) if ju_all <= js_all => {
                 // The kept transform unit comes back.
                 self.keep_tu(t, false)?;
                 cu.split &= !below;
-                let [y, ..] = &mut cu.cbf;
-                *y = (*y & !below) | f;
+                for (m, f) in cu.cbf.iter_mut().zip(f) {
+                    *m = (*m & !below) | f;
+                }
                 *ctx = after;
+                if let Some(c) = c_un {
+                    *cctx = c;
+                }
                 Ok((du, ju))
             }
             _ => Ok((d, j)),
         }
+    }
+
+    /// The J of the Cb and Cr blocks of the transform tree below node `t` of `cu` (split and
+    /// chroma mode set) with their syntax from the contexts `from`, and the contexts after it.
+    /// Leaves their levels in the record, their cbfs in `cu` and their reconstruction in the
+    /// frame.
+    ///
+    /// The rate is exact for the chroma contexts of the writer: luma and chroma use disjoint
+    /// contexts (see [`Part`]), and `from` holds the chroma contexts of the CU's start advanced
+    /// over the chroma syntax (DM) of every node of the CU before `t` in decoding order: a node
+    /// of the size and depth of `t` or of one of its ancestors is compared with chroma too. The
+    /// cbf_cb and cbf_cr of the ancestors, coded before `t` but costed after it, have contexts of
+    /// their own (ctxInc is trafoDepth). One guess remains: below the root, cbf_cb and cbf_cr of
+    /// `t` are coded only where the parent's are 1, which the rest of the tree decides; both
+    /// candidates cost them as coded.
+    fn chroma_j(&mut self, cu: &mut Cu, t: Node, from: &Contexts) -> Result<(u64, Contexts)> {
+        let d = self.chroma_tt(cu, t)?;
+        let mut c = *cu;
+        if t.depth > 0 {
+            for m in c.cbf.iter_mut().skip(1) {
+                *m |= 1 << t.up;
+            }
+        }
+        let (mut ctx, mut b) = (from.clone(), Cost::default());
+        write_tt(
+            &mut b,
+            &mut ctx,
+            &c,
+            Part::Chroma,
+            &self.work.levels,
+            &mut self.blk,
+            t,
+        )?;
+        Ok((rd_cost(d, self.lambda, b.q8), ctx))
     }
 
     /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
@@ -1079,7 +1149,8 @@ impl Coder<'_> {
                 *cand.mode.get_mut(k).ok_or(BAD)? = m;
                 let (mut c, mut b) = (ctx.clone(), Cost::default());
                 write_luma_mode(&mut b, &mut c, m, mpm);
-                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c)?;
+                // A 4x4 node does not split: no chroma is tried, `cctx` is not read.
+                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c, &mut ctx.clone())?;
                 let j = rd_cost(0, self.lambda, b.q8).saturating_add(j);
                 if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
                     best = Some((j, m, d, cand, c));
@@ -1283,12 +1354,13 @@ impl Coder<'_> {
         self.copy_kept(at, 3, x0, y0, log2, save)
     }
 
-    /// Saves (`save`) or restores the kept copy of transform tree node `t`: its luma samples
-    /// and levels.
+    /// Saves (`save`) or restores the kept copy of transform tree node `t`: its samples and
+    /// levels, of luma at 8x8 and of Y, Cb and Cr above (where the search tries chroma).
     fn keep_tu(&mut self, t: Node, save: bool) -> Result<()> {
         let i = (t.log2 as usize).checked_sub(3).ok_or(BAD)?;
         let at = *KEPT_TU_AT.get(i).ok_or(BAD)?;
-        self.copy_kept(at, 1, t.x, t.y, t.log2, save)
+        let planes = if t.log2 > 3 { 3 } else { 1 };
+        self.copy_kept(at, planes, t.x, t.y, t.log2, save)
     }
 
     /// Saves (`save`) or restores the kept values from `at` on: the samples of the first
@@ -1921,7 +1993,7 @@ mod tests {
     #[test]
     fn work_bytes() {
         // The arithmetic in the doc comment of WORK_BYTES and in docs/limits.md.
-        assert_eq!(WORK_BYTES, 57_472);
+        assert_eq!(WORK_BYTES, 60_032);
     }
 
     #[test]

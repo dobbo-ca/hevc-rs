@@ -665,20 +665,29 @@ Global rules for every task:
     back; the content before the search is never saved.
   - The SATD of a 64x64 CU is the sum over its four 32x32 quadrants in z-order, each predicted
     next to the earlier quadrants' prediction.
-  - Transform tree: searched on luma. Its depth is trafoDepth: a 64x64 CU starts at 1, its split
-    inferred. At a node where split_transform_flag is coded and the depth is below the speed's
-    limit, the transform unit (flag 0, cbf_luma, residual) is compared with flag 1 and the best
-    trees of its four children; a tie keeps the transform unit. Each transform unit is predicted
-    from the reconstruction of the ones before it. `Slow` searches to depth 2 for every mode on
-    the shortlist; `Default` and `Fast` choose the mode at the CU's least depth (0, or 1 for a
-    64x64 CU), then search depth 1 for that mode only (a 64x64 CU at `Default` keeps its four
-    32x32 units). The SPS keeps max_transform_hierarchy_depth_intra 2 at every speed. While the
-    split is tried, the transform unit's luma samples, levels and contexts are kept and come
-    back when it wins; chroma is not searched in the tree, so the copies are luma only.
+  - Transform tree: its depth is trafoDepth: a 64x64 CU starts at 1, its split inferred. At a
+    node where split_transform_flag is coded and the depth is below the speed's limit, the
+    transform unit (flag 0, cbf_luma, residual) is compared with flag 1 and the best trees of
+    its four children; a tie keeps the transform unit. At a node of 16x16 or 32x32 the split
+    also splits the 4:2:0 chroma blocks (chroma 8x8 into 4x4, 16x16 into 8x8), so there the two
+    are compared on luma J plus the J of their Cb and Cr blocks with the DM chroma mode
+    (intra_chroma_pred_mode 4): the chroma residuals and cbf_cb and cbf_cr at the node and below
+    in syntax order (below the CU's root the node's own are costed as coded, as the parent's
+    cbfs are not known yet), from the writer's chroma contexts at that node (chroma and luma
+    contexts are disjoint, and the nodes before it were costed with DM chroma too). At an 8x8
+    node the chroma is one 4x4 block either way, so luma alone decides. This holds at every
+    speed. Each transform unit is predicted from the reconstruction of the ones before it.
+    `Slow` searches to depth 2 for every mode on the shortlist; `Default` and `Fast` choose the
+    mode at the CU's least depth (0, or 1 for a 64x64 CU), then search depth 1 for that mode
+    only (a 64x64 CU at `Default` keeps its four 32x32 units). The SPS keeps
+    max_transform_hierarchy_depth_intra 2 at every speed. While the split is tried, the
+    transform unit's samples, levels, cbfs and contexts are kept and come back when it wins: Y,
+    Cb and Cr at 16x16 and 32x32, luma only at 8x8.
   - Chroma RD runs once per CU after the luma modes and the transform tree are fixed, over its
     Cb and Cr blocks in decoding order (each predicted from the reconstruction of the one
     before it), costed with cbf_cb then cbf_cr at each node in syntax order. A node's chroma
-    cbf is 1 where one below it is.
+    cbf is 1 where one below it is. It rewrites the DM chroma of the tree search, and a block
+    reads only chroma before it in z-order, which is already rewritten.
   - NxN: an 8x8 CU at `Slow` and `Default` tries part_mode NxN after 2Nx2N; a tie keeps 2Nx2N.
     Its four 4x4 PBs are searched in z-order, each with its own candModeList (read from the
     modes chosen before it) and the 4x4 shortlist of the speed. The four
@@ -692,8 +701,8 @@ Global rules for every task:
     bits per 8x8 area (12 context-coded bins of at most 6 bits, 22 bypass bins), 772 bytes per
     CTB with the split, SAO and end flags.
   - One heap scratch per picture of constant size (the record, the levels of a CTB, the kept
-    copies of quadtree depths 0 to 3 and the luma copies of transform tree nodes of 32x32,
-    16x16 and 8x8; 57,472 bytes on 64-bit targets), booked before it is allocated.
+    copies of quadtree depths 0 to 3 and the copies of transform tree nodes of 32x32 and 16x16
+    (Y, Cb, Cr) and 8x8 (Y); 60,032 bytes on 64-bit targets), booked before it is allocated.
   - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 and 4x4 PBs) or 4
     plus the MPMs, transform trees to depth 2, NxN; `Default` transform tree depth 1, NxN;
     `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs, transform tree depth 1,
