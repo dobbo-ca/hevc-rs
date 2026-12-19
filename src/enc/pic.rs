@@ -436,6 +436,49 @@ fn rdoq_changed() {
     tally::rdoq();
 }
 
+/// The trial counts of the search (test builds): a CU of `_log2` searched.
+fn count_cu(_log2: u32) {
+    #[cfg(test)]
+    tally::add(tally::SEARCH_CU + (LOG2_CTB - _log2) as usize);
+}
+
+/// The trial counts of the search (test builds): a SATD of a luma prediction.
+fn count_satd() {
+    #[cfg(test)]
+    tally::add(tally::SATD);
+}
+
+/// The trial counts of the search (test builds): a 2Nx2N luma mode trial.
+fn count_mode() {
+    #[cfg(test)]
+    tally::add(tally::MODE);
+}
+
+/// The trial counts of the search (test builds): an NxN search.
+fn count_nxn() {
+    #[cfg(test)]
+    tally::add(tally::NXN_TRY);
+}
+
+/// The trial counts of the search (test builds): a block of component `_c` predicted,
+/// transformed and quantized.
+fn count_trial(_c: usize) {
+    #[cfg(test)]
+    tally::add(tally::TRIAL + usize::from(_c > 0));
+}
+
+/// The trial counts of the search (test builds): an RDOQ-light run.
+fn count_rdoq() {
+    #[cfg(test)]
+    tally::add(tally::RDOQ_RUN);
+}
+
+/// The trial counts of the search (test builds): a transform block reconstructed.
+fn count_recon() {
+    #[cfg(test)]
+    tally::add(tally::TU_TRY);
+}
+
 /// Sets cbf_cb and cbf_cr of node `t` of `cu` from the nodes below it: 1 where one below is.
 fn chroma_up(cu: &mut Cu, t: Node) {
     for m in cu.cbf.iter_mut().skip(1) {
@@ -891,6 +934,7 @@ impl Coder<'_> {
         depth: u32,
         flag: Option<usize>,
     ) -> Result<(u64, bool)> {
+        count_cu(log2);
         let n = 1usize << log2;
         let mut b = Cost::default();
         if let Some(inc) = flag {
@@ -996,6 +1040,7 @@ impl Coder<'_> {
     /// cbfs are left 0 for [`Self::search_chroma`]. Returns the weighted SSE and the J of its
     /// luma syntax.
     fn luma_mode(&mut self, cu: &mut Cu, max: u32) -> Result<(u64, u64)> {
+        count_mode();
         let ([m, ..], [mpm, ..]) = (cu.mode, cu.mpm);
         let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
         write_luma_mode(&mut b, &mut ctx, m, mpm);
@@ -1173,6 +1218,7 @@ impl Coder<'_> {
     /// split and luma cbfs of `cu` and IntraPredModeY, and leaves the levels in the record and
     /// the reconstruction in the frame. Returns the weighted SSE.
     fn search_nxn(&mut self, cu: &mut Cu) -> Result<u64> {
+        count_nxn();
         let root = Node::root(cu);
         // split_transform_flag is inferred 1 at depth 0.
         cu.split = root.bit();
@@ -1621,6 +1667,7 @@ impl Coder<'_> {
         mode: u32,
         rd: Option<(&Contexts, Ctx)>,
     ) -> Result<bool> {
+        count_trial(c);
         intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
         self.diff(c, x, y, l)?;
         let tu = self.tu_params(c, l);
@@ -1636,6 +1683,7 @@ impl Coder<'_> {
         }
         let w = *self.w.get(c).ok_or(BAD)?;
         let rd = Rd::new(self.lambda, w, tu.qp, tu.bit_depth, l)?;
+        count_rdoq();
         if rdoq(&self.coef, out, &res_params(c, l, mode), ctx, cbf, &rd)? {
             rdoq_changed();
         }
@@ -1646,6 +1694,7 @@ impl Coder<'_> {
     /// The SATD of the luma prediction with `mode` of the transform units at `units` (of `l`,
     /// log2), summed in z-order; each is predicted next to the prediction of the ones before it.
     fn pred_satd(&mut self, units: &[(usize, usize)], l: u32, mode: u32) -> Result<u64> {
+        count_satd();
         let mut sum = 0u64;
         for &(x, y) in units {
             self.load_source(0, x, y, l)?;
@@ -1659,6 +1708,7 @@ impl Coder<'_> {
     /// Adds the residual of the levels `levels[c]` of component `c` to the prediction in the
     /// frame over the block of `l` (log2) at (x, y).
     fn recon(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
+        count_recon();
         let n = 1usize << l;
         let tu = self.tu_params(c, l);
         let lv = self.levels.get(c).and_then(|v| v.get(..n * n)).ok_or(BAD)?;
@@ -1718,15 +1768,30 @@ mod tally {
     /// Transform blocks whose levels RDOQ-light changed (the guard took them), counted in the
     /// search: at every speed these include blocks of candidates or CUs that lose.
     pub(super) const RDOQ: usize = 16;
-    /// Plus LOG2_CTB - log2: CUs of 64, 32, 16 and 8 (the last four).
+    /// Plus LOG2_CTB - log2: CUs of 64, 32, 16 and 8.
     pub(super) const CU: usize = 17;
-    pub(super) const N: usize = 21;
+    /// The trial counts of the search (the `trial_counts` test), from here on. Plus LOG2_CTB -
+    /// log2: CUs searched of 64, 32, 16 and 8.
+    pub(super) const SEARCH_CU: usize = 21;
+    /// SATDs of a luma prediction (rough mode costs).
+    pub(super) const SATD: usize = 25;
+    /// 2Nx2N luma mode trials with their transform tree.
+    pub(super) const MODE: usize = 26;
+    /// NxN searches of an 8x8 CU.
+    pub(super) const NXN_TRY: usize = 27;
+    /// Plus 0 for luma, 1 for Cb and Cr: blocks predicted, transformed and quantized.
+    pub(super) const TRIAL: usize = 28;
+    /// RDOQ-light runs, whether or not they changed the levels.
+    pub(super) const RDOQ_RUN: usize = 30;
+    /// Transform blocks with a coded level reconstructed in the search.
+    pub(super) const TU_TRY: usize = 31;
+    pub(super) const N: usize = 32;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
     }
 
-    fn add(i: usize) {
+    pub(super) fn add(i: usize) {
         COUNTS.with(|t| {
             let mut a = t.get();
             a[i] += 1;
@@ -1785,6 +1850,12 @@ mod tally {
         add(RDOQ);
     }
 }
+
+// The synthetic pictures of `encx bench`, for the trial counts.
+#[cfg(test)]
+#[path = "../../tests/common/synth.rs"]
+#[allow(dead_code)] // PATTERNS is not used here.
+mod synth;
 
 #[cfg(test)]
 mod tests {
@@ -2087,7 +2158,7 @@ mod tests {
             let what = format!("{speed:?} {t:?}");
             // rem, mpm_idx 0 to 2, and CUs of 32, 16 and 8.
             let first = t.iter().enumerate().take(MPM + 3);
-            for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1)) {
+            for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1).take(3)) {
                 assert!(n > 0, "{what}: path {i}");
             }
             assert!(t[ICPM + 4] > 0, "{what}: intra_chroma_pred_mode 4");
@@ -2113,6 +2184,49 @@ mod tests {
                 assert!(t[NXN] > 0, "{what}: no NxN CU");
                 assert!(t[CHROMA4] > 0, "{what}: no 4x4 chroma block");
             }
+        }
+    }
+
+    /// The trial counts of the search on picture 0 of `encx bench` (1920x1080, 8 bit, 4:2:0,
+    /// pattern "mix", QP 26, one thread) at every speed, as a markdown table: the CUs searched
+    /// and written by size, and each count of the search in total and (in brackets) per CU
+    /// searched. Run by the profile job (docs/encoder.md section 11); no check on the numbers.
+    #[test]
+    #[ignore]
+    fn trial_counts() {
+        use super::tally::*;
+        let cancel = AtomicBool::new(false);
+        let mut cfg = config();
+        cfg.rps_sets.clear();
+        let planes = super::synth::picture("mix", 1920, 1080, 0);
+        let img = image(&cfg, &planes);
+        let counts = [SATD, MODE, NXN_TRY, TRIAL, TRIAL + 1, RDOQ_RUN, TU_TRY];
+        println!(
+            "| speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
+             | luma modes | NxN | luma trials | chroma trials | RDOQ runs | TUs reconstructed |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|");
+        for speed in SPEEDS {
+            COUNTS.with(|t| t.set([0; N]));
+            let ledger = ledger();
+            let coder = new_coder(&cfg, speed, &ledger);
+            let mut f = Frame::new(&coder.act, &ledger).unwrap();
+            coder
+                .code_slice(&mut f, &img, INIT_QP, &ledger, &cancel)
+                .unwrap();
+            let t = COUNTS.with(std::cell::Cell::get);
+            let sizes = |i: usize| {
+                let s: Vec<_> = t[i..i + 4].iter().map(u64::to_string).collect();
+                s.join("/")
+            };
+            let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
+            let per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
+            println!(
+                "| {speed:?} | {} | {} | {} |",
+                sizes(SEARCH_CU),
+                sizes(CU),
+                per.join(" | ")
+            );
         }
     }
 

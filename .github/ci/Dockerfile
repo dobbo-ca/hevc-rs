@@ -345,6 +345,29 @@ RUN echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh enc 
 FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
+# Encoder profile (enc-profile.yml, tests/parity/enc-profile.sh): callgrind on encx built with
+# line debug info, and the trial counts of the search from the ignored unit test `trial_counts`
+# of the release lib test binary. From `src`, not `profile-tools`, so no ffmpeg build.
+FROM src AS enc-profile
+RUN apt-get update && apt-get install -y --no-install-recommends valgrind \
+    && rm -rf /var/lib/apt/lists/*
+# The lib test binary is copied from the path cargo prints on its "Executable unittests
+# src/lib.rs (...)" line: the cache mount may hold older binaries of the same name, and the
+# message format JSON needs a parser. No such line (a failed build) fails the step.
+RUN --mount=type=cache,id=hevc-rs-target-enc-profile,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --locked --release --features fuzzing --example encx \
+    && cp target/release/examples/encx /usr/local/bin/hevc-encx \
+    && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo test --locked --release --features fuzzing --lib --no-run 2>&1 \
+       | tee /tmp/test-build.log \
+    && bin=$(sed -n 's/^ *Executable unittests src\/lib\.rs (\(.*\))$/\1/p' /tmp/test-build.log) \
+    && [ -n "$bin" ] && cp "$bin" /usr/local/bin/hevc-lib-tests
+ARG PROFILE_RUN=0
+RUN echo "run $PROFILE_RUN" && sh tests/parity/enc-profile.sh /report
+
+FROM scratch AS enc-profile-report
+COPY --from=enc-profile /report /
+
 # Where the time goes (profile.yml, tests/parity/profile.sh): perf (and valgrind's callgrind as
 # the fallback when the host does not allow perf events) on the bench example built with line
 # debug info, and on dec265 for comparison, over the intra prefix of every corpus stream. The
