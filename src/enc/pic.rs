@@ -639,7 +639,7 @@ mod gate {
     /// behaviour) appends the MPMs that are not among the best K.
     pub(super) const RANK_MPMS_DEFAULT: bool = false;
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
-    pub(super) const RANK_MPMS_FAST: bool = false;
+    pub(super) const RANK_MPMS_FAST: bool = true;
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
