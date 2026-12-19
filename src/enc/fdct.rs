@@ -2,46 +2,106 @@
 //! block, with the matrices and the intermediate shifts of the HM reference encoder (HM
 //! TComTrQuant.cpp). A flat residual `r` gives the single coefficient `r * 2^(15 - bit_depth)`
 //! at DC, which the decoder's inverse transform turns back into `r`.
+//!
+//! The DCT uses HM's partial butterflies (an even/odd decomposition), with the coefficients read
+//! from the DCT table; it gives the same integers as the plain matrix product, which the tests
+//! check against.
+//!
+//! Range: with `|r| <= 2^B - 1` (B = bit_depth, at most 10) and n = 32, every partial sum of a
+//! stage is a sum of products `M * x` whose absolute values add up to at most
+//! `sum_j |M(k, j)| * max|x| <= 32 * 90 * max|x|`: each butterfly level doubles the bound on the
+//! inputs and halves the number of terms. Stage 1 sums stay below `32 * 90 * 1023 < 2^22`, its
+//! outputs (shift1 >= log2 + B - 9) below `90 * 2^9 + 1 = 46081 < 2^16`, and stage 2 sums below
+//! `32 * 90 * 46081 + 2^10 < 2^27`, all inside `i32`; smaller blocks and the DST (four products
+//! with |M| <= 84) have smaller bounds. Out-of-range residuals wrap (the arithmetic uses
+//! `wrapping_*`): the result is then unspecified, but nothing panics.
 
 use crate::error::{Error, Result};
 use crate::transform::{DCT, DST};
 
 const BAD: Error = Error::InvalidInput("forward transform");
 
-/// `y[k] = (sum_j M(k, j) * x[j] + (1 << (shift - 1))) >> shift` for the `n` outputs, where M is
-/// the DST matrix or the DCT matrix at rows `k * stride`: the transpose of the decoder's
-/// `inverse_1d`. `shift` is at least 1 and `x` has `n` entries.
-fn forward_1d(
-    x: &[i32],
-    n: usize,
-    stride: usize,
-    dst: bool,
-    shift: u32,
-    y: &mut [i32],
-) -> Result<()> {
-    for (k, out) in y.iter_mut().enumerate().take(n) {
-        let row = if dst {
-            DST.get(k).map(|r| r.as_slice())
-        } else {
-            DCT.get(k * stride).map(|r| r.as_slice())
-        };
-        let sum: i64 = row
-            .ok_or(BAD)?
-            .iter()
-            .zip(x)
-            .take(n)
-            .map(|(&m, &v)| i64::from(m) * i64::from(v))
-            .sum();
-        let v = (sum + (1 << (shift - 1))) >> shift;
-        *out = i32::try_from(v).map_err(|_| BAD)?;
+/// The sum of the products `M * x` of `row` and the first `len` entries of `x`, wrapping.
+fn dot(row: &[i32], x: &[i32], len: usize) -> i32 {
+    row.iter()
+        .zip(x)
+        .take(len)
+        .fold(0, |s, (&m, &v)| s.wrapping_add(m.wrapping_mul(v)))
+}
+
+/// The unrounded sums `y[k] = sum_j DCT[k * 32 / N][j] * x[j]`, as HM's partialButterfly4..32:
+/// with `e[j] = x[j] + x[len - 1 - j]` and `o[j] = x[j] - x[len - 1 - j]` for `j < len / 2`, the
+/// odd rows of a `len`-point DCT are antisymmetric and take `o`, and its even rows are the rows of
+/// the `len / 2`-point DCT applied to `e`. Each level halves `len` and doubles the spacing of the
+/// outputs it produces, down to the DC row (64 at every sample).
+fn dct_sums<const N: usize>(x: &[i32; N]) -> [i32; N] {
+    let (mut v, mut y) = (*x, [0; N]);
+    let (mut len, mut step) = (N, 1);
+    while len > 1 {
+        let half = len / 2;
+        let mut o = [0; N];
+        let (lo, hi) = v.split_at_mut(half);
+        for ((a, &b), d) in lo.iter_mut().zip(hi.iter().take(half).rev()).zip(&mut o) {
+            *d = a.wrapping_sub(b);
+            *a = a.wrapping_add(b);
+        }
+        let rows = step * (32 / N);
+        let odd = DCT.iter().skip(rows).step_by(2 * rows);
+        let outs = y.iter_mut().skip(step).step_by(2 * step);
+        for (yk, row) in outs.zip(odd).take(half) {
+            *yk = dot(row, &o, half);
+        }
+        (len, step) = (half, 2 * step);
     }
-    Ok(())
+    if let (Some(y0), Some(&v0)) = (y.first_mut(), v.first()) {
+        *y0 = v0.wrapping_mul(DCT[0][0]);
+    }
+    y
+}
+
+/// The unrounded sums `y[k] = sum_j DST[k][j] * x[j]` of the 4x4 DST.
+fn dst_sums<const N: usize>(x: &[i32; N]) -> [i32; N] {
+    let mut y = [0; N];
+    for (yk, row) in y.iter_mut().zip(DST.iter()) {
+        *yk = dot(row, x, N);
+    }
+    y
+}
+
+/// One 1-D stage: the sums of the DST or the DCT, each `(sum + (1 << (shift - 1))) >> shift`.
+/// `shift` is at least 1.
+fn forward_1d<const N: usize>(x: &[i32; N], dst: bool, shift: u32) -> [i32; N] {
+    let mut y = if dst { dst_sums(x) } else { dct_sums(x) };
+    let round = 1 << (shift - 1);
+    for v in &mut y {
+        *v = v.wrapping_add(round) >> shift;
+    }
+    y
+}
+
+/// The N x N transform: rows of `res` into the rows of `out`, then each column of `out` in place.
+/// `res` and `out` hold at least `N * N` entries.
+fn forward_n<const N: usize>(res: &[i32], dst: bool, shift1: u32, shift2: u32, out: &mut [i32]) {
+    let rows = res.as_chunks::<N>().0.iter();
+    for (src, row) in rows.zip(out.as_chunks_mut::<N>().0).take(N) {
+        *row = forward_1d(src, dst, shift1);
+    }
+    for u in 0..N {
+        let mut col = [0; N];
+        for (c, &v) in col.iter_mut().zip(out.iter().skip(u).step_by(N)) {
+            *c = v;
+        }
+        let freq = forward_1d(&col, dst, shift2);
+        for (o, v) in out.iter_mut().skip(u).step_by(N).zip(freq) {
+            *o = v;
+        }
+    }
 }
 
 /// Transforms the residual `res` (`res[y * n + x]`, n = 1 << `log2`) into `out`
 /// (`out[v * n + u]`, u the horizontal frequency: the layout of the decoder's coefficients).
 /// `dst` selects the 4x4 DST of intra luma blocks. Rows first, then columns, with no clipping in
-/// between: for residuals of at most 10 bits the sums stay inside `i32`.
+/// between: for residuals of at most 10 bits the sums stay inside `i32` (see the module docs).
 pub(crate) fn forward(
     res: &[i32],
     log2: u32,
@@ -56,21 +116,12 @@ pub(crate) fn forward(
     if res.len() < n * n || out.len() < n * n {
         return Err(BAD);
     }
-    let stride = 32 >> log2;
     let (shift1, shift2) = (log2 + bit_depth - 9, log2 + 6);
-    let mut tmp = [0i32; 1024];
-    for (src, row) in res.chunks_exact(n).zip(tmp.chunks_exact_mut(n)).take(n) {
-        forward_1d(src, n, stride, dst, shift1, row)?;
-    }
-    let (mut col, mut freq) = ([0i32; 32], [0i32; 32]);
-    for u in 0..n {
-        for (c, &v) in col.iter_mut().zip(tmp.iter().skip(u).step_by(n)) {
-            *c = v;
-        }
-        forward_1d(&col, n, stride, dst, shift2, &mut freq)?;
-        for (o, &f) in out.iter_mut().skip(u).step_by(n).zip(&freq).take(n) {
-            *o = f;
-        }
+    match log2 {
+        2 => forward_n::<4>(res, dst, shift1, shift2, out),
+        3 => forward_n::<8>(res, dst, shift1, shift2, out),
+        4 => forward_n::<16>(res, dst, shift1, shift2, out),
+        _ => forward_n::<32>(res, dst, shift1, shift2, out),
     }
     Ok(())
 }
@@ -80,6 +131,70 @@ mod tests {
     use super::*;
     use crate::enc::quant::quantize;
     use crate::transform::{TuParams, residual_full};
+
+    /// `y[k] = (sum_j M(k, j) * x[j] + (1 << (shift - 1))) >> shift` for the `n` outputs, where M
+    /// is the DST matrix or the DCT matrix at rows `k * stride`: the transpose of the decoder's
+    /// `inverse_1d`. `shift` is at least 1 and `x` has `n` entries.
+    fn forward_1d_matrix(
+        x: &[i32],
+        n: usize,
+        stride: usize,
+        dst: bool,
+        shift: u32,
+        y: &mut [i32],
+    ) -> Result<()> {
+        for (k, out) in y.iter_mut().enumerate().take(n) {
+            let row = if dst {
+                DST.get(k).map(|r| r.as_slice())
+            } else {
+                DCT.get(k * stride).map(|r| r.as_slice())
+            };
+            let sum: i64 = row
+                .ok_or(BAD)?
+                .iter()
+                .zip(x)
+                .take(n)
+                .map(|(&m, &v)| i64::from(m) * i64::from(v))
+                .sum();
+            let v = (sum + (1 << (shift - 1))) >> shift;
+            *out = i32::try_from(v).map_err(|_| BAD)?;
+        }
+        Ok(())
+    }
+
+    /// The plain matrix form of `forward` in `i64`: the reference the butterflies must match.
+    fn forward_matrix(
+        res: &[i32],
+        log2: u32,
+        bit_depth: u32,
+        dst: bool,
+        out: &mut [i32],
+    ) -> Result<()> {
+        if !(2..=5).contains(&log2) || !(8..=10).contains(&bit_depth) || (dst && log2 != 2) {
+            return Err(BAD);
+        }
+        let n = 1usize << log2;
+        if res.len() < n * n || out.len() < n * n {
+            return Err(BAD);
+        }
+        let stride = 32 >> log2;
+        let (shift1, shift2) = (log2 + bit_depth - 9, log2 + 6);
+        let mut tmp = [0i32; 1024];
+        for (src, row) in res.chunks_exact(n).zip(tmp.chunks_exact_mut(n)).take(n) {
+            forward_1d_matrix(src, n, stride, dst, shift1, row)?;
+        }
+        let (mut col, mut freq) = ([0i32; 32], [0i32; 32]);
+        for u in 0..n {
+            for (c, &v) in col.iter_mut().zip(tmp.iter().skip(u).step_by(n)) {
+                *c = v;
+            }
+            forward_1d_matrix(&col, n, stride, dst, shift2, &mut freq)?;
+            for (o, &f) in out.iter_mut().skip(u).step_by(n).zip(&freq).take(n) {
+                *o = f;
+            }
+        }
+        Ok(())
+    }
 
     fn lcg(s: &mut u64) -> u64 {
         *s = s
@@ -162,5 +277,65 @@ mod tests {
         assert!(forward(&res[..15], 2, 8, false, &mut out).is_err());
         assert!(forward(&res, 2, 8, false, &mut out[..15]).is_err());
         assert!(forward(&res, 2, 8, true, &mut out).is_ok());
+    }
+
+    /// The property the butterflies rest on: row k of an n-point DCT (row `k * 32 / n` of the
+    /// table) is symmetric in its first n samples for even k and antisymmetric for odd k.
+    #[test]
+    fn dct_rows_are_symmetric() {
+        for n in [2usize, 4, 8, 16, 32] {
+            for k in 0..n {
+                let row = &DCT[k * (32 / n)][..n];
+                let sign = if k.is_multiple_of(2) { 1 } else { -1 };
+                for (&a, &b) in row.iter().zip(row.iter().rev()) {
+                    assert_eq!(b, sign * a, "n {n} k {k}");
+                }
+            }
+        }
+    }
+
+    /// `forward` against `forward_matrix` for every size and kind at 8, 9 and 10 bits: random
+    /// residuals over the full range, flat extremes, a checkerboard, and single samples.
+    #[test]
+    fn butterflies_match_the_matrix() {
+        let mut s = 7u64;
+        for bit_depth in 8..=10u32 {
+            let max = (1i32 << bit_depth) - 1;
+            for log2 in 2..=5u32 {
+                let n = 1usize << log2;
+                let kinds: &[bool] = if log2 == 2 { &[false, true] } else { &[false] };
+                for &dst in kinds {
+                    let mut blocks: Vec<Vec<i32>> = Vec::new();
+                    for _ in 0..200 {
+                        blocks.push(
+                            (0..n * n)
+                                .map(|_| (lcg(&mut s) % (2 * max as u64 + 1)) as i32 - max)
+                                .collect(),
+                        );
+                    }
+                    blocks.push(vec![max; n * n]);
+                    blocks.push(vec![-max; n * n]);
+                    blocks.push(
+                        (0..n * n)
+                            .map(|i| [max, -max][(i / n + i % n) % 2])
+                            .collect(),
+                    );
+                    if log2 <= 3 {
+                        for i in 0..n * n {
+                            for v in [max, -max] {
+                                blocks
+                                    .push((0..n * n).map(|j| if j == i { v } else { 0 }).collect());
+                            }
+                        }
+                    }
+                    for res in &blocks {
+                        let (mut a, mut b) = (vec![0; n * n], vec![0; n * n]);
+                        forward(res, log2, bit_depth, dst, &mut a).unwrap();
+                        forward_matrix(res, log2, bit_depth, dst, &mut b).unwrap();
+                        assert_eq!(a, b, "B {bit_depth} log2 {log2} dst {dst} res {res:?}");
+                    }
+                }
+            }
+        }
     }
 }

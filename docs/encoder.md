@@ -203,7 +203,7 @@ Modules (`src/enc/`):
 | `sei.rs` | prefix SEI NAL units from the caller's items |
 | `cabac.rs` | CABAC encoder engine (low, range, outstanding bits), bypass, terminate; the shared `Ctx` update |
 | `cost.rs` | bin costs from the context state, in 1/256 bit |
-| `fdct.rs` | forward DCT 4..32 and DST 4x4 (integer, the transpose of the spec's inverse) |
+| `fdct.rs` | forward DCT 4..32 and DST 4x4 (integer, the transpose of the spec's inverse); the DCT uses HM's partial butterflies, bit-identical to the matrix form and tested against it |
 | `quant.rs` | dead-zone quantization, RDOQ-light |
 | `residual.rs` | `residual_coding()` writer (inverse of `crate::residual`) and its rate |
 | `rdo.rs` | lambda from QP, RD cost in integers, SATD |
