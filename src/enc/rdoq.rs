@@ -441,8 +441,29 @@ pub(super) fn rdoq(
     if dz.iter().all(|&l| l == 0) {
         return Ok(false);
     }
-    let mut buf = [0i32; 1024];
-    let out = buf.get_mut(..n2).ok_or(BAD)?;
+    // A buffer of the block's size (log2 is 2 to 5): only that much is zeroed.
+    let mut b4;
+    let mut b8;
+    let mut b16;
+    let mut b32;
+    let out: &mut [i32] = match p.log2_size {
+        2 => {
+            b4 = [0i32; 16];
+            &mut b4
+        }
+        3 => {
+            b8 = [0i32; 64];
+            &mut b8
+        }
+        4 => {
+            b16 = [0i32; 256];
+            &mut b16
+        }
+        _ => {
+            b32 = [0i32; 1024];
+            &mut b32
+        }
+    };
     for (o, &v) in out.iter_mut().zip(dz.iter()) {
         *o = v;
     }
