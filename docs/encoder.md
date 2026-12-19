@@ -724,13 +724,34 @@ Global rules for every task:
     `Default`, DM only at `Fast`. The parameter sets are the same at every speed.
   - Two early exits of the split search (`gate` in `pic.rs`), both on at every speed: no split
     search when the CU has no coded residual, or when its J is at most K * lambda * area
-    (K = K_Q8 / 256 per luma sample, K = 1). Each was measured alone against the full search
+    (K = K_Q8_* / 256 per luma sample, K = 1). Each was measured alone against the full search
     (enc-bench, 8 synthetic 1080p pictures; the RD test's sums):
     - no residual: time -0.5%, the same bytes and RD sums;
     - K = 1/4: time -4%, bytes +0.002%, the same RD sums;
     - K = 1: time -7%, bytes +0.37%, RD sums +0.03% (`Slow`), -0.01% (`Default`), +0.00%
       (`Fast`).
     The rule was to keep an exit if it keeps the bytes within +1% and the RD test passes.
+  - Levers of the search, each a switch in `gate` so that it can be measured on its own against
+    the speed targets of section 11. The values below keep the earlier behaviour (the same
+    bytes); any one switch may be changed alone and gives a valid stream:
+    - `K_Q8_SLOW`, `K_Q8_DEFAULT`, `K_Q8_FAST` (256 each): K of the J bound above per speed.
+    - `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Default`; 5 starts at 32x32 as `Fast`
+      does (no 64x64 CU, a CTB always splits).
+    - `NXN_NEEDS_CBF` (false): true searches NxN at `Slow` and `Default` only where the 2Nx2N
+      CU has a luma cbf 1.
+    - `CHROMA_RD_MODES` (5): the chroma modes with a full RD trial at `Default`; fewer gives DM
+      and the other modes of the lowest SATD of the Cb plus the Cr prediction (2: DM and one).
+      `Slow` keeps 5, `Fast` DM only.
+    - `RANK_MPMS_DEFAULT`, `RANK_MPMS_FAST` (false): true costs the MPMs by SATD and mode bits
+      like the other modes and keeps the best K overall, with no MPM appended.
+    - `LUMA_LIST_DEFAULT` (3), `LUMA_LIST_FAST` (1): K of the luma shortlist (`Slow` keeps 8 or
+      4).
+    - `RDOQ_DEFAULT`, `RDOQ_FAST` (`Winner`): `Winner` codes the chosen CU of every searched CU
+      again with RDOQ-light, and that J goes to the split comparison; `Final` searches without
+      RDOQ-light, then codes each CU of the decided CTU again with it in decoding order (each
+      CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
+      before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
+      candidate.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform

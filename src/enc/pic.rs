@@ -430,6 +430,27 @@ fn rdoq_in_search(speed: Speed) -> bool {
     speed == Speed::Slow
 }
 
+/// The RDOQ-light pass at `speed` (`gate::Rdoq`); none at `Slow`, where the search uses it.
+fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
+    match speed {
+        Speed::Slow => None,
+        Speed::Default => Some(gate::RDOQ_DEFAULT),
+        Speed::Fast => Some(gate::RDOQ_FAST),
+    }
+}
+
+/// K of the luma shortlist at `speed` for a PB of `log2`, and whether the MPMs compete in its
+/// ranking (`intra::luma_shortlist`, docs/encoder.md section 5): `Slow` the best 8 for an 8x8 or
+/// 4x4 PB and 4 for a larger one, `Default` 3 and `Fast` 1 (`gate`).
+fn shortlist(speed: Speed, log2: u32) -> (usize, bool) {
+    match speed {
+        Speed::Slow if log2 <= 3 => (8, false),
+        Speed::Slow => (4, false),
+        Speed::Default => (gate::LUMA_LIST_DEFAULT, gate::RANK_MPMS_DEFAULT),
+        Speed::Fast => (gate::LUMA_LIST_FAST, gate::RANK_MPMS_FAST),
+    }
+}
+
 /// Counts a transform block whose levels RDOQ-light changed (test builds).
 fn rdoq_changed() {
     #[cfg(test)]
@@ -442,7 +463,7 @@ fn count_cu(_log2: u32) {
     tally::add(tally::SEARCH_CU + (LOG2_CTB - _log2) as usize);
 }
 
-/// The trial counts of the search (test builds): a SATD of a luma prediction.
+/// The trial counts of the search (test builds): a SATD of the prediction of one component.
 fn count_satd() {
     #[cfg(test)]
     tally::add(tally::SATD);
@@ -588,20 +609,70 @@ enum Part {
 
 /// Early exits of the CU quadtree search, on after an ablation against the full search
 /// (docs/encoder.md section 12 has the numbers). Each is turned off by its `const`; with both
-/// off, the search is the full search.
+/// off, the search is the full search. Then the levers of the search, each measured on its own;
+/// each value below keeps the earlier behaviour.
 mod gate {
+    use super::Speed;
+
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
     pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
     /// Do not search the split of a block whose 2Nx2N J is at most [`bound`].
     pub(super) const SKIP_SPLIT_J_BOUND: bool = true;
-    /// K of [`bound`] in Q8: the bound is K_Q8 / 256 times lambda per luma sample.
-    pub(super) const K_Q8: u64 = 256;
+    /// K of [`bound`] in Q8 at `Slow`: the bound is K_Q8 / 256 times lambda per luma sample.
+    pub(super) const K_Q8_SLOW: u64 = 256;
+    /// K of [`bound`] in Q8 at `Default`; 256 keeps the earlier behaviour.
+    pub(super) const K_Q8_DEFAULT: u64 = 256;
+    /// K of [`bound`] in Q8 at `Fast`; 256 keeps the earlier behaviour.
+    pub(super) const K_Q8_FAST: u64 = 256;
+    /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
+    /// start at 32x32 as `Fast` does (a CTB then always splits).
+    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 6;
+    /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
+    /// false (the earlier behaviour) searches NxN after every 2Nx2N.
+    pub(super) const NXN_NEEDS_CBF: bool = false;
+    /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
+    /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
+    /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
+    pub(super) const CHROMA_RD_MODES: usize = 5;
+    /// The MPMs compete in the ranking of the luma shortlist at `Default`, costed by SATD and
+    /// mode bits like the other modes, and the list is the best K overall; false (the earlier
+    /// behaviour) appends the MPMs that are not among the best K.
+    pub(super) const RANK_MPMS_DEFAULT: bool = false;
+    /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
+    pub(super) const RANK_MPMS_FAST: bool = false;
+    /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
+    pub(super) const LUMA_LIST_DEFAULT: usize = 3;
+    /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
+    pub(super) const LUMA_LIST_FAST: usize = 1;
+    /// The RDOQ-light pass at `Default` and at `Fast` (`Slow` uses RDOQ-light in every candidate
+    /// and has no pass).
+    #[allow(dead_code)] // Only `Winner` is set today; the others are for measurement.
+    #[derive(Clone, Copy)]
+    pub(super) enum Rdoq {
+        /// The chosen CU of every searched CU is coded again with RDOQ-light, and that J goes
+        /// to the split comparison (the earlier behaviour).
+        Winner,
+        /// No RDOQ-light in the search; after a CTU is decided, each of its CUs is coded again
+        /// with RDOQ-light in decoding order before the CTU is written.
+        Final,
+        /// No RDOQ-light.
+        Off,
+    }
+    /// The RDOQ-light pass at `Default`.
+    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
+    /// The RDOQ-light pass at `Fast`.
+    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
 
-    /// (K_Q8 * lambda_q8 * area) >> 8 with area = 4^log2 luma samples: K * lambda * area in the
-    /// Q8 of J (`rdo::rd_cost`).
-    pub(super) fn bound(lambda_q8: u64, log2: u32) -> u64 {
+    /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
+    /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
+    pub(super) fn bound(speed: Speed, lambda_q8: u64, log2: u32) -> u64 {
+        let k_q8 = match speed {
+            Speed::Slow => K_Q8_SLOW,
+            Speed::Default => K_Q8_DEFAULT,
+            Speed::Fast => K_Q8_FAST,
+        };
         let area = 1u64 << (2 * log2);
-        K_Q8.saturating_mul(lambda_q8).saturating_mul(area) >> 8
+        k_q8.saturating_mul(lambda_q8).saturating_mul(area) >> 8
     }
 }
 
@@ -801,6 +872,11 @@ impl Coder<'_> {
             let start = self.ctx.clone();
             self.work.n = 0;
             self.search_tree(x0, y0, LOG2_CTB, 0)?;
+            if matches!(rdoq_pass(self.speed), Some(gate::Rdoq::Final)) {
+                // The contexts after the pass are the writer's, as the search's are otherwise.
+                self.ctx = start.clone();
+                self.rdoq_tree(x0, y0, LOG2_CTB, 0, &mut 0)?;
+            }
             #[cfg(test)]
             let searched = self.ctx.clone();
             self.ctx = start;
@@ -863,10 +939,10 @@ impl Coder<'_> {
         } else {
             None
         };
-        let max_log2 = if self.speed == Speed::Fast {
-            5
-        } else {
-            LOG2_CTB
+        let max_log2 = match self.speed {
+            Speed::Slow => LOG2_CTB,
+            Speed::Default => gate::MAX_CU_LOG2_DEFAULT,
+            Speed::Fast => 5,
         };
         let first = self.work.n;
         let mut unsplit = None;
@@ -877,7 +953,7 @@ impl Coder<'_> {
             let start = self.ctx.clone();
             let (j, coded) = self.search_cu(x0, y0, log2, depth, flag)?;
             if (gate::SKIP_SPLIT_IF_CBF0 && !coded)
-                || (gate::SKIP_SPLIT_J_BOUND && j <= gate::bound(self.lambda, log2))
+                || (gate::SKIP_SPLIT_J_BOUND && j <= gate::bound(self.speed, self.lambda, log2))
             {
                 return Ok(j);
             }
@@ -922,10 +998,10 @@ impl Coder<'_> {
 
     /// The CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag` (its
     /// ctxInc) says it is coded: 2Nx2N, then NxN for an 8x8 CU at `Slow` and `Default` (a tie
-    /// keeps 2Nx2N), each with the modes and the transform tree of the lowest RD cost; where the
-    /// search does not use RDOQ-light, the winner is then coded again with it. Leaves the
-    /// winner's reconstruction, CtDepth and IntraPredModeY, its record entry and levels. The
-    /// contexts advance over its syntax. Returns its J and whether a cbf is 1.
+    /// keeps 2Nx2N; `gate::NXN_NEEDS_CBF`), each with the modes and the transform tree of the
+    /// lowest RD cost; at the RDOQ-light pass `Winner`, the winner is then coded again with it.
+    /// Leaves the winner's reconstruction, CtDepth and IntraPredModeY, its record entry and
+    /// levels. The contexts advance over its syntax. Returns its J and whether a cbf is 1.
     fn search_cu(
         &mut self,
         x0: usize,
@@ -956,7 +1032,8 @@ impl Coder<'_> {
         self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
         let d_c = self.search_chroma(&mut cu)?;
         let (mut j, mut ctx) = self.cu_cost(&cu, d_y.saturating_add(d_c), b.q8)?;
-        if log2 == 3 && self.speed != Speed::Fast {
+        let [cbf_y, ..] = cu.cbf;
+        if log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0) {
             self.keep(x0, y0, log2, depth, true)?;
             let mut nxn = Cu {
                 x0,
@@ -976,7 +1053,8 @@ impl Coder<'_> {
                 self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
             }
         }
-        if !rdoq_in_search(self.speed) && cu.cbf.iter().any(|&m| m != 0) {
+        let winner = matches!(rdoq_pass(self.speed), Some(gate::Rdoq::Winner));
+        if winner && cu.cbf.iter().any(|&m| m != 0) {
             // The chosen modes, transform tree and chroma mode again with RDOQ-light, transform
             // block by transform block in decoding order, from the contexts at the CU's start.
             // A CU without a coded level would come out the same.
@@ -1002,9 +1080,10 @@ impl Coder<'_> {
         let units = all.get(..count).ok_or(BAD)?;
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let [mpm, ..] = cu.mpm;
-        let (list, len) = luma_shortlist(speed, cu.log2, mpm, |m| {
+        let (best, rank) = shortlist(speed, cu.log2);
+        let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
             let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
-            let sad = self.pred_satd(units, tl, m)?;
+            let sad = self.pred_satd(0, units, tl, m)?;
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
             Ok(sad.saturating_mul(256).saturating_add(rate))
         })?;
@@ -1232,9 +1311,10 @@ impl Coder<'_> {
             let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
             let mpm = mpm_list::<true>(a, above);
             *cu.mpm.get_mut(k).ok_or(BAD)? = mpm;
-            let (list, len) = luma_shortlist(speed, t.log2, mpm, |m| {
+            let (best, rank) = shortlist(speed, t.log2);
+            let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
                 let bits = luma_mode_bits_q8(&ctx, m, mpm);
-                let sad = self.pred_satd(&[(t.x, t.y)], t.log2, m)?;
+                let sad = self.pred_satd(0, &[(t.x, t.y)], t.log2, m)?;
                 let rate = sqrt_lambda.saturating_mul(bits) >> 8;
                 Ok(sad.saturating_mul(256).saturating_add(rate))
             })?;
@@ -1270,17 +1350,32 @@ impl Coder<'_> {
     }
 
     /// The intra_chroma_pred_mode of the lowest RD cost for `cu` (luma modes and transform tree
-    /// set): 4 (DM, the last one tried) at `Fast`, all 5 otherwise. Sets it, the chroma mode and
-    /// the chroma cbfs, and leaves the levels in the record and the reconstruction in the frame.
-    /// Returns the weighted SSE of Cb and Cr.
+    /// set): 4 (DM, the last one tried) at `Fast`, all 5 otherwise, or at `Default` those of
+    /// `gate::CHROMA_RD_MODES`. Sets it, the chroma mode and the chroma cbfs, and leaves the
+    /// levels in the record and the reconstruction in the frame. Returns the weighted SSE of Cb
+    /// and Cr.
     fn search_chroma(&mut self, cu: &mut Cu) -> Result<u64> {
         let root = Node::root(cu);
         let [m0, ..] = cu.mode;
+        let mut ranked = [4; 5];
         // The 5 chroma modes are distinct (Table 8-2 puts 34 in place of the luma mode).
-        let icpms: &[u32] = if self.speed == Speed::Fast {
-            &[4]
-        } else {
-            &[0, 1, 2, 3, 4]
+        let icpms: &[u32] = match self.speed {
+            Speed::Fast => &[4],
+            Speed::Default if gate::CHROMA_RD_MODES < 5 => {
+                // The other modes by (SATD, mode): the first CHROMA_RD_MODES - 1, then DM.
+                let k = gate::CHROMA_RD_MODES.saturating_sub(1);
+                let mut by_satd = [(0u64, 0u32); 4];
+                for (s, icpm) in by_satd.iter_mut().zip(0..) {
+                    let mode = chroma_pred_mode::<true>(icpm, m0);
+                    *s = (self.chroma_satd(cu, mode)?, icpm);
+                }
+                by_satd.sort_unstable();
+                for (r, &(_, icpm)) in ranked.iter_mut().zip(&by_satd).take(k) {
+                    *r = icpm;
+                }
+                ranked.get(..=k).ok_or(BAD)?
+            }
+            _ => &[0, 1, 2, 3, 4],
         };
         let slow = rdoq_in_search(self.speed);
         let mut best: Option<(u64, u32, u64, [u32; 3])> = None;
@@ -1471,6 +1566,58 @@ impl Coder<'_> {
         }
         if x1 < pw && y1 < ph {
             self.write_tree(x1, y1, log2 - 1, depth + 1, next)?;
+        }
+        Ok(())
+    }
+
+    /// The record from entry `next` on coded again with RDOQ-light (`gate::Rdoq::Final`), in
+    /// the order of [`Self::write_tree`], from the writer's contexts, which advance over the
+    /// syntax as the writer's will. Each CU, also one without a coded level (the CUs before it
+    /// change its prediction), is coded again by [`Self::rdoq_tt`] from the contexts at its
+    /// start, its blocks predicted from the new reconstruction of the blocks before them. Its
+    /// record entry (cbfs) and levels are replaced.
+    fn rdoq_tree(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        depth: u32,
+        next: &mut usize,
+    ) -> Result<()> {
+        let size = 1usize << log2;
+        let (pw, ph) = (self.act.sps.width as usize, self.act.sps.height as usize);
+        let cus = self.work.cus.get(..self.work.n).ok_or(BAD)?;
+        let mut cu = *cus.get(*next).ok_or(BAD)?;
+        let split = cu.log2 < log2;
+        let mut b = Cost::default();
+        if x0 + size <= pw && y0 + size <= ph && log2 > 3 {
+            let inc = split_cu_inc(self.frame, self.act, x0, y0, depth);
+            b.decision(ctx_at(&mut self.ctx.split_cu_flag, inc)?, split);
+        }
+        if !split {
+            let mut run = self.ctx.clone();
+            let root = Node::root(&cu);
+            self.rdoq_tt(&mut cu, root, &mut run)?;
+            write_cu(
+                &mut b,
+                &mut self.ctx,
+                &cu,
+                Part::All,
+                &self.work.levels,
+                &mut self.blk,
+            )?;
+            *self.work.cus.get_mut(*next).ok_or(BAD)? = cu;
+            *next += 1;
+            return Ok(());
+        }
+        if log2 <= 3 {
+            return Err(BAD);
+        }
+        let (x1, y1) = (x0 + (size >> 1), y0 + (size >> 1));
+        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
+            if x < pw && y < ph {
+                self.rdoq_tree(x, y, log2 - 1, depth + 1, next)?;
+            }
         }
         Ok(())
     }
@@ -1691,18 +1838,30 @@ impl Coder<'_> {
         Ok(out.get(..n).ok_or(BAD)?.iter().any(|&v| v != 0))
     }
 
-    /// The SATD of the luma prediction with `mode` of the transform units at `units` (of `l`,
-    /// log2), summed in z-order; each is predicted next to the prediction of the ones before it.
-    fn pred_satd(&mut self, units: &[(usize, usize)], l: u32, mode: u32) -> Result<u64> {
+    /// The SATD of the prediction of component `c` with `mode` of the blocks at `units` (of `l`,
+    /// log2, in the plane of `c`), summed in z-order; each is predicted next to the prediction of
+    /// the ones before it.
+    fn pred_satd(&mut self, c: usize, units: &[(usize, usize)], l: u32, mode: u32) -> Result<u64> {
         count_satd();
         let mut sum = 0u64;
         for &(x, y) in units {
-            self.load_source(0, x, y, l)?;
-            intra::predict::<true>(&mut self.pred, self.frame, self.act, 0, x, y, l, mode)?;
-            self.diff(0, x, y, l)?;
+            self.load_source(c, x, y, l)?;
+            intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
+            self.diff(c, x, y, l)?;
             sum = sum.saturating_add(satd(&self.blk, l)?);
         }
         Ok(sum)
+    }
+
+    /// The SATD of the Cb plus the Cr prediction with chroma mode `mode` of the 2Nx2N or NxN
+    /// `cu`, over the chroma blocks of the blocks of the luma SATD stage ([`tus`]).
+    fn chroma_satd(&mut self, cu: &Cu, mode: u32) -> Result<u64> {
+        let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
+        let blocks = all.map(|(x, y)| (x >> 1, y >> 1));
+        let units = blocks.get(..count).ok_or(BAD)?;
+        let l = tl.checked_sub(1).ok_or(BAD)?;
+        let cb = self.pred_satd(1, units, l, mode)?;
+        Ok(cb.saturating_add(self.pred_satd(2, units, l, mode)?))
     }
 
     /// Adds the residual of the levels `levels[c]` of component `c` to the prediction in the
@@ -1773,7 +1932,8 @@ mod tally {
     /// The trial counts of the search (the `trial_counts` test), from here on. Plus LOG2_CTB -
     /// log2: CUs searched of 64, 32, 16 and 8.
     pub(super) const SEARCH_CU: usize = 21;
-    /// SATDs of a luma prediction (rough mode costs).
+    /// SATDs of the prediction of one component (rough mode costs): luma, and Cb and Cr
+    /// where the chroma modes are ranked.
     pub(super) const SATD: usize = 25;
     /// 2Nx2N luma mode trials with their transform tree.
     pub(super) const MODE: usize = 26;
@@ -2156,14 +2316,17 @@ mod tests {
             let t = COUNTS.with(std::cell::Cell::get);
             println!("{speed:?}: {t:?}");
             let what = format!("{speed:?} {t:?}");
-            // rem, mpm_idx 0 to 2, and CUs of 32, 16 and 8.
-            let first = t.iter().enumerate().take(MPM + 3);
+            // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist.
+            let mpms = if shortlist(speed, 3).1 { 0 } else { 3 };
+            let first = t.iter().enumerate().take(MPM + mpms);
             for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1).take(3)) {
                 assert!(n > 0, "{what}: path {i}");
             }
             assert!(t[ICPM + 4] > 0, "{what}: intra_chroma_pred_mode 4");
             assert_eq!(t[CTX_DIFF], 0, "{what}: contexts");
-            assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
+            if !matches!(rdoq_pass(speed), Some(gate::Rdoq::Off)) {
+                assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
+            }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             if speed == Speed::Slow {
@@ -2171,16 +2334,22 @@ mod tests {
             } else {
                 assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
             }
+            let cu64 = match speed {
+                Speed::Slow => true,
+                Speed::Default => gate::MAX_CU_LOG2_DEFAULT == LOG2_CTB,
+                Speed::Fast => false,
+            };
+            assert_eq!(t[CU] > 0, cu64, "{what}: 64x64 CU");
             if speed == Speed::Fast {
-                assert_eq!(t[CU], 0, "{what}: 64x64 CU at Fast");
                 assert_eq!(t[ICPM..ICPM + 4], [0; 4], "{what}: chroma RD at Fast");
                 assert_eq!(t[NXN], 0, "{what}: NxN at Fast");
             } else {
-                assert!(t[CU] > 0, "{what}: no 64x64 CU");
-                for (icpm, &n) in t[ICPM..ICPM + 4].iter().enumerate() {
-                    assert!(n > 0, "{what}: intra_chroma_pred_mode {icpm}");
+                if speed == Speed::Slow || gate::CHROMA_RD_MODES == 5 {
+                    for (icpm, &n) in t[ICPM..ICPM + 4].iter().enumerate() {
+                        assert!(n > 0, "{what}: intra_chroma_pred_mode {icpm}");
+                    }
+                    assert!(t[MODE34] > 0, "{what}: no chroma mode 34");
                 }
-                assert!(t[MODE34] > 0, "{what}: no chroma mode 34");
                 assert!(t[NXN] > 0, "{what}: no NxN CU");
                 assert!(t[CHROMA4] > 0, "{what}: no 4x4 chroma block");
             }
