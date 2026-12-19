@@ -461,6 +461,12 @@ and by browsers. These hold from task E4 and are tested in this crate:
   CPU model is recorded. `encx bench`: seconds per picture over 8 synthetic 8-bit 1080p pictures,
   median of 3 runs (8 bit until E8), with the bytes; `tests/parity/bench.sh enc` runs base and
   head alternately and reports the median per-run ratio. Times only.
+- **Profile job** (`enc-profile.yml`, dispatch only, `ubuntu-24.04`, 1 thread; not a check):
+  `tests/parity/enc-profile.sh` times `encx bench --speed default` and `--speed fast` on 2
+  pictures, runs callgrind on 1 picture of each (AVX2 tier, since callgrind cannot run AVX-512;
+  encx built with line debug info) and puts the top 40 functions by self and by inclusive cost
+  in the job summary, with the trial counts of the search from the `trial_counts` unit test
+  (section 12). The callgrind files are in the artifact.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
@@ -724,6 +730,10 @@ Global rules for every task:
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
     `Default`, transform splits into depth 2 at `Slow`) and that the search's contexts equal the
     writer's after every CTU.
+  - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
+    luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
+    RDOQ-light runs and reconstructed transform blocks. The ignored unit test `trial_counts`
+    prints them per speed for picture 0 of `encx bench` (the profile job, section 11).
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at

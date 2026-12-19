@@ -1,8 +1,9 @@
 //! `encx oracle <out-dir>` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
 //! with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
-//! synthetic input at every speed. `encx bench [--threads N] [--pictures N]` encodes N (default
-//! 8) synthetic 1920x1080 pictures at the default speed and prints
-//! `<seconds per picture> <bytes>`. Exit 2 on bad usage. Needs the feature `fuzzing`.
+//! synthetic input at every speed. `encx bench [--threads N] [--pictures N] [--speed S]` encodes N
+//! (default 8) synthetic 1920x1080 pictures at speed S (`slow`, `default` or `fast`; default
+//! `default`) and prints `<seconds per picture> <bytes>`. Exit 2 on bad usage. Needs the feature
+//! `fuzzing`.
 
 use hevc::{
     ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Speed, VideoTiming,
@@ -139,19 +140,21 @@ fn oracle(dir: &str) {
 }
 
 fn bench(mut args: impl Iterator<Item = String>) {
-    let (mut threads, mut n) = (None, 8);
+    let (mut threads, mut n, mut speed) = (None, 8, Speed::Default);
     while let Some(a) = args.next() {
-        let v = args.next().and_then(|v| v.parse().ok());
-        match (a.as_str(), v) {
-            ("--threads", Some(t)) => threads = Some(t),
-            ("--pictures", Some(c)) => n = c,
+        let v = args.next().unwrap_or_default();
+        let named = SPEEDS.iter().find(|s| s.1 == v);
+        match (a.as_str(), v.parse().ok(), named) {
+            ("--threads", Some(t), _) => threads = Some(t),
+            ("--pictures", Some(c), _) => n = c,
+            ("--speed", _, Some(&(s, _))) => speed = s,
             _ => usage(),
         }
     }
     let (w, h) = (1920, 1080);
     let pics: Vec<_> = (0..n).map(|k| picture("mix", w, h, k)).collect();
     let images: Vec<_> = pics.iter().map(|q| image(q, w, h)).collect();
-    let mut enc = encoder(w, h, threads, Speed::Default).unwrap();
+    let mut enc = encoder(w, h, threads, speed).unwrap();
     let cancel = AtomicBool::new(false);
     let mut bytes = 0;
     let start = Instant::now();
@@ -178,6 +181,9 @@ fn main() {
 }
 
 fn usage() -> ! {
-    eprintln!("usage: encx oracle <out-dir> | encx bench [--threads N] [--pictures N]");
+    eprintln!(
+        "usage: encx oracle <out-dir> | encx bench [--threads N] [--pictures N] \
+         [--speed slow|default|fast]"
+    );
     std::process::exit(2);
 }
