@@ -641,7 +641,7 @@ mod gate {
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
-    pub(super) const LUMA_LIST_DEFAULT: usize = 3;
+    pub(super) const LUMA_LIST_DEFAULT: usize = 2;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_FAST: usize = 1;
     /// The RDOQ-light pass at `Default` and at `Fast` (`Slow` uses RDOQ-light in every candidate
