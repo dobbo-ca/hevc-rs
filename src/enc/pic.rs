@@ -633,7 +633,7 @@ mod gate {
     /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
     /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
     /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
-    pub(super) const CHROMA_RD_MODES: usize = 5;
+    pub(super) const CHROMA_RD_MODES: usize = 2;
     /// The MPMs compete in the ranking of the luma shortlist at `Default`, costed by SATD and
     /// mode bits like the other modes, and the list is the best K overall; false (the earlier
     /// behaviour) appends the MPMs that are not among the best K.
