@@ -1002,6 +1002,7 @@ fn rd_cost_not_above_e5() {
         println!("rd {speed:?} sum j={sum} baseline={base_sum}");
         sums.push((sum, base_sum));
     }
+    panic!("rd probe: sums {sums:?} checks {checks:?}");
     // Assert only after the whole table and the sums are printed. Fast does RD on one SATD
     // candidate plus the MPMs, so on noise it can miss the fixed DC mode and cost a little more
     // than the fixed-mode encoder on one input; Fast is held to the sum and the gradient inputs.
