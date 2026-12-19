@@ -308,6 +308,15 @@ fn plain(w: u32, h: u32, depth: u8) -> Encoder {
     a.build(&Limits::default()).unwrap()
 }
 
+const SPEEDS: [Speed; 3] = [Speed::Slow, Speed::Default, Speed::Fast];
+
+fn with_speed(w: u32, h: u32, depth: u8, speed: Speed) -> Encoder {
+    let mut a = base();
+    (a.w, a.h, a.depth) = (w, h, depth);
+    a.opts.speed = speed;
+    a.build(&Limits::default()).unwrap()
+}
+
 fn lim(edit: fn(&mut Limits)) -> Limits {
     let mut l = Limits::default();
     edit(&mut l);
@@ -405,8 +414,9 @@ fn round_trip_odd_sizes() {
     let (limits, opts) = (Limits::default(), Options::default());
     let cancel = AtomicBool::new(false);
     for depth in [8u8, 10] {
-        for (w, h) in sizes {
-            let what = format!("{w}x{h} {depth} bit");
+        let cases = sizes.iter().flat_map(|&s| SPEEDS.map(|speed| (s, speed)));
+        for ((w, h), speed) in cases {
+            let what = format!("{w}x{h} {depth} bit {speed:?}");
             let pics = [
                 gradient(w, h, depth),
                 noise(1, w, h, depth),
@@ -414,7 +424,7 @@ fn round_trip_odd_sizes() {
             ];
             let (p5, p137, p144) = (bytes(20, 1), bytes(24, 2), bytes(4, 3));
             let sei = [sei_of(5, &p5), sei_of(137, &p137), sei_of(144, &p144)];
-            let mut enc = plain(w as u32, h as u32, depth);
+            let mut enc = with_speed(w as u32, h as u32, depth, speed);
             let out = debug(&mut enc, &pics, &sei);
 
             // Both container forms decode to the encoder's own pictures.
@@ -509,8 +519,6 @@ fn options_without_effect() {
     let cases: &[(EncodeOptions, bool)] = &[
         (opts(|o| o.quality = 0), false),
         (opts(|o| o.quality = 100), false),
-        (opts(|o| o.speed = Speed::Slow), false),
-        (opts(|o| o.speed = Speed::Fast), false),
         (EncodeOptions::default(), true),
     ];
     for (i, (o, force)) in cases.iter().enumerate() {
@@ -788,20 +796,42 @@ fn cancel_returns_cancelled() {
 
 #[test]
 fn threads_same_bytes() {
-    for (w, h) in [(512, 512), (130, 70)] {
+    for (w, h, speeds) in [(512, 512, &[Speed::Default][..]), (130, 70, &SPEEDS[..])] {
         let pics = [gradient(w, h, 8), noise(3, w, h, 8)];
-        let mut first: Option<Out> = None;
-        for max_threads in [0, 1, 2, 3, 4, 8] {
-            let limits = Limits {
-                max_threads,
-                ..Limits::default()
-            };
-            let mut args = base();
-            (args.w, args.h) = (w as u32, h as u32);
-            let mut enc = args.build(&limits).unwrap();
-            let out = debug(&mut enc, &pics, &[]);
-            let want = first.get_or_insert_with(|| out.clone());
-            assert_eq!(&out, want, "{w}x{h}, {max_threads} threads");
+        for &speed in speeds {
+            let mut first: Option<Out> = None;
+            for max_threads in [0, 1, 2, 3, 4, 8] {
+                let limits = Limits {
+                    max_threads,
+                    ..Limits::default()
+                };
+                let mut args = base();
+                (args.w, args.h) = (w as u32, h as u32);
+                args.opts.speed = speed;
+                let mut enc = args.build(&limits).unwrap();
+                let out = debug(&mut enc, &pics, &[]);
+                let want = first.get_or_insert_with(|| out.clone());
+                assert_eq!(&out, want, "{w}x{h} {speed:?}, {max_threads} threads");
+            }
+        }
+    }
+}
+
+#[test]
+fn speeds_same_hvcc_other_bytes() {
+    let (w, h) = (130, 70);
+    let pics = [gradient(w, h, 8), noise(3, w, h, 8)];
+    let mut runs = Vec::new();
+    for speed in SPEEDS {
+        let mut enc = with_speed(w as u32, h as u32, 8, speed);
+        let out = debug(&mut enc, &pics, &[]);
+        let data: Vec<Vec<u8>> = out.into_iter().map(|(unit, _)| unit.data).collect();
+        runs.push((speed, enc.hvcc().to_vec(), data));
+    }
+    for (i, (a, hvcc_a, data_a)) in runs.iter().enumerate() {
+        for (b, hvcc_b, data_b) in &runs[i + 1..] {
+            assert_eq!(hvcc_a, hvcc_b, "{a:?} {b:?}");
+            assert_ne!(data_a, data_b, "{a:?} {b:?}");
         }
     }
 }
@@ -827,7 +857,7 @@ fn idr_after_flush() {
     assert!(matches!(r, Err(Error::InvalidInput(_))));
 }
 
-/// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes.
+/// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes, at every speed.
 fn stream_hash() -> u64 {
     let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
@@ -836,8 +866,9 @@ fn stream_hash() -> u64 {
         }
     };
     let cancel = AtomicBool::new(false);
-    for (w, h) in [(130, 70), (512, 512)] {
-        let mut enc = plain(w as u32, h as u32, 8);
+    let cases = [(130, 70), (512, 512)].map(|s| SPEEDS.map(|v| (s, v)));
+    for ((w, h), speed) in cases.into_iter().flatten() {
+        let mut enc = with_speed(w as u32, h as u32, 8, speed);
         eat(enc.hvcc());
         let pics = [gradient(w, h, 8), noise(5, w, h, 8)];
         for (pic, tag) in pics.into_iter().zip(TAGS) {
@@ -896,6 +927,10 @@ fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
     }
 }
 
+/// The sum of J at `Speed::Default` of the previous encoder step (printed by this test): a later
+/// step may not cost more.
+const PREV_DEFAULT_SUM: u64 = 6_845_914_480;
+
 #[test]
 fn rd_cost_not_above_e5() {
     let color = ColorInfo {
@@ -910,68 +945,77 @@ fn rd_cost_not_above_e5() {
         min_gap: Some(1),
         decode_delay: 0,
     };
-    let (opts, limits) = (EncodeOptions::default(), Limits::default());
+    let limits = Limits::default();
     let cancel = AtomicBool::new(false);
-    let mut rows = Vec::new();
-    for (w, h) in [(64, 64), (202, 118)] {
-        for p in synth::PATTERNS {
-            let pics: Vec<_> = (0..3).map(|k| synth::picture(p, w, h, k)).collect();
-            let images: Vec<_> = pics.iter().map(|q| rd_image(q, w, h)).collect();
-            let mut frames = Vec::new();
-            for (k, image) in images.iter().enumerate() {
-                frames.push(FrameIn {
-                    image,
-                    tag: k as u64,
-                    force_idr: false,
-                    sei: &[],
-                    rpu: None,
-                });
-            }
-            let new = Encoder::new(w as u32, h as u32, 8, &color, &timing, &opts, &limits);
-            let mut enc = new.unwrap();
-            let out = hevc::fuzzing::encode_debug(&mut enc, &frames, &cancel);
-            let out = out.unwrap();
-            let mut bytes = 0;
-            let mut sse = 0;
-            for ((unit, recon), pic) in out.iter().zip(&pics) {
-                bytes += unit.data.len() as u64;
-                for (plane, src) in recon.iter().zip(pic) {
-                    let Samples::U8(got) = plane else {
-                        panic!("8 bit");
-                    };
-                    assert_eq!(got.len(), src.len());
-                    for (&a, &b) in got.iter().zip(src) {
-                        let d = i64::from(a) - i64::from(b);
-                        sse += (d * d) as u64;
+    let (mut sums, mut checks) = (Vec::new(), Vec::new());
+    for speed in SPEEDS {
+        let opts = EncodeOptions {
+            speed,
+            ..EncodeOptions::default()
+        };
+        let mut rows = Vec::new();
+        for (w, h) in [(64, 64), (202, 118)] {
+            for p in synth::PATTERNS {
+                let pics: Vec<_> = (0..3).map(|k| synth::picture(p, w, h, k)).collect();
+                let images: Vec<_> = pics.iter().map(|q| rd_image(q, w, h)).collect();
+                let mut frames = Vec::new();
+                for (k, image) in images.iter().enumerate() {
+                    frames.push(FrameIn {
+                        image,
+                        tag: k as u64,
+                        force_idr: false,
+                        sei: &[],
+                        rpu: None,
+                    });
+                }
+                let new = Encoder::new(w as u32, h as u32, 8, &color, &timing, &opts, &limits);
+                let mut enc = new.unwrap();
+                let out = hevc::fuzzing::encode_debug(&mut enc, &frames, &cancel);
+                let out = out.unwrap();
+                let mut bytes = 0;
+                let mut sse = 0;
+                for ((unit, recon), pic) in out.iter().zip(&pics) {
+                    bytes += unit.data.len() as u64;
+                    for (plane, src) in recon.iter().zip(pic) {
+                        let Samples::U8(got) = plane else {
+                            panic!("8 bit");
+                        };
+                        assert_eq!(got.len(), src.len());
+                        for (&a, &b) in got.iter().zip(src) {
+                            let d = i64::from(a) - i64::from(b);
+                            sse += (d * d) as u64;
+                        }
                     }
                 }
+                rows.push((format!("{p}-{w}x{h}"), bytes, sse));
             }
-            rows.push((format!("{p}-{w}x{h}"), bytes, sse));
         }
+        let (mut sum, mut base_sum) = (0, 0);
+        for ((name, bytes, sse), (base_name, base_bytes, base_sse)) in rows.iter().zip(E5_RD) {
+            assert_eq!(name, base_name);
+            let (j, base_j) = (rd_j(*bytes, *sse), rd_j(base_bytes, base_sse));
+            println!("rd {name} {speed:?} bytes={bytes} sse={sse} j={j}");
+            checks.push((speed, name.clone(), j, base_j));
+            sum += j;
+            base_sum += base_j;
+        }
+        println!("rd {speed:?} sum j={sum} baseline={base_sum}");
+        sums.push((sum, base_sum));
     }
-    let mut table = String::new();
-    for (name, bytes, sse) in &rows {
-        let j = rd_j(*bytes, *sse);
-        println!("rd {name} bytes={bytes} sse={sse} j={j}");
-        table += &format!("({name:?}, {bytes}, {sse}), ");
-    }
-    let table = table.trim_end_matches(", ");
-    println!("const E5_RD: [(&str, u64, u64); 10] = [{table}];");
-    let mut costs = Vec::new();
-    let (mut sum, mut base_sum) = (0, 0);
-    for ((name, bytes, sse), (base_name, base_bytes, base_sse)) in rows.iter().zip(E5_RD) {
-        assert_eq!(name, base_name);
-        let (j, base_j) = (rd_j(*bytes, *sse), rd_j(base_bytes, base_sse));
-        sum += j;
-        base_sum += base_j;
-        costs.push((name, j, base_j));
-    }
-    println!("rd sum j={sum} baseline={base_sum}");
-    for (name, j, base_j) in costs {
-        assert!(j <= base_j, "{name}: above E5: j={j} base={base_j}");
+    // Assert only after the whole table and the sums are printed.
+    for (speed, name, j, base_j) in checks {
+        assert!(j <= base_j, "{name} {speed:?}: j={j} > E5 {base_j}");
         if name.starts_with("gradient-") {
-            assert!(j < base_j, "{name}: not below E5: j={j} base={base_j}");
+            assert!(j < base_j, "{name} {speed:?}: not below E5: j={j}");
         }
     }
-    assert!(sum < base_sum, "rd sum not below E5");
+    for (speed, (sum, base_sum)) in SPEEDS.iter().zip(&sums) {
+        assert!(sum < base_sum, "{speed:?}: rd sum not below E5");
+    }
+    let (slow, default, fast) = (sums[0].0, sums[1].0, sums[2].0);
+    assert!(slow <= fast, "rd sum: Slow {slow} above Fast {fast}");
+    // Always true while the constant is the placeholder.
+    #[allow(clippy::absurd_extreme_comparisons)]
+    let kept = default <= PREV_DEFAULT_SUM;
+    assert!(kept, "rd sum: Default {default} above {PREV_DEFAULT_SUM}");
 }

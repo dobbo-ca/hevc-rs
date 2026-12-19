@@ -1,7 +1,8 @@
 //! The encoder's side of the intra modes: the writers of the luma and chroma mode syntax
-//! (7.3.8.5), the mode cost of the SATD stage and the luma shortlist of the mode search
-//! (docs/encoder.md section 5).
+//! (7.3.8.5), the mode cost of the SATD stage and the luma shortlist of the mode search at each
+//! speed (docs/encoder.md section 5).
 
+use super::api::Speed;
 use super::cabac::Bins;
 use super::cost::{BYPASS_COST, bin_cost};
 use crate::cabac::Contexts;
@@ -75,37 +76,57 @@ fn lowest(costs: &[Option<u64>; 35], from: usize, skip: &[u32]) -> Option<u32> {
         .map(|(_, m)| m)
 }
 
+/// The most modes on a luma shortlist: 8 by cost and the 3 MPMs.
+const LIST: usize = 11;
+
 /// Appends `m` to the first `len` entries of `list`.
-fn push(list: &mut [u32; 6], len: &mut usize, m: u32) {
+fn push(list: &mut [u32; LIST], len: &mut usize, m: u32) {
     if let Some(slot) = list.get_mut(*len) {
         *slot = m;
         *len += 1;
     }
 }
 
-/// Speed::Default modes for full RD (docs/encoder.md section 5): `cost` (the SATD cost) of
-/// planar, DC and the angular modes 2 to 34 in steps of 4, then of the modes 2 and then 1 away
-/// from the best angular mode; the 3 modes of the lowest cost, then the MPMs not among them.
-/// Each mode is evaluated once, at most 15 in all. Ties go to the lower mode.
+/// The luma modes for full RD at `speed` for a PB of `log2` (docs/encoder.md section 5): the
+/// modes of the lowest `cost` (the SATD cost), sorted by (cost, mode), then the MPMs not among
+/// them. Each mode is evaluated once.
+/// - `Slow`: all 35 modes; the best 8 for an 8x8 PB, 4 for a larger one.
+/// - `Default`: planar, DC and the angular modes 2 to 34 in steps of 4, then the modes 2 and
+///   then 1 away from the best angular mode (within 2 to 34), at most 15 in all; the best 3.
+/// - `Fast`: the modes of `Default`; the best 1.
 pub(super) fn luma_shortlist(
+    speed: Speed,
+    log2: u32,
     mpm: [u32; 3],
     mut cost: impl FnMut(u32) -> Result<u64>,
-) -> Result<([u32; 6], usize)> {
+) -> Result<([u32; LIST], usize)> {
     let mut costs = [None; 35];
-    for m in [0, 1].into_iter().chain((2..=34).step_by(4)) {
-        eval(&mut costs, &mut cost, m)?;
-    }
-    for step in [2, 1] {
-        if let Some(a) = lowest(&costs, 2, &[]) {
-            for m in [a.saturating_sub(step), a + step] {
-                if (2..=34).contains(&m) {
-                    eval(&mut costs, &mut cost, m)?;
+    if speed == Speed::Slow {
+        for m in 0..=34 {
+            eval(&mut costs, &mut cost, m)?;
+        }
+    } else {
+        for m in [0, 1].into_iter().chain((2..=34).step_by(4)) {
+            eval(&mut costs, &mut cost, m)?;
+        }
+        for step in [2, 1] {
+            if let Some(a) = lowest(&costs, 2, &[]) {
+                for m in [a.saturating_sub(step), a + step] {
+                    if (2..=34).contains(&m) {
+                        eval(&mut costs, &mut cost, m)?;
+                    }
                 }
             }
         }
     }
-    let (mut list, mut len) = ([0; 6], 0);
-    for _ in 0..3 {
+    let best = match speed {
+        Speed::Slow if log2 <= 3 => 8,
+        Speed::Slow => 4,
+        Speed::Default => 3,
+        Speed::Fast => 1,
+    };
+    let (mut list, mut len) = ([0; LIST], 0);
+    for _ in 0..best {
         let Some(m) = lowest(&costs, 0, list.get(..len).unwrap_or(&[])) else {
             break;
         };
@@ -125,10 +146,10 @@ mod tests {
     use crate::ctu::mpm_list;
     use crate::enc::cost::Cost;
 
-    /// The shortlist and the modes evaluated, in order.
-    fn run(mpm: [u32; 3], f: impl Fn(u32) -> u64) -> (Vec<u32>, Vec<u32>) {
+    /// The shortlist at `speed` for a PB of `l` (log2), and the modes evaluated, in order.
+    fn run(speed: Speed, l: u32, mpm: [u32; 3], f: impl Fn(u32) -> u64) -> (Vec<u32>, Vec<u32>) {
         let mut calls = Vec::new();
-        let (list, len) = luma_shortlist(mpm, |m| {
+        let (list, len) = luma_shortlist(speed, l, mpm, |m| {
             calls.push(m);
             Ok(f(m))
         })
@@ -141,7 +162,7 @@ mod tests {
     #[test]
     fn shortlist_coarse_refine_and_mpms() {
         let f = |m: u32| u64::from(if m < 2 { 1000 } else { m.abs_diff(17) }) * 10;
-        let (list, calls) = run([0, 1, 26], f);
+        let (list, calls) = run(Speed::Default, 5, [0, 1, 26], f);
         // The best coarse mode is 18; 16 and 18 then tie and the lower one is refined.
         let mut want = COARSE.to_vec();
         want.extend([16, 20, 15, 17]);
@@ -152,11 +173,29 @@ mod tests {
     #[test]
     fn shortlist_clamps() {
         let f = |m: u32| u64::from(if m < 2 { 10_000 } else { m - 2 });
-        let (list, calls) = run([3, 0, 26], f);
+        let (list, calls) = run(Speed::Default, 5, [3, 0, 26], f);
         let mut want = COARSE.to_vec();
         want.extend([4, 3]);
         assert_eq!(calls, want);
         assert_eq!(list, [2, 3, 4, 0, 26]);
+    }
+
+    #[test]
+    fn shortlist_by_speed() {
+        let f = |m: u32| u64::from(m.abs_diff(17)) * 10;
+        let mpm = [0, 1, 26];
+        let (list, calls) = run(Speed::Slow, 3, mpm, f);
+        assert_eq!(calls, (0..=34).collect::<Vec<_>>());
+        assert_eq!(list, [17, 16, 18, 15, 19, 14, 20, 13, 0, 1, 26]);
+        let (list, _) = run(Speed::Slow, 4, mpm, f);
+        assert_eq!(list, [17, 16, 18, 15, 0, 1, 26]);
+        let (list, calls) = run(Speed::Fast, 4, mpm, f);
+        let mut want = COARSE.to_vec();
+        want.extend([16, 20, 15, 17]);
+        assert_eq!(calls, want);
+        assert_eq!(list, [17, 0, 1, 26]);
+        let (list, _) = run(Speed::Default, 4, mpm, f);
+        assert_eq!(list, [17, 16, 18, 0, 1, 26]);
     }
 
     #[test]

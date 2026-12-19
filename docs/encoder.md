@@ -412,8 +412,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
   15 synthetic 8-bit inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
-  pictures each, QP 26). `tests/parity/enc-oracle.sh` decodes each with dec265 and ffmpeg (raw
-  yuv420p, conformance window) and compares the output byte for byte. Fewer than 15 streams fails
+  pictures each, QP 26) at each of the three speeds, 45 streams. `tests/parity/enc-oracle.sh`
+  decodes each with dec265 and ffmpeg (raw yuv420p, conformance window) and compares the output
+  byte for byte. Fewer than 45 streams fails
   the job. From E11, stress streams: MVs at and past the picture edges
   (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
 - **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
@@ -636,7 +637,7 @@ Global rules for every task:
     which updates contexts the same way. `residual_coding` and the CU writer are generic over
     it, and each candidate starts from a copy of the contexts. A unit test compares the
     contexts and the bit count of the two sinks.
-  - Luma mode search (the `Default` set of section 5 until `Speed` is wired):
+  - Luma mode search (`Default`):
     - SATD of planar, DC and modes 2 to 34 in steps of 4, refined by ±2 then ±1 around the best
       angular mode;
     - full RD on the best 3 plus the 3 MPMs;
@@ -644,8 +645,32 @@ Global rules for every task:
   - Chroma: full RD on the 5 intra_chroma_pred_mode values after luma.
   - Distortion is the SSE of the reconstruction before the in-loop filters, against the source
     extended past its edge, over the whole block. Ties go to the lower mode index.
-  - CU shape still E5's: the largest CU that fits, up to 32x32, one TU.
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
+  - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
+    from the record by the same generic writer with the CABAC encoder; each CTU's search starts
+    from the writer's contexts. 2Nx2N CUs of 64x64 to 8x8 (`Fast`: 32x32 to 8x8), one transform
+    unit each (four 32x32 ones in a 64x64 CU). A block that crosses the picture edge splits
+    without a flag. The split (its CUs and split_cu_flag 1) is compared with the CU (with
+    split_cu_flag 0 where coded); a tie keeps the CU.
+  - The search writes only samples, IntraPredModeY and CtDepth into the decoder's `Frame`; QpY
+    and the deblocking edges are written with the syntax, in the decoder's CU order. When the CU
+    wins after the split was tried, its kept copy (samples, levels, contexts, record entry) comes
+    back; the content before the search is never saved.
+  - The SATD of a 64x64 CU is the sum over its four 32x32 quadrants in z-order, each predicted
+    next to the earlier quadrants' prediction.
+  - One heap scratch per picture of constant size (the record, the levels of a CTB, the kept
+    copies of depths 0 to 2), booked before it is allocated.
+  - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 CUs) or 4 plus the
+    MPMs; `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs. Shortlists are
+    sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and `Default`, DM only at `Fast`.
+    The parameter sets are the same at every speed.
+  - Two early exits of the split search, both off until an ablation measures them (`gate` in
+    `pic.rs`): no split search when the CU has no coded residual, or when its J is at most
+    K * lambda * area (K = K_Q8 / 256 per luma sample).
+  - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
+    section 4.
+  - A test-only tally counts the syntax paths the writer takes; a unit test asserts that each
+    is taken and that the search's contexts equal the writer's after every CTU.
 
 ### E8 Filters and Main 10
 

@@ -5,7 +5,7 @@
 # than EXPECT streams. CI only (.github/ci/Dockerfile, enc-oracle).
 set -u
 export LC_ALL=C
-REP=$1 W=/work EXPECT=15 bad=0
+REP=$1 W=/work EXPECT=45 bad=0
 rm -rf $W; mkdir -p "$REP" $W/s $W/d; : > $W/diff
 hevc-encx oracle $W/s || echo "hevc-encx oracle failed" >> $W/diff
 n=0
