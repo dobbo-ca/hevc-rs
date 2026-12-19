@@ -328,9 +328,8 @@ mod tests {
                     if log2 <= 3 {
                         for i in 0..n * n {
                             for v in [max, -max] {
-                                blocks.push(
-                                    (0..n * n).map(|j| if j == i { v } else { 0 }).collect(),
-                                );
+                                blocks
+                                    .push((0..n * n).map(|j| if j == i { v } else { 0 }).collect());
                             }
                         }
                     }
