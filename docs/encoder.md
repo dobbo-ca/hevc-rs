@@ -759,27 +759,29 @@ Global rules for every task:
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
     Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
-    3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The rule to turn a switch on:
-    at least 5% less time per +0.1% bytes, in the bench bytes and in the RD sum, on both
-    architectures, and no RD input above E5 at `Slow` and `Default`.
-    | switch | speed | time | bytes | RD sum | on |
-    |---|---|---|---|---|---|
-    | `MAX_CU_LOG2_DEFAULT` 5 | Default | 0.841 / 0.836 | -0.43% / -0.46% | +0.003% | yes |
-    | `NXN_NEEDS_CBF` true | Default | 0.993 / 0.992 | -0.02% / 0.00% | 0 | yes |
-    | `LUMA_LIST_DEFAULT` 2 | Default | 0.938 / 0.939 | -0.08% / -0.04% | +0.06% | yes |
-    | `RDOQ_DEFAULT` `Final` | Default | 0.863 / 0.888 | +0.08% / +0.04% | +0.21% | yes |
-    | `CHROMA_RD_MODES` 2 | Default | 0.944 / 0.949 | +0.04% / +0.07% | +0.24% | no |
-    | `RANK_MPMS_DEFAULT` true | Default | 0.863 / 0.882 | +0.16% / +0.18% | +0.74% | no |
-    | `RDOQ_DEFAULT` `Off` | Default | 0.839 / 0.839 | +2.68% / +2.69% | +0.08% | no |
-    | `K_Q8_DEFAULT` 512 | Default | 0.598 / 0.605 | +5.94% / +6.00% | +1.68% | no |
-    | `RDOQ_FAST` `Final` | Fast | 0.838 / 0.857 | +0.09% / +0.13% | -0.02% | yes |
-    | `RANK_MPMS_FAST` true | Fast | 0.808 / 0.804 | +0.47% / +0.52% | +1.08% | no |
-    | `RDOQ_FAST` `Off` | Fast | 0.747 / 0.761 | +2.96% / +2.96% | +0.05% | no |
-    | `K_Q8_FAST` 1024 | Fast | 0.540 / 0.555 | +14.8% / +14.9% | +18.6% | no |
+    3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
+    on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,
+    on both architectures, and no RD input above E5 at `Slow` and `Default`.
     Lever rule amended 2026-12-19: BD-rate over 4 QPs. The bytes of the rule are the BD-rate
     (bytes at equal PSNR-YUV over QP 22, 27, 32 and 37, per input and as the mean over the
     inputs), not the bytes at QP 26; at least 5% less time per +0.1% BD-rate, and the total of
     the levers that are on stays within +2% BD-rate. The J change at QP 26 is a diagnostic.
+    The switches that passed the first rule were measured again on BD-rate; at the same bytes,
+    `LUMA_LIST_DEFAULT` 2 and the `Final` RDOQ pass lose PSNR, and fail.
+    | switch | speed | time | bytes (QP 26) | RD sum | BD-rate | on |
+    |---|---|---|---|---|---|---|
+    | `MAX_CU_LOG2_DEFAULT` 5 | Default | 0.845 / 0.837 | -0.43% / -0.46% | +0.003% | -3.79% / -3.76% | yes |
+    | `NXN_NEEDS_CBF` true | Default | 0.987 / 0.992 | -0.02% / 0.00% | 0 | -0.01% / -0.01% | yes |
+    | `LUMA_LIST_DEFAULT` 2 | Default | 0.937 / 0.942 | -0.08% / -0.04% | +0.06% | +0.04% / +0.15% | no |
+    | `RDOQ_DEFAULT` `Final` | Default | 0.880 / 0.885 | +0.08% / +0.04% | +0.21% | +0.51% / +0.53% | no |
+    | `CHROMA_RD_MODES` 2 | Default | 0.944 / 0.949 | +0.04% / +0.07% | +0.24% | | no |
+    | `RANK_MPMS_DEFAULT` true | Default | 0.863 / 0.882 | +0.16% / +0.18% | +0.74% | | no |
+    | `RDOQ_DEFAULT` `Off` | Default | 0.839 / 0.839 | +2.68% / +2.69% | +0.08% | | no |
+    | `K_Q8_DEFAULT` 512 | Default | 0.598 / 0.605 | +5.94% / +6.00% | +1.68% | | no |
+    | `RDOQ_FAST` `Final` | Fast | 0.842 / 0.854 | +0.09% / +0.13% | -0.02% | +0.36% / +0.43% | no |
+    | `RANK_MPMS_FAST` true | Fast | 0.808 / 0.804 | +0.47% / +0.52% | +1.08% | | no |
+    | `RDOQ_FAST` `Off` | Fast | 0.747 / 0.761 | +2.96% / +2.96% | +0.05% | | no |
+    | `K_Q8_FAST` 1024 | Fast | 0.540 / 0.555 | +14.8% / +14.9% | +18.6% | | no |
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform

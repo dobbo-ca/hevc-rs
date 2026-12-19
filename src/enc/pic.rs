@@ -641,12 +641,12 @@ mod gate {
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
-    pub(super) const LUMA_LIST_DEFAULT: usize = 2;
+    pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_FAST: usize = 1;
     /// The RDOQ-light pass at `Default` and at `Fast` (`Slow` uses RDOQ-light in every candidate
     /// and has no pass).
-    #[allow(dead_code)] // Only `Final` is set today; the others are for measurement.
+    #[allow(dead_code)] // Only `Winner` is set today; the others are for measurement.
     #[derive(Clone, Copy)]
     pub(super) enum Rdoq {
         /// The chosen CU of every searched CU is coded again with RDOQ-light, and that J goes
@@ -659,9 +659,9 @@ mod gate {
         Off,
     }
     /// The RDOQ-light pass at `Default`.
-    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Final;
+    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
     /// The RDOQ-light pass at `Fast`.
-    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Final;
+    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
