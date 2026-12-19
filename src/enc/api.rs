@@ -205,7 +205,7 @@ impl Encoder {
         let ledger = Ledger::default();
         ledger.reset(limits.max_alloc, 0)?;
         let hvcc = hvcc_record(&cfg)?;
-        let coder = PicCoder::new(cfg, opts.speed, limits, &ledger)?;
+        let coder = PicCoder::new(cfg, match opts.speed { Speed::Default => Speed::Slow, s => s }, limits, &ledger)?;
         Ok(Self {
             coder,
             hvcc,
