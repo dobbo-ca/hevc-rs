@@ -661,7 +661,7 @@ mod gate {
     /// The RDOQ-light pass at `Default`.
     pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
     /// The RDOQ-light pass at `Fast`.
-    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
+    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Final;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
