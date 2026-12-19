@@ -11,6 +11,11 @@ use crate::ps::StRps;
 pub(crate) const LOG2_MAX_POC_LSB: u32 = 8;
 /// CtbLog2SizeY: log2_min_luma_coding_block_size_minus3 is 0 and the CTB is 64 (7.4.3.2.1).
 pub(crate) const LOG2_CTB: u32 = 6;
+/// MinTbLog2SizeY and MaxTbLog2SizeY: transform blocks of 4x4 to 32x32 (7.4.3.2.1).
+pub(crate) const LOG2_MIN_TB: u32 = 2;
+pub(crate) const LOG2_MAX_TB: u32 = 5;
+/// max_transform_hierarchy_depth_inter and max_transform_hierarchy_depth_intra.
+pub(crate) const MAX_TT_DEPTH: u32 = 2;
 /// sps_max_dec_pic_buffering_minus1: also the most pictures in a reference picture set.
 pub(crate) const MAX_DEC_PIC_BUFFERING_MINUS1: u32 = 4;
 /// sps_max_num_reorder_pics and vps_max_num_reorder_pics: the most pictures that precede a picture
@@ -260,10 +265,10 @@ pub(crate) fn sps_nal(cfg: &PsConfig) -> Result<Vec<u8>> {
     w.ue(0); // sps_max_latency_increase_plus1
     w.ue(0); // log2_min_luma_coding_block_size_minus3: 8
     w.ue(LOG2_CTB - 3); // log2_diff_max_min_luma_coding_block_size
-    w.ue(0); // log2_min_luma_transform_block_size_minus2: 4
-    w.ue(3); // log2_diff_max_min_luma_transform_block_size: 32
-    w.ue(2); // max_transform_hierarchy_depth_inter
-    w.ue(2); // max_transform_hierarchy_depth_intra
+    w.ue(LOG2_MIN_TB - 2); // log2_min_luma_transform_block_size_minus2
+    w.ue(LOG2_MAX_TB - LOG2_MIN_TB); // log2_diff_max_min_luma_transform_block_size
+    w.ue(MAX_TT_DEPTH); // max_transform_hierarchy_depth_inter
+    w.ue(MAX_TT_DEPTH); // max_transform_hierarchy_depth_intra
     w.flag(false); // scaling_list_enabled_flag
     w.flag(false); // amp_enabled_flag
     w.flag(true); // sample_adaptive_offset_enabled_flag
