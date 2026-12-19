@@ -698,7 +698,7 @@ Global rules for every task:
     speed. Each transform unit is predicted from the reconstruction of the ones before it.
     `Slow` searches to depth 2 for every mode on the shortlist; `Default` and `Fast` choose the
     mode at the CU's least depth (0, or 1 for a 64x64 CU), then search depth 1 for that mode
-    only (a 64x64 CU, only when a `MAX_CU_LOG2_*` switch is 6, keeps its four 32x32
+    only (a 64x64 CU at `Default`, only when `MAX_CU_LOG2_DEFAULT` is 6, keeps its four 32x32
     units). The SPS keeps
     max_transform_hierarchy_depth_intra 2 at every speed. While the split is tried, the
     transform unit's samples, levels, cbfs and contexts are kept and come back when it wins: Y,
@@ -750,7 +750,7 @@ Global rules for every task:
   - Levers of the search, each a switch in `gate` so that it can be measured on its own against
     the speed targets of section 11. The value in brackets is the earlier behaviour; any one
     switch may be changed alone and gives a valid stream (not every combination does: a
-    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_DEFAULT`
+    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_*`
     below 3 has no CU size):
     - `K_Q8_SLOW`, `K_Q8_DEFAULT`, `K_Q8_FAST` (256 each): K of the J bound above per speed.
     - `MAX_CU_LOG2_SLOW`, `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Slow` and at `Default`;
@@ -802,7 +802,8 @@ Global rules for every task:
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
-    `Default`, transform splits into depth 2 at `Slow`) and that the search's contexts equal the
+    `Default`, transform splits into depth 2 at `Slow` only while it searches 64x64 CUs: in smaller
+    CUs the CU split wins on its inputs) and that the search's contexts equal the
     writer's after every CTU.
   - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
