@@ -673,7 +673,8 @@ Global rules for every task:
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
   - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
     from the record by the same generic writer with the CABAC encoder; each CTU's search starts
-    from the writer's contexts. CUs of 64x64 to 8x8 (`Fast`: 32x32 to 8x8), each with a
+    from the writer's contexts. CUs of 64x64 to 8x8 at `Slow`, 32x32 to 8x8 at `Default` and `Fast`
+    (`MAX_CU_LOG2_DEFAULT`, section 12), each with a
     transform tree (below). A block that crosses the picture edge splits
     without a flag. The split (its CUs and split_cu_flag 1) is compared with the CU (with
     split_cu_flag 0 where coded); a tie keeps the CU.
@@ -697,7 +698,8 @@ Global rules for every task:
     speed. Each transform unit is predicted from the reconstruction of the ones before it.
     `Slow` searches to depth 2 for every mode on the shortlist; `Default` and `Fast` choose the
     mode at the CU's least depth (0, or 1 for a 64x64 CU), then search depth 1 for that mode
-    only (a 64x64 CU at `Default` keeps its four 32x32 units). The SPS keeps
+    only (a 64x64 CU, at `Default` only when `MAX_CU_LOG2_DEFAULT` is 6, keeps its four 32x32
+    units). The SPS keeps
     max_transform_hierarchy_depth_intra 2 at every speed. While the split is tried, the
     transform unit's samples, levels, cbfs and contexts are kept and come back when it wins: Y,
     Cb and Cr at 16x16 and 32x32, luma only at 8x8.
@@ -771,7 +773,7 @@ Global rules for every task:
     | switch | speed | time | bytes (QP 26) | RD sum | BD-rate | on |
     |---|---|---|---|---|---|---|
     | `MAX_CU_LOG2_DEFAULT` 5 | Default | 0.845 / 0.837 | -0.43% / -0.46% | +0.003% | -3.79% / -3.76% | yes |
-    | `NXN_NEEDS_CBF` true | Default | 0.987 / 0.992 | -0.02% / 0.00% | 0 | -0.01% / -0.01% | yes |
+    | `NXN_NEEDS_CBF` true | Slow, Default | 0.987 / 0.992 | -0.02% / 0.00% | 0 | -0.01% / -0.01% | yes |
     | `LUMA_LIST_DEFAULT` 2 | Default | 0.937 / 0.942 | -0.08% / -0.04% | +0.06% | +0.04% / +0.15% | no |
     | `RDOQ_DEFAULT` `Final` | Default | 0.880 / 0.885 | +0.08% / +0.04% | +0.21% | +0.51% / +0.53% | no |
     | `CHROMA_RD_MODES` 2 | Default | 0.944 / 0.949 | +0.04% / +0.07% | +0.24% | | no |
