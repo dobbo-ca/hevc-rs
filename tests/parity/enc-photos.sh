@@ -4,11 +4,14 @@
 # ffmpeg to one 1920x1080 8-bit 4:2:0 picture, <dir>/yuv/<name without .png>.yuv: scaled to cover
 # 1920x1080 keeping the aspect ratio, then centre-cropped. Then the check below.
 # enc-photos.sh check <list> <dir>: every PNG matches its sha256, every picture has 1920*1080*3/2 =
-# 3110400 bytes, and there is one picture per list line; fails otherwise. Needs sh and coreutils.
+# 3110400 bytes (its sha256 is printed, to compare builds), and there is one picture per list
+# line; fails otherwise. Needs sh and coreutils.
 set -eu
 export LC_ALL=C
 [ $# -eq 3 ] || { echo "usage: enc-photos.sh fetch|check <list> <dir>" >&2; exit 2; }
 mode=$1 list=$2 dir=$3
+# The scaler in its exact C path (bitexact), so x86_64 and aarch64 make the same pictures.
+sws=bicubic+accurate_rnd+full_chroma_int+bitexact
 ua='hevc-rs-ci/1.0 (+https://github.com/dobbo-ca/hevc-rs; test corpus fetch)'
 lines() { grep -v -e '^#' -e '^ *$' "$list"; }
 if [ "$mode" = fetch ]; then
@@ -22,7 +25,8 @@ if [ "$mode" = fetch ]; then
       [ $try -lt 3 ] || { echo "$name: no file with sha256 $sum after $try tries" >&2; exit 1; }
       sleep 10
     done
-    ffmpeg -nostdin -v error -y -i "$f" -vf 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' \
+    ffmpeg -nostdin -v error -y -sws_flags "$sws" -i "$f" \
+      -vf 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' \
       -pix_fmt yuv420p -frames:v 1 -f rawvideo "$dir/yuv/$(basename "$name" .png).yuv"
     echo "$name: $(stat -c %s "$f") bytes, converted"
   done
@@ -35,6 +39,7 @@ lines | {
     f=$dir/png/$(basename "$name") y=$dir/yuv/$(basename "$name" .png).yuv
     echo "$sum  $f" | sha256sum -c --quiet - || { echo "$f: sha256 mismatch" >&2; exit 1; }
     [ "$(stat -c %s "$y")" = 3110400 ] || { echo "$y: not 3110400 bytes" >&2; exit 1; }
+    echo "$(basename "$y"): sha256 $(sha256sum "$y" | cut -d" " -f1)"
     n=$((n + 1))
   done
   got=$(find "$dir/yuv" -name '*.yuv' | wc -l)
