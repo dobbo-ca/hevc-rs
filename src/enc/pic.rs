@@ -609,8 +609,8 @@ enum Part {
 
 /// Early exits of the CU quadtree search, on after an ablation against the full search
 /// (docs/encoder.md section 12 has the numbers). Each is turned off by its `const`; with both
-/// off, the search is the full search. Then the levers of the search, each measured on its own;
-/// each value below keeps the earlier behaviour.
+/// off, no split search is cut short. Then the levers of the search, each measured on its own
+/// against the earlier behaviour that its doc names; section 12 lists which are on and why.
 mod gate {
     use super::Speed;
 
@@ -626,10 +626,10 @@ mod gate {
     pub(super) const K_Q8_FAST: u64 = 256;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
-    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 6;
+    pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
-    pub(super) const NXN_NEEDS_CBF: bool = false;
+    pub(super) const NXN_NEEDS_CBF: bool = true;
     /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
     /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
     /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.

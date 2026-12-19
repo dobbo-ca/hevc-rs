@@ -673,7 +673,8 @@ Global rules for every task:
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
   - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
     from the record by the same generic writer with the CABAC encoder; each CTU's search starts
-    from the writer's contexts. CUs of 64x64 to 8x8 (`Fast`: 32x32 to 8x8), each with a
+    from the writer's contexts. CUs of 64x64 to 8x8 at `Slow`, 32x32 to 8x8 at `Default` and `Fast`
+    (`MAX_CU_LOG2_DEFAULT`, section 12), each with a
     transform tree (below). A block that crosses the picture edge splits
     without a flag. The split (its CUs and split_cu_flag 1) is compared with the CU (with
     split_cu_flag 0 where coded); a tie keeps the CU.
@@ -697,7 +698,8 @@ Global rules for every task:
     speed. Each transform unit is predicted from the reconstruction of the ones before it.
     `Slow` searches to depth 2 for every mode on the shortlist; `Default` and `Fast` choose the
     mode at the CU's least depth (0, or 1 for a 64x64 CU), then search depth 1 for that mode
-    only (a 64x64 CU at `Default` keeps its four 32x32 units). The SPS keeps
+    only (a 64x64 CU, at `Default` only when `MAX_CU_LOG2_DEFAULT` is 6, keeps its four 32x32
+    units). The SPS keeps
     max_transform_hierarchy_depth_intra 2 at every speed. While the split is tried, the
     transform unit's samples, levels, cbfs and contexts are kept and come back when it wins: Y,
     Cb and Cr at 16x16 and 32x32, luma only at 8x8.
@@ -736,8 +738,10 @@ Global rules for every task:
       (`Fast`).
     The rule was to keep an exit if it keeps the bytes within +1% and the RD test passes.
   - Levers of the search, each a switch in `gate` so that it can be measured on its own against
-    the speed targets of section 11. The values below keep the earlier behaviour (the same
-    bytes); any one switch may be changed alone and gives a valid stream:
+    the speed targets of section 11. The value in brackets is the earlier behaviour; any one
+    switch may be changed alone and gives a valid stream (not every combination does: a
+    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_DEFAULT`
+    below 3 has no CU size):
     - `K_Q8_SLOW`, `K_Q8_DEFAULT`, `K_Q8_FAST` (256 each): K of the J bound above per speed.
     - `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Default`; 5 starts at 32x32 as `Fast`
       does (no 64x64 CU, a CTB always splits).
@@ -756,10 +760,30 @@ Global rules for every task:
       CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
+    Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
+    3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
+    on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,
+    on both architectures, and no RD input above E5 at `Slow` and `Default`.
     Lever rule amended 2026-12-19: BD-rate over 4 QPs. The bytes of the rule are the BD-rate
     (bytes at equal PSNR-YUV over QP 22, 27, 32 and 37, per input and as the mean over the
     inputs), not the bytes at QP 26; at least 5% less time per +0.1% BD-rate, and the total of
     the levers that are on stays within +2% BD-rate. The J change at QP 26 is a diagnostic.
+    The switches that passed the first rule were measured again on BD-rate; at the same bytes,
+    `LUMA_LIST_DEFAULT` 2 and the `Final` RDOQ pass lose PSNR, and fail.
+    | switch | speed | time | bytes (QP 26) | RD sum | BD-rate | on |
+    |---|---|---|---|---|---|---|
+    | `MAX_CU_LOG2_DEFAULT` 5 | Default | 0.845 / 0.837 | -0.43% / -0.46% | +0.003% | -3.79% / -3.76% | yes |
+    | `NXN_NEEDS_CBF` true | Slow, Default | 0.987 / 0.992 | -0.02% / 0.00% | 0 | -0.01% / -0.01% | yes |
+    | `LUMA_LIST_DEFAULT` 2 | Default | 0.937 / 0.942 | -0.08% / -0.04% | +0.06% | +0.04% / +0.15% | no |
+    | `RDOQ_DEFAULT` `Final` | Default | 0.880 / 0.885 | +0.08% / +0.04% | +0.21% | +0.51% / +0.53% | no |
+    | `CHROMA_RD_MODES` 2 | Default | 0.944 / 0.949 | +0.04% / +0.07% | +0.24% | | no |
+    | `RANK_MPMS_DEFAULT` true | Default | 0.863 / 0.882 | +0.16% / +0.18% | +0.74% | | no |
+    | `RDOQ_DEFAULT` `Off` | Default | 0.839 / 0.839 | +2.68% / +2.69% | +0.08% | | no |
+    | `K_Q8_DEFAULT` 512 | Default | 0.598 / 0.605 | +5.94% / +6.00% | +1.68% | | no |
+    | `RDOQ_FAST` `Final` | Fast | 0.842 / 0.854 | +0.09% / +0.13% | -0.02% | +0.36% / +0.43% | no |
+    | `RANK_MPMS_FAST` true | Fast | 0.808 / 0.804 | +0.47% / +0.52% | +1.08% | | no |
+    | `RDOQ_FAST` `Off` | Fast | 0.747 / 0.761 | +2.96% / +2.96% | +0.05% | | no |
+    | `K_Q8_FAST` 1024 | Fast | 0.540 / 0.555 | +14.8% / +14.9% | +18.6% | | no |
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
