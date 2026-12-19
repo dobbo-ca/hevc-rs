@@ -5,7 +5,9 @@
 //! 8x8) with its transform tree and the split into four, by RD cost (`intra`, `rdo`); in each
 //! CU the luma and chroma modes and the transform tree are chosen by RD cost as well: for each
 //! candidate the residual of the source is transformed, quantized with the QP of the picture,
-//! costed with the bins of `residual_coding` and reconstructed. SAO type is 0. The
+//! costed with the bins of `residual_coding` and reconstructed. The levels are those of the
+//! dead-zone quantizer, then of RDOQ-light (`rdoq`): in every candidate at `Slow`; at `Default`
+//! and `Fast` the chosen CU is coded again with it (`rdoq_in_search`). SAO type is 0. The
 //! reconstruction is made by the decoder's own code (`intra::predict`,
 //! `transform::reconstruct`, `deblock`, `sao`) over the decoder's `Frame`, so the encoder and
 //! the decoder cannot disagree on a sample. The search writes only the samples, CtDepth and
@@ -26,6 +28,7 @@ use super::ps::{
 };
 use super::quant::quantize;
 use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, sqrt_lambda_q8};
+use super::rdoq::{Rd, rdoq};
 use super::residual::residual_coding;
 use super::sei::{Sei, prefix_sei, sei_bound};
 use super::slice::{SliceParams, SliceType, slice_nal};
@@ -243,6 +246,7 @@ impl PicCoder {
             orig: [[0; 1024]; 3],
             loaded: [None; 3],
             blk: [0; 1024],
+            coef: [0; 1024],
             res: [0; 1024],
             lambda: 0,
             sqrt_lambda: 0,
@@ -417,6 +421,27 @@ fn split_inferred(nxn: bool, t: Node) -> bool {
 /// 5); a 64x64 CU always reaches 1.
 fn tt_depth(speed: Speed) -> u32 {
     if speed == Speed::Slow { 2 } else { 1 }
+}
+
+/// RDOQ-light runs in every candidate of the search at `speed`; otherwise the search uses the
+/// dead-zone levels and the chosen CU is coded again with RDOQ-light (docs/encoder.md section
+/// 12).
+fn rdoq_in_search(speed: Speed) -> bool {
+    speed == Speed::Slow
+}
+
+/// Counts a transform block whose levels RDOQ-light changed (test builds).
+fn rdoq_changed() {
+    #[cfg(test)]
+    tally::rdoq();
+}
+
+/// Sets cbf_cb and cbf_cr of node `t` of `cu` from the nodes below it: 1 where one below is.
+fn chroma_up(cu: &mut Cu, t: Node) {
+    for m in cu.cbf.iter_mut().skip(1) {
+        let on = *m & t.below() != 0;
+        *m = (*m & !t.bit()) | (u32::from(on) << t.id);
+    }
 }
 
 /// CUs in a CTB at most: 64 of 8x8.
@@ -657,15 +682,19 @@ fn residual<B: Bins>(
     mode: u32,
     lv: &[i32],
 ) -> Result<()> {
-    let p = ResidualParams {
+    residual_coding(b, ctx, &res_params(c, l, mode), lv)
+}
+
+/// The residual_coding parameters of component `c`, a block of `l` (log2) predicted with `mode`.
+fn res_params(c: usize, l: u32, mode: u32) -> ResidualParams {
+    ResidualParams {
         log2_size: l,
         c_idx: c,
         scan_idx: scan_idx(l, c, mode),
         transform_skip_allowed: false,
         bypass: false,
         sign_hiding: false,
-    };
-    residual_coding(b, ctx, &p, lv)
+    }
 }
 
 /// The state of the CTU loop.
@@ -693,6 +722,8 @@ struct Coder<'a> {
     loaded: [Option<(usize, usize, u32)>; 3],
     /// The residual that `forward` takes, then the levels that `reconstruct` takes (and clears).
     blk: [i32; 1024],
+    /// The coefficients of the block being tried, for RDOQ.
+    coef: [i32; 1024],
     /// Scratch of `reconstruct`.
     res: [i32; 1024],
     /// Lambda and its square root in Q8 at the qP of luma.
@@ -848,7 +879,8 @@ impl Coder<'_> {
 
     /// The CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag` (its
     /// ctxInc) says it is coded: 2Nx2N, then NxN for an 8x8 CU at `Slow` and `Default` (a tie
-    /// keeps 2Nx2N), each with the modes and the transform tree of the lowest RD cost. Leaves the
+    /// keeps 2Nx2N), each with the modes and the transform tree of the lowest RD cost; where the
+    /// search does not use RDOQ-light, the winner is then coded again with it. Leaves the
     /// winner's reconstruction, CtDepth and IntraPredModeY, its record entry and levels. The
     /// contexts advance over its syntax. Returns its J and whether a cbf is 1.
     fn search_cu(
@@ -899,6 +931,14 @@ impl Coder<'_> {
                 self.keep(x0, y0, log2, depth, false)?;
                 self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
             }
+        }
+        if !rdoq_in_search(self.speed) && cu.cbf.iter().any(|&m| m != 0) {
+            // The chosen modes, transform tree and chroma mode again with RDOQ-light, transform
+            // block by transform block in decoding order, from the contexts at the CU's start.
+            // A CU without a coded level would come out the same.
+            let (root, mut run) = (Node::root(&cu), self.ctx.clone());
+            let d = self.rdoq_tt(&mut cu, root, &mut run)?;
+            (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
         }
         self.ctx = ctx;
         *self.work.cus.get_mut(self.work.n).ok_or(BAD)? = cu;
@@ -998,7 +1038,9 @@ impl Coder<'_> {
             for m in &mut cu.cbf {
                 *m &= !below;
             }
-            let d = self.luma_leaf(cu, t)?;
+            // `ctx` holds the luma residual contexts at this block.
+            let frozen = rdoq_in_search(self.speed).then_some(&*ctx);
+            let d = self.luma_leaf(cu, t, frozen)?;
             let mut b = Cost::default();
             write_tt(
                 &mut b,
@@ -1080,7 +1122,8 @@ impl Coder<'_> {
     /// `t` are coded only where the parent's are 1, which the rest of the tree decides; both
     /// candidates cost them as coded.
     fn chroma_j(&mut self, cu: &mut Cu, t: Node, from: &Contexts) -> Result<(u64, Contexts)> {
-        let d = self.chroma_tt(cu, t)?;
+        let (slow, mut run) = (rdoq_in_search(self.speed), from.clone());
+        let d = self.chroma_tt(cu, t, slow.then_some(&mut run))?;
         let mut c = *cu;
         if t.depth > 0 {
             for m in c.cbf.iter_mut().skip(1) {
@@ -1101,12 +1144,19 @@ impl Coder<'_> {
     }
 
     /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
-    /// node `t` of `cu`: its levels go to the record, its cbf_luma to `cu`. Returns the weighted
-    /// SSE.
-    fn luma_leaf(&mut self, cu: &mut Cu, t: Node) -> Result<u64> {
+    /// node `t` of `cu`: its levels go to the record, its cbf_luma to `cu`. With `frozen`, the
+    /// contexts at the block, the levels are those of RDOQ-light. Returns the weighted SSE.
+    fn luma_leaf(&mut self, cu: &mut Cu, t: Node, frozen: Option<&Contexts>) -> Result<u64> {
         let mode = cu.mode_at(t.x, t.y)?;
         self.load_source(0, t.x, t.y, t.log2)?;
-        let f = self.trial(0, t.x, t.y, t.log2, mode)?;
+        let rd = match frozen {
+            Some(k) => {
+                let cbf = k.cbf_luma.get(usize::from(t.depth == 0)).ok_or(BAD)?;
+                Some((k, *cbf))
+            }
+            None => None,
+        };
+        let f = self.trial(0, t.x, t.y, t.log2, mode, rd)?;
         if f {
             self.stash(0, t.x, t.y, t.log2)?;
             self.recon(0, t.x, t.y, t.log2)?;
@@ -1159,11 +1209,14 @@ impl Coder<'_> {
             }
             let (_, m, d, cand, c) = best.ok_or(BAD)?;
             *cu = cand;
-            ctx = c;
             if last != Some(m) {
-                // Not the last one tried: its block again, which gives the same levels.
-                self.luma_leaf(cu, t)?;
+                // Not the last one tried: its block again, which gives the same levels. RDOQ-light
+                // reads the residual contexts at the PB's start, which the mode bins leave as
+                // they are.
+                let frozen = rdoq_in_search(speed).then_some(&ctx);
+                self.luma_leaf(cu, t, frozen)?;
             }
+            ctx = c;
             self.frame.fill_intra_mode(t.x, t.y, 4, 4, m as u8)?;
             d_y = d_y.saturating_add(d);
         }
@@ -1183,12 +1236,14 @@ impl Coder<'_> {
         } else {
             &[0, 1, 2, 3, 4]
         };
+        let slow = rdoq_in_search(self.speed);
         let mut best: Option<(u64, u32, u64, [u32; 3])> = None;
         for &icpm in icpms {
             let mut cand = *cu;
             cand.icpm = icpm;
             cand.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
-            let d = self.chroma_tt(&mut cand, root)?;
+            let mut run = self.ctx.clone();
+            let d = self.chroma_tt(&mut cand, root, slow.then_some(&mut run))?;
             let r = self.rate(&cand, Part::Chroma)?;
             let j = rd_cost(d, self.lambda, r);
             if best.is_none_or(|(bj, bi, ..)| (j, icpm) < (bj, bi)) {
@@ -1201,7 +1256,8 @@ impl Coder<'_> {
         cu.cbf = cbf;
         if icpm != 4 {
             // Not the last one tried: its blocks again, which gives the same levels.
-            self.chroma_tt(cu, root)?;
+            let mut run = self.ctx.clone();
+            self.chroma_tt(cu, root, slow.then_some(&mut run))?;
         }
         Ok(d)
     }
@@ -1210,23 +1266,40 @@ impl Coder<'_> {
     /// tree below node `t` of `cu` (split and chroma mode set) in decoding order, each block's Cb
     /// then Cr: one block per leaf above 4x4, and one 4x4 block at an 8x8 node that splits (at
     /// the parent's position, 7.3.8.10). Their levels go to the record and their cbfs to `cu`; a
-    /// node's cbf is 1 where one below it is. Returns the weighted SSE.
-    fn chroma_tt(&mut self, cu: &mut Cu, t: Node) -> Result<u64> {
-        let mut d = 0u64;
+    /// node's cbf is 1 where one below it is. With `run`, the chroma contexts at the first
+    /// block, the levels are those of RDOQ-light and `run` advances over each block's cbf and
+    /// residual ([`Self::advance`]). Returns the weighted SSE.
+    fn chroma_tt(&mut self, cu: &mut Cu, t: Node, mut run: Option<&mut Contexts>) -> Result<u64> {
         if t.log2 > 3 && cu.split & t.bit() != 0 {
+            let mut d = 0u64;
             for blk in 0..4 {
-                d = d.saturating_add(self.chroma_tt(cu, t.child(blk)?)?);
+                let dc = self.chroma_tt(cu, t.child(blk)?, run.as_deref_mut())?;
+                d = d.saturating_add(dc);
             }
-            for m in cu.cbf.iter_mut().skip(1) {
-                let on = *m & t.below() != 0;
-                *m = (*m & !t.bit()) | (u32::from(on) << t.id);
-            }
+            chroma_up(cu, t);
             return Ok(d);
         }
+        self.chroma_tu(cu, t, run)
+    }
+
+    /// The Cb and Cr blocks of node `t` of `cu` (a leaf above 4x4, or an 8x8 node that splits)
+    /// as [`Self::chroma_tt`] codes them, Cb then Cr. Returns the weighted SSE.
+    fn chroma_tu(&mut self, cu: &mut Cu, t: Node, mut run: Option<&mut Contexts>) -> Result<u64> {
+        let mut d = 0u64;
         for c in 1..3 {
             let (x, y, l) = component(c, t.x, t.y, t.log2);
             self.load_source(c, x, y, l)?;
-            let f = self.trial(c, x, y, l, cu.chroma_mode)?;
+            let f = match run.as_deref() {
+                Some(k) => {
+                    // cbf_cb and cbf_cr of this node: ctxInc is its trafoDepth.
+                    let cbf = *k.cbf_cb_cr.get(t.depth as usize).ok_or(BAD)?;
+                    self.trial(c, x, y, l, cu.chroma_mode, Some((k, cbf)))?
+                }
+                None => self.trial(c, x, y, l, cu.chroma_mode, None)?,
+            };
+            if let Some(k) = run.as_deref_mut() {
+                self.advance(k, c, l, cu.chroma_mode, t.depth)?;
+            }
             if f {
                 self.stash(c, t.x, t.y, l)?;
                 self.recon(c, x, y, l)?;
@@ -1235,6 +1308,57 @@ impl Coder<'_> {
             *m = (*m & !t.bit()) | (u32::from(f) << t.id);
             let w = *self.w.get(c).ok_or(BAD)?;
             d = d.saturating_add(self.sse(c, x, y, l)?.saturating_mul(w));
+        }
+        Ok(d)
+    }
+
+    /// Advances the contexts `ctx` over the cbf bin of the block of component `c` at trafoDepth
+    /// `depth` and over its levels `levels[c]`, a block of `l` (log2) predicted with `mode`,
+    /// where one is not zero. Exact for cbf_luma (always coded in an intra CU) and the residual
+    /// contexts: luma and chroma ones are disjoint (see [`Part`]). A chroma cbf below the root
+    /// is coded only where the parent's is 1, which the rest of the tree decides: it is taken as
+    /// coded, as in [`Self::chroma_j`]; the chroma cbfs of nodes above 8x8 that split are not
+    /// replayed.
+    fn advance(&self, ctx: &mut Contexts, c: usize, l: u32, mode: u32, depth: u32) -> Result<()> {
+        let n = 1usize << (2 * l);
+        let lv = self.levels.get(c).and_then(|v| v.get(..n)).ok_or(BAD)?;
+        let any = lv.iter().any(|&v| v != 0);
+        let cbf = if c == 0 {
+            ctx_at(&mut ctx.cbf_luma, usize::from(depth == 0))?
+        } else {
+            ctx_at(&mut ctx.cbf_cb_cr, depth as usize)?
+        };
+        Cost::default().decision(cbf, any);
+        if any {
+            residual(&mut Cost::default(), ctx, c, l, mode, lv)?;
+        }
+        Ok(())
+    }
+
+    /// The transform tree below node `t` of `cu` (modes, tree and chroma mode set) coded again
+    /// with RDOQ-light, in decoding order (7.3.8.8, 7.3.8.10): at each leaf the luma block, then
+    /// Cb and Cr; the 4x4 Cb and Cr of an 8x8 node that splits after its fourth luma block. Each
+    /// block is predicted from the new reconstruction of the ones before it, transformed,
+    /// quantized and reconstructed; `run` holds the contexts at the block ([`Self::advance`]).
+    /// Sets cbf_luma of the leaves and cbf_cb and cbf_cr of every node from the new levels.
+    /// Returns the weighted SSE.
+    fn rdoq_tt(&mut self, cu: &mut Cu, t: Node, run: &mut Contexts) -> Result<u64> {
+        if cu.split & t.bit() != 0 {
+            let mut d = 0u64;
+            for blk in 0..4 {
+                d = d.saturating_add(self.rdoq_tt(cu, t.child(blk)?, run)?);
+            }
+            if t.log2 == 3 {
+                d = d.saturating_add(self.chroma_tu(cu, t, Some(run))?);
+            } else {
+                chroma_up(cu, t);
+            }
+            return Ok(d);
+        }
+        let mut d = self.luma_leaf(cu, t, Some(&*run))?;
+        self.advance(run, 0, t.log2, cu.mode_at(t.x, t.y)?, t.depth)?;
+        if t.log2 > 2 {
+            d = d.saturating_add(self.chroma_tu(cu, t, Some(run))?);
         }
         Ok(d)
     }
@@ -1486,13 +1610,37 @@ impl Coder<'_> {
 
     /// Predicts component `c` over the block of `l` (log2) at (x, y) with `mode` and leaves the
     /// quantized residual of the source in `levels[c]`. True when a level is not zero (the cbf).
-    fn trial(&mut self, c: usize, x: usize, y: usize, l: u32, mode: u32) -> Result<bool> {
+    /// With `rd`, the residual contexts at the block and the context of its cbf, the dead-zone
+    /// levels go through RDOQ-light.
+    fn trial(
+        &mut self,
+        c: usize,
+        x: usize,
+        y: usize,
+        l: u32,
+        mode: u32,
+        rd: Option<(&Contexts, Ctx)>,
+    ) -> Result<bool> {
         intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
         self.diff(c, x, y, l)?;
         let tu = self.tu_params(c, l);
         let out = self.levels.get_mut(c).ok_or(BAD)?;
-        forward(&self.blk, l, tu.bit_depth, tu.dst, out)?;
-        quantize(out, tu.qp, l, tu.bit_depth)
+        let Some((ctx, cbf)) = rd else {
+            forward(&self.blk, l, tu.bit_depth, tu.dst, out)?;
+            return quantize(out, tu.qp, l, tu.bit_depth);
+        };
+        forward(&self.blk, l, tu.bit_depth, tu.dst, &mut self.coef)?;
+        copy(out, &self.coef);
+        if !quantize(out, tu.qp, l, tu.bit_depth)? {
+            return Ok(false);
+        }
+        let w = *self.w.get(c).ok_or(BAD)?;
+        let rd = Rd::new(self.lambda, w, tu.qp, tu.bit_depth, l)?;
+        if rdoq(&self.coef, out, &res_params(c, l, mode), ctx, cbf, &rd)? {
+            rdoq_changed();
+        }
+        let n = 1usize << (2 * l);
+        Ok(out.get(..n).ok_or(BAD)?.iter().any(|&v| v != 0))
     }
 
     /// The SATD of the luma prediction with `mode` of the transform units at `units` (of `l`,
@@ -1567,9 +1715,12 @@ mod tally {
     pub(super) const FORCED: usize = 14;
     /// 4x4 Cb and Cr blocks with cbf 1 at an 8x8 node that splits.
     pub(super) const CHROMA4: usize = 15;
+    /// Transform blocks whose levels RDOQ-light changed (the guard took them), counted in the
+    /// search: at every speed these include blocks of candidates or CUs that lose.
+    pub(super) const RDOQ: usize = 16;
     /// Plus LOG2_CTB - log2: CUs of 64, 32, 16 and 8 (the last four).
-    pub(super) const CU: usize = 16;
-    pub(super) const N: usize = 20;
+    pub(super) const CU: usize = 17;
+    pub(super) const N: usize = 21;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -1628,6 +1779,10 @@ mod tally {
         if a != b {
             add(CTX_DIFF);
         }
+    }
+
+    pub(super) fn rdoq() {
+        add(RDOQ);
     }
 }
 
@@ -1937,6 +2092,7 @@ mod tests {
             }
             assert!(t[ICPM + 4] > 0, "{what}: intra_chroma_pred_mode 4");
             assert_eq!(t[CTX_DIFF], 0, "{what}: contexts");
+            assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             if speed == Speed::Slow {

@@ -250,7 +250,7 @@ parity jobs prove it).
   shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,
   `Fast` narrows it.
 - **RDOQ-light.** A backward walk over the scan from the last nonzero level: at each position the
-  cheapest of the nearest level, the level below it and 0 (for small levels), with the bin costs
+  cheapest of the dead-zone level, the level below it and 0 (for small levels), with the bin costs
   of the context state; then each nonzero position, and the all-zero block, tried as a new last
   position. No full trellis. A guard keeps the plain dead-zone levels when they are cheaper.
 - **Motion search (E11).** Start points: the AMVP and merge candidates and the zero MV. Integer
@@ -724,6 +724,44 @@ Global rules for every task:
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
     `Default`, transform splits into depth 2 at `Slow`) and that the search's contexts equal the
     writer's after every CTU.
+  - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
+    of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
+    of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at
+    each position the cheapest of the dead-zone level, one less, and 0 (0 only where the
+    dead-zone level is at most 2, and not at the last position). Distortion is in the transform
+    domain. The rate covers the sign bin, sig_coeff_flag, greater1, greater2 and
+    coeff_abs_level_remaining (by the writer's own binarization). Bin costs come from the
+    contexts at the start of the block, which the walk does not update; ctxSet, greater1Ctx, the
+    greater2 flag and cRiceParam follow the levels already chosen in the sub-block. A sub-block
+    between the first and the last is zeroed, with coded_sub_block_flag 0, when that is cheaper.
+    Then each non-zero position, and the block with cbf 0, is tried as the last position, with
+    the rate of last_sig_coeff_x/y. No level grows above its dead-zone level, and every tie keeps
+    the dead-zone side. No full trellis.
+  - The transform-domain error of a block of log2 size n is the pixel error times
+    2^(2 * (15 - bitDepth - n)). The rate term is scaled up by that power of two (and the
+    distortion by 256) instead of shifting the distortion down, so the costs compare exactly in
+    `u64`.
+  - A guard compares the RDOQ levels and the dead-zone levels of each block by transform-domain
+    distortion plus the rate of the block's cbf bin and of a full `residual_coding` pass through
+    the cost sink, both from the contexts at the start of the block. It keeps the dead-zone
+    levels unless RDOQ's are strictly cheaper. The contexts at a block are advanced over the
+    cbf bins and the residual of the blocks before it in the CU (cbf_luma is always coded in
+    an intra CU; a chroma cbf below the root is taken as coded, and the chroma cbfs of nodes
+    above 8x8 that split are not replayed, so the chroma cbf rate is approximate).
+  - `Slow` uses it in every candidate of the search: each block reads the residual contexts the
+    search has at that block. At `Default` and `Fast` the search uses the dead-zone levels, then
+    the chosen CU (modes, transform tree, chroma mode) is coded again with RDOQ-light, block by
+    block in decoding order (each leaf's luma block, then its Cb and Cr; the 4x4 Cb and Cr of
+    an 8x8 node after its fourth luma block). Each block is predicted from the new
+    reconstruction of the blocks before it, transformed, quantized and reconstructed; no level
+    of the search is re-quantized. That CU's J is what the split comparison and the early exits
+    use.
+  - After RDOQ-light, cbf_luma of each block and cbf_cb and cbf_cr of every node are set again
+    from the levels; a node's chroma cbf is 1 where one below it is. A block that RDOQ-light
+    zeroes clears its ancestors' chroma cbfs where nothing else below them is coded.
+  - The test-only tally counts the blocks whose levels the guard changed, in the search, so at
+    every speed it includes blocks of candidates or CUs that lose; the unit test asserts some
+    at every speed.
 
 ### E8 Filters and Main 10
 

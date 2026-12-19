@@ -18,6 +18,7 @@ mod pic;
 mod ps;
 mod quant;
 mod rdo;
+mod rdoq;
 mod residual;
 mod sei;
 mod slice;
