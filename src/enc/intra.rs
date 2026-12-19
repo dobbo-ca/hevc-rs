@@ -16,9 +16,18 @@ pub(super) fn rem_mode(mode: u32, mpm: [u32; 3]) -> u32 {
 
 /// prev_intra_luma_pred_flag, then mpm_idx (TR cMax 2 bypass: 0, 10, 11) or 5 rem bits.
 pub(super) fn write_luma_mode<B: Bins>(b: &mut B, ctx: &mut Contexts, mode: u32, mpm: [u32; 3]) {
-    let idx = mpm.iter().position(|&m| m == mode);
-    b.decision(&mut ctx.prev_intra_luma_pred_flag, idx.is_some());
-    match idx {
+    write_prev_flag(b, ctx, mode, mpm);
+    write_mode_index(b, mode, mpm);
+}
+
+/// prev_intra_luma_pred_flag: `mode` is in `mpm`.
+pub(super) fn write_prev_flag<B: Bins>(b: &mut B, ctx: &mut Contexts, mode: u32, mpm: [u32; 3]) {
+    b.decision(&mut ctx.prev_intra_luma_pred_flag, mpm.contains(&mode));
+}
+
+/// mpm_idx (TR cMax 2 bypass: 0, 10, 11) or the 5 bits of rem_intra_luma_pred_mode.
+pub(super) fn write_mode_index<B: Bins>(b: &mut B, mode: u32, mpm: [u32; 3]) {
+    match mpm.iter().position(|&m| m == mode) {
         Some(0) => b.bypass(false),
         Some(i) => {
             b.bypass(true);

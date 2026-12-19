@@ -655,8 +655,8 @@ Global rules for every task:
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
   - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
     from the record by the same generic writer with the CABAC encoder; each CTU's search starts
-    from the writer's contexts. 2Nx2N CUs of 64x64 to 8x8 (`Fast`: 32x32 to 8x8), one transform
-    unit each (four 32x32 ones in a 64x64 CU). A block that crosses the picture edge splits
+    from the writer's contexts. CUs of 64x64 to 8x8 (`Fast`: 32x32 to 8x8), each with a
+    transform tree (below). A block that crosses the picture edge splits
     without a flag. The split (its CUs and split_cu_flag 1) is compared with the CU (with
     split_cu_flag 0 where coded); a tie keeps the CU.
   - The search writes only samples, IntraPredModeY and CtDepth into the decoder's `Frame`; QpY
@@ -665,12 +665,40 @@ Global rules for every task:
     back; the content before the search is never saved.
   - The SATD of a 64x64 CU is the sum over its four 32x32 quadrants in z-order, each predicted
     next to the earlier quadrants' prediction.
+  - Transform tree: searched on luma. Its depth is trafoDepth: a 64x64 CU starts at 1, its split
+    inferred. At a node where split_transform_flag is coded and the depth is below the speed's
+    limit, the transform unit (flag 0, cbf_luma, residual) is compared with flag 1 and the best
+    trees of its four children; a tie keeps the transform unit. Each transform unit is predicted
+    from the reconstruction of the ones before it. `Slow` searches to depth 2 for every mode on
+    the shortlist; `Default` and `Fast` choose the mode at the CU's least depth (0, or 1 for a
+    64x64 CU), then search depth 1 for that mode only (a 64x64 CU at `Default` keeps its four
+    32x32 units). The SPS keeps max_transform_hierarchy_depth_intra 2 at every speed. While the
+    split is tried, the transform unit's luma samples, levels and contexts are kept and come
+    back when it wins; chroma is not searched in the tree, so the copies are luma only.
+  - Chroma RD runs once per CU after the luma modes and the transform tree are fixed, over its
+    Cb and Cr blocks in decoding order (each predicted from the reconstruction of the one
+    before it), costed with cbf_cb then cbf_cr at each node in syntax order. A node's chroma
+    cbf is 1 where one below it is.
+  - NxN: an 8x8 CU at `Slow` and `Default` tries part_mode NxN after 2Nx2N; a tie keeps 2Nx2N.
+    Its four 4x4 PBs are searched in z-order, each with its own candModeList (read from the
+    modes chosen before it) and the 4x4 shortlist of the speed. The four
+    prev_intra_luma_pred_flags are written first, then the four mpm_idx or
+    rem_intra_luma_pred_mode.
+  - 4x4 chroma: where an 8x8 luma area splits into 4x4 blocks (NxN, or a split 8x8 transform
+    unit), Cb and Cr are one 4x4 block each at the 8x8 position, coded after the fourth luma
+    block with the cbf_cb and cbf_cr of the 8x8 node (not coded at 4x4). The chroma mode comes
+    from the first PB's luma mode, and scanIdx follows the chroma mode.
+  - `CTB_BYTES` is 1024: an NxN 8x8 CU is the worst case of the syntax without residual, 94
+    bits per 8x8 area (12 context-coded bins of at most 6 bits, 22 bypass bins), 772 bytes per
+    CTB with the split, SAO and end flags.
   - One heap scratch per picture of constant size (the record, the levels of a CTB, the kept
-    copies of depths 0 to 2), booked before it is allocated.
-  - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 CUs) or 4 plus the
-    MPMs; `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs. Shortlists are
-    sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and `Default`, DM only at `Fast`.
-    The parameter sets are the same at every speed.
+    copies of quadtree depths 0 to 3 and the luma copies of transform tree nodes of 32x32,
+    16x16 and 8x8; 57,472 bytes on 64-bit targets), booked before it is allocated.
+  - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 and 4x4 PBs) or 4
+    plus the MPMs, transform trees to depth 2, NxN; `Default` transform tree depth 1, NxN;
+    `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs, transform tree depth 1,
+    no NxN. Shortlists are sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and
+    `Default`, DM only at `Fast`. The parameter sets are the same at every speed.
   - Two early exits of the split search (`gate` in `pic.rs`), both on at every speed: no split
     search when the CU has no coded residual, or when its J is at most K * lambda * area
     (K = K_Q8 / 256 per luma sample, K = 1). Each was measured alone against the full search
@@ -682,8 +710,11 @@ Global rules for every task:
     The rule was to keep an exit if it keeps the bytes within +1% and the RD test passes.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
-  - A test-only tally counts the syntax paths the writer takes; a unit test asserts that each
-    is taken and that the search's contexts equal the writer's after every CTU.
+  - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
+    splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
+    with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
+    `Default`, transform splits into depth 2 at `Slow`) and that the search's contexts equal the
+    writer's after every CTU.
 
 ### E8 Filters and Main 10
 

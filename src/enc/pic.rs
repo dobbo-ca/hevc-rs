@@ -1,9 +1,9 @@
 //! One IDR picture: the slice segment data, the reconstruction and the access unit.
 //!
 //! Each CTU is searched into a record of its CUs and their levels, then written from the record
-//! (docs/encoder.md section 4). The search tries, per quadtree block, the 2Nx2N CU of one
-//! transform unit (four 32x32 ones in a 64x64 CU) and the split into four, by RD cost (`intra`,
-//! `rdo`); in each CU the luma and chroma modes are chosen by RD cost as well: for each
+//! (docs/encoder.md section 4). The search tries, per quadtree block, the CU (2Nx2N, and NxN at
+//! 8x8) with its transform tree and the split into four, by RD cost (`intra`, `rdo`); in each
+//! CU the luma and chroma modes and the transform tree are chosen by RD cost as well: for each
 //! candidate the residual of the source is transformed, quantized with the QP of the picture,
 //! costed with the bins of `residual_coding` and reconstructed. SAO type is 0. The
 //! reconstruction is made by the decoder's own code (`intra::predict`,
@@ -16,9 +16,14 @@ use super::api::{Image, Speed, plane_size};
 use super::cabac::{Bins, Enc};
 use super::cost::Cost;
 use super::fdct::forward;
-use super::intra::{luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode};
+use super::intra::{
+    luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode, write_mode_index,
+    write_prev_flag,
+};
 use super::nal::{IDR_N_LP, access_unit, access_unit_len, nal_bound};
-use super::ps::{INIT_QP, LOG2_CTB, PsConfig, pps_nal, sps_nal};
+use super::ps::{
+    INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
+};
 use super::quant::quantize;
 use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, sqrt_lambda_q8};
 use super::residual::residual_coding;
@@ -41,13 +46,16 @@ use crate::transform::{TuParams, extent, reconstruct};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Most slice data bytes of one CTB without residual. A CU of 8x8 has 7 context-coded bins
-/// (part_mode, prev_intra_luma_pred_flag, intra_chroma_pred_mode, split_transform_flag and 3
-/// cbf) of at most 6 bits and at most 7 bypass bins (5 of rem_intra_luma_pred_mode, 2 of
-/// intra_chroma_pred_mode): 49 bits. With 64 of them, 21 split flags, 4 SAO flags and the end
-/// flag of at most 6 bits each, a CTB has at most 3292 bits, 412 bytes. Larger CUs have fewer
-/// bins per CTB: a 64x64 CU has 20 context-coded and 7 bypass bins.
-const CTB_BYTES: usize = 512;
+/// Most slice data bytes of one CTB without residual. An NxN CU of 8x8 has 12 context-coded
+/// bins of at most 6 bits (part_mode, 4 prev_intra_luma_pred_flag, intra_chroma_pred_mode,
+/// cbf_cb, cbf_cr and 4 cbf_luma; split_transform_flag is inferred, and nothing else is coded
+/// at 4x4) and at most 22 bypass bins (4 times 5 of rem_intra_luma_pred_mode, 2 of
+/// intra_chroma_pred_mode): 94 bits. With 64 of them, 21 split flags, 4 SAO flags and the end
+/// flag of at most 6 bits each, a CTB has at most 6172 bits, 772 bytes. Every other CU and
+/// transform tree has fewer bits per 8x8 area: a 2Nx2N 8x8 CU split into four 4x4 transform
+/// blocks 67 (10 context-coded and 7 bypass bins), a 16x16 CU at transform depth 2 about 51
+/// (33 and 7 per 16x16), an unsplit 8x8 CU 49, larger CUs less.
+const CTB_BYTES: usize = 1024;
 /// Most slice data bytes that the residual data of one CTB adds. Per coefficient (6144 in a
 /// CTB): significance and greater1 flags of at most 6 bits each (a context-coded bin costs at
 /// most 6 renormalization shifts), a sign bit and at most 32 bins of coeff_abs_level_remaining,
@@ -233,6 +241,7 @@ impl PicCoder {
             work: Work::new()?,
             levels: [[0; 1024]; 3],
             orig: [[0; 1024]; 3],
+            loaded: [None; 3],
             blk: [0; 1024],
             res: [0; 1024],
             lambda: 0,
@@ -292,46 +301,156 @@ struct Cu {
     x0: usize,
     y0: usize,
     log2: u32,
-    /// IntraPredModeY.
-    mode: u32,
-    /// candModeList of the CU.
-    mpm: [u32; 3],
+    /// part_mode NxN: four 4x4 luma PBs (an 8x8 CU only).
+    nxn: bool,
+    /// IntraPredModeY of each PB in z-order (the first only, without NxN).
+    mode: [u32; 4],
+    /// candModeList of each PB.
+    mpm: [[u32; 3]; 4],
     /// intra_chroma_pred_mode.
     icpm: u32,
     /// IntraPredModeC.
     chroma_mode: u32,
-    /// cbf_luma, cbf_cb and cbf_cr of each transform unit in z-order (one, or four in a 64x64
-    /// CU).
-    cbf: [[bool; 3]; 4],
+    /// The transform tree, one bit per node by [`Node::id`]: the node splits (also where the
+    /// split is inferred).
+    split: u32,
+    /// cbf_luma (of the leaves), cbf_cb and cbf_cr (of the nodes above 4x4; a 4x4 node takes its
+    /// parent's) by [`Node::id`]. The bits of nodes that are not in the tree are 0.
+    cbf: [u32; 3],
+}
+
+impl Cu {
+    /// IntraPredModeY at luma (x, y) in the CU.
+    fn mode_at(&self, x: usize, y: usize) -> Result<u32> {
+        let k = if self.nxn {
+            usize::from(x > self.x0) + 2 * usize::from(y > self.y0)
+        } else {
+            0
+        };
+        self.mode.get(k).copied().ok_or(BAD)
+    }
+}
+
+/// A node of the transform tree of a CU (7.3.8.8): its luma position, its parent's (xBase,
+/// yBase), log2TrafoSize, trafoDepth, blkIdx, and its bit and its parent's bit in the masks of
+/// [`Cu`]. trafoDepth is at most 2 (the SPS limit; the 4x4 nodes of an NxN CU are at depth 1),
+/// so a tree has at most 1 + 4 + 16 = 21 nodes.
+#[derive(Clone, Copy)]
+struct Node {
+    x: usize,
+    y: usize,
+    xb: usize,
+    yb: usize,
+    log2: u32,
+    depth: u32,
+    blk: usize,
+    /// 0 for the root, 1 to 4 at depth 1, 5 to 20 at depth 2, in z-order.
+    id: u32,
+    up: u32,
+}
+
+impl Node {
+    fn root(cu: &Cu) -> Self {
+        Self {
+            x: cu.x0,
+            y: cu.y0,
+            xb: cu.x0,
+            yb: cu.y0,
+            log2: cu.log2,
+            depth: 0,
+            blk: 0,
+            id: 0,
+            up: 0,
+        }
+    }
+
+    /// Child `blk` (0 to 3, z-order).
+    fn child(self, blk: usize) -> Result<Self> {
+        let first = match self.depth {
+            0 => 1,
+            1 => 5 + 4 * self.id.saturating_sub(1),
+            _ => return Err(BAD),
+        };
+        let log2 = self.log2.checked_sub(1).ok_or(BAD)?;
+        let h = 1usize << log2;
+        Ok(Self {
+            x: self.x + (blk & 1) * h,
+            y: self.y + (blk >> 1) * h,
+            xb: self.x,
+            yb: self.y,
+            log2,
+            depth: self.depth + 1,
+            blk,
+            id: first + blk as u32,
+            up: self.id,
+        })
+    }
+
+    fn bit(self) -> u32 {
+        1 << self.id
+    }
+
+    /// The bits of the nodes below this one.
+    fn below(self) -> u32 {
+        match self.depth {
+            0 => 0x001F_FFFE,
+            1 => 0xF << (4 * self.id + 1),
+            _ => 0,
+        }
+    }
+}
+
+/// split_transform_flag of node `t` is coded (7.3.8.8; MaxTrafoDepth is one more in an NxN CU).
+fn split_coded(nxn: bool, t: Node) -> bool {
+    t.log2 <= LOG2_MAX_TB
+        && t.log2 > LOG2_MIN_TB
+        && t.depth < MAX_TT_DEPTH + u32::from(nxn)
+        && !(nxn && t.depth == 0)
+}
+
+/// Node `t` splits without split_transform_flag (7.4.9.8 for an intra CU).
+fn split_inferred(nxn: bool, t: Node) -> bool {
+    t.log2 > LOG2_MAX_TB || (nxn && t.depth == 0)
+}
+
+/// The largest trafoDepth the transform tree search goes to at `speed` (docs/encoder.md section
+/// 5); a 64x64 CU always reaches 1.
+fn tt_depth(speed: Speed) -> u32 {
+    if speed == Speed::Slow { 2 } else { 1 }
 }
 
 /// CUs in a CTB at most: 64 of 8x8.
 const MAX_CUS: usize = 64;
 /// Levels of a CTB in the record: 4096 of luma, then 1024 of Cb and 1024 of Cr.
 const CTB_LEVELS: usize = 6144;
-/// Start of the kept copy of quadtree depth 0, 1 and 2 (blocks of 64, 32 and 16): each holds Y,
-/// Cb and Cr of its block, 4096 + 2 * 1024, 1024 + 2 * 256 and 256 + 2 * 64 values. An 8x8
-/// block has one candidate, so depth 3 keeps no copy.
-const KEPT_AT: [usize; 3] = [0, 6144, 7680];
-/// Values of the kept copies: 6144 + 1536 + 384.
-const KEPT: usize = 8064;
+/// Start of the kept copy of quadtree depth 0 to 3 (blocks of 64, 32, 16 and 8): each holds Y,
+/// Cb and Cr of its block, 4096 + 2 * 1024, 1024 + 2 * 256, 256 + 2 * 64 and 64 + 2 * 16
+/// values. Depth 3 keeps the 2Nx2N CU while NxN is tried.
+const KEPT_AT: [usize; 4] = [0, 6144, 7680, 8064];
+/// Start of the kept copy of a transform tree node of 8x8, 16x16 and 32x32: luma only, 64, 256
+/// and 1024 values. A 64x64 node always splits and a 4x4 node never does, so they keep none.
+const KEPT_TU_AT: [usize; 3] = [8160, 8224, 8480];
+/// Values of the kept copies: 6144 + 1536 + 384 + 96 + 64 + 256 + 1024.
+const KEPT: usize = 9504;
 /// Heap bytes of [`Work`]: 64 CU records, the 6144 levels (i16) of a CTB, and the kept samples
-/// (u16) and levels (i16) of depths 0 to 2, 8064 of each. On 64-bit targets a `Cu` is 56
-/// bytes: 64 * 56 + 6144 * 2 + 8064 * (2 + 2) = 3584 + 12288 + 32256 = 48128 bytes.
+/// (u16) and levels (i16) of quadtree depths 0 to 3 and of the transform tree nodes, 9504 of
+/// each. On 64-bit targets a `Cu` is 112 bytes: 64 * 112 + 6144 * 2 + 9504 * (2 + 2) = 7168 +
+/// 12288 + 38016 = 57472 bytes.
 const WORK_BYTES: usize = MAX_CUS * size_of::<Cu>()
     + CTB_LEVELS * size_of::<i16>()
     + KEPT * (size_of::<u16>() + size_of::<i16>());
 
 /// The search scratch of a picture, of constant size (docs/encoder.md section 4): the record of
-/// the CTU being coded and the kept 2Nx2N candidate of each quadtree depth. Booked once per
-/// picture as [`WORK_BYTES`].
+/// the CTU being coded, the kept CU candidate of each quadtree depth and the kept unsplit
+/// transform unit of each node size. Booked once per picture as [`WORK_BYTES`].
 struct Work {
     /// The CUs of the CTU in decoding order; the first `n` are in use.
     cus: Vec<Cu>,
     n: usize,
     /// The levels of the CTU, each transform block at [`lv_off`].
     levels: Vec<i16>,
-    /// The samples and the levels of the kept candidate of each depth, at `KEPT_AT[depth]`.
+    /// The samples and the levels of the kept candidate of each depth, at `KEPT_AT[depth]`, and
+    /// of each transform node size, at `KEPT_TU_AT[log2 - 3]`.
     kept_samples: Vec<u16>,
     kept_levels: Vec<i16>,
 }
@@ -364,9 +483,9 @@ fn lv_off(c: usize, x: usize, y: usize) -> usize {
     }
 }
 
-/// The transform units of the 2Nx2N CU of `log2` at (x0, y0) in z-order, their count and log2:
-/// the CU itself, or the four 32x32 quadrants of a 64x64 CU (above the largest transform block
-/// the split is inferred, 7.4.9.8).
+/// The blocks of the SATD stage of the 2Nx2N CU of `log2` at (x0, y0) in z-order, their count
+/// and log2: the CU itself, or the four 32x32 quadrants of a 64x64 CU (above the largest
+/// transform block the split is inferred, 7.4.9.8).
 fn tus(x0: usize, y0: usize, log2: u32) -> ([(usize, usize); 4], usize, u32) {
     if log2 > 5 {
         let h = 1 << 5;
@@ -384,12 +503,12 @@ fn copy<T: Copy>(to: &mut [T], from: &[T]) {
     }
 }
 
-/// Which syntax of a CU [`write_cu`] writes. `Luma` and `Chroma` are the rates of the mode
-/// search. Each costs only its own syntax elements, from a copy of the contexts. That is exact:
-/// luma and chroma use disjoint contexts (the mode flags, cbf_luma and cbf_cb_cr are different
-/// fields; the residual ctxInc ranges of chroma in sig_coeff_flag, greater1, greater2, the last
-/// position and coded_sub_block_flag are their own), and part_mode and split_transform_flag
-/// are the same for every candidate.
+/// Which syntax of a CU [`write_cu`] writes. `Luma` and `Chroma` are the rates of the search.
+/// Each costs only its own syntax elements, from a copy of the contexts. That is exact: luma
+/// and chroma use disjoint contexts (the mode flags, split_transform_flag, cbf_luma and
+/// cbf_cb_cr are different fields; the residual ctxInc ranges of chroma in sig_coeff_flag,
+/// greater1, greater2, the last position and coded_sub_block_flag are their own). part_mode is
+/// in `All` only.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
     Luma,
@@ -416,10 +535,10 @@ mod gate {
     }
 }
 
-/// coding_unit (7.3.8.5) of a 2Nx2N intra CU, the syntax of `part`, in syntax order (I slice,
-/// no PCM, no transquant bypass, no cu_qp_delta), with its levels from the record `levels`;
-/// `buf` is scratch. A 64x64 CU is four 32x32 transform units at transform depth 1: its chroma
-/// cbfs are coded at depth 0, and at depth 1 where the depth-0 flag is 1.
+/// coding_unit (7.3.8.5) of an intra CU, the syntax of `part`, in syntax order (I slice, no
+/// PCM, no transquant bypass, no cu_qp_delta), with its levels from the record `levels`; `buf`
+/// is scratch. The prev_intra_luma_pred_flags of the PBs come first, then their mpm_idx or
+/// rem_intra_luma_pred_mode.
 fn write_cu<B: Bins>(
     b: &mut B,
     ctx: &mut Contexts,
@@ -429,63 +548,102 @@ fn write_cu<B: Bins>(
     buf: &mut [i32],
 ) -> Result<()> {
     let (luma, chroma) = (part != Part::Chroma, part != Part::Luma);
-    let all = part == Part::All;
-    if all && cu.log2 == 3 {
-        // part_mode 2Nx2N, present at the minimum CB size only.
-        b.decision(ctx_at(&mut ctx.part_mode, 0)?, true);
+    if part == Part::All && cu.log2 == 3 {
+        // part_mode, present at the minimum CB size only: 1 is 2Nx2N, 0 is NxN.
+        b.decision(ctx_at(&mut ctx.part_mode, 0)?, !cu.nxn);
     }
     if luma {
-        write_luma_mode(b, ctx, cu.mode, cu.mpm);
+        let parts = if cu.nxn { 4 } else { 1 };
+        for (&m, &mpm) in cu.mode.iter().zip(&cu.mpm).take(parts) {
+            write_prev_flag(b, ctx, m, mpm);
+        }
+        for (&m, &mpm) in cu.mode.iter().zip(&cu.mpm).take(parts) {
+            write_mode_index(b, m, mpm);
+        }
     }
     if chroma {
         write_chroma_mode(b, ctx, cu.icpm);
     }
-    let (units, count, tl) = tus(cu.x0, cu.y0, cu.log2);
-    let depth = usize::from(count > 1);
-    let cbf = cu.cbf.get(..count).ok_or(BAD)?;
-    let parent = [
-        cbf.iter().any(|&[_, cb, _]| cb),
-        cbf.iter().any(|&[_, _, cr]| cr),
-    ];
-    if chroma && depth == 1 {
-        for p in parent {
-            b.decision(ctx_at(&mut ctx.cbf_cb_cr, 0)?, p);
-        }
+    write_tt(b, ctx, cu, part, levels, buf, Node::root(cu))
+}
+
+/// transform_tree (7.3.8.8) of node `t` of `cu` with its transform_units (7.3.8.10), the syntax
+/// of `part`. A 4x4 node takes the chroma cbfs of its parent, and the chroma blocks of four 4x4
+/// luma blocks are coded after the fourth, at the parent's position.
+fn write_tt<B: Bins>(
+    b: &mut B,
+    ctx: &mut Contexts,
+    cu: &Cu,
+    part: Part,
+    levels: &[i16],
+    buf: &mut [i32],
+    t: Node,
+) -> Result<()> {
+    let (luma, chroma) = (part != Part::Chroma, part != Part::Luma);
+    let split = cu.split & t.bit() != 0;
+    if luma && split_coded(cu.nxn, t) {
+        let i = 5usize.saturating_sub(t.log2 as usize);
+        b.decision(ctx_at(&mut ctx.split_transform_flag, i)?, split);
     }
-    for (&(x, y), &flags) in units.iter().zip(cbf) {
-        let [cbf_y, cbf_cb, cbf_cr] = flags;
-        if all {
-            // split_transform_flag 0: the unit is at most 32x32 (the largest TB) and above 4x4.
-            let i = 5usize.saturating_sub(tl as usize);
-            b.decision(ctx_at(&mut ctx.split_transform_flag, i)?, false);
-        }
-        if chroma {
-            for (f, p) in [cbf_cb, cbf_cr].into_iter().zip(parent) {
-                if depth == 0 || p {
-                    b.decision(ctx_at(&mut ctx.cbf_cb_cr, depth)?, f);
-                }
+    let [cbf_y, cbf_cb, cbf_cr] = cu.cbf;
+    let at = if t.log2 > 2 { t.bit() } else { 1 << t.up };
+    if chroma && t.log2 > 2 {
+        for m in [cbf_cb, cbf_cr] {
+            if t.depth == 0 || m & (1 << t.up) != 0 {
+                b.decision(ctx_at(&mut ctx.cbf_cb_cr, t.depth as usize)?, m & at != 0);
             }
         }
-        if luma {
-            b.decision(ctx_at(&mut ctx.cbf_luma, 1 - depth)?, cbf_y);
+    }
+    if split {
+        for blk in 0..4 {
+            write_tt(b, ctx, cu, part, levels, buf, t.child(blk)?)?;
         }
-        for (c, coded) in flags.into_iter().enumerate() {
-            let on = if c == 0 { luma } else { chroma };
-            if coded && on {
-                let (_, _, l) = component(c, x, y, tl);
-                let n = 1usize << (2 * l);
-                let off = lv_off(c, x, y);
-                let lv = levels.get(off..off + n).ok_or(BAD)?;
-                let blk = buf.get_mut(..n).ok_or(BAD)?;
-                for (d, &v) in blk.iter_mut().zip(lv) {
-                    *d = i32::from(v);
-                }
-                let mode = if c == 0 { cu.mode } else { cu.chroma_mode };
-                residual(b, ctx, c, l, mode, blk)?;
+        return Ok(());
+    }
+    if luma {
+        let f = cbf_y & t.bit() != 0;
+        b.decision(ctx_at(&mut ctx.cbf_luma, usize::from(t.depth == 0))?, f);
+        if f {
+            let lv = levels_of(levels, buf, 0, t.x, t.y, t.log2)?;
+            residual(b, ctx, 0, t.log2, cu.mode_at(t.x, t.y)?, lv)?;
+        }
+    }
+    if chroma {
+        let (x, y, l) = if t.log2 > 2 {
+            (t.x, t.y, t.log2 - 1)
+        } else if t.blk == 3 {
+            (t.xb, t.yb, 2)
+        } else {
+            return Ok(());
+        };
+        for (c, m) in [(1, cbf_cb), (2, cbf_cr)] {
+            if m & at != 0 {
+                let lv = levels_of(levels, buf, c, x, y, l)?;
+                residual(b, ctx, c, l, cu.chroma_mode, lv)?;
             }
         }
     }
     Ok(())
+}
+
+/// The levels of component `c`, a block of `l` (log2), of the transform unit at luma (x, y) in
+/// the record `levels`, widened into `buf`.
+fn levels_of<'a>(
+    levels: &[i16],
+    buf: &'a mut [i32],
+    c: usize,
+    x: usize,
+    y: usize,
+    l: u32,
+) -> Result<&'a [i32]> {
+    let n = 1usize << (2 * l);
+    let off = lv_off(c, x, y);
+    let lv = levels.get(off..off + n).ok_or(BAD)?;
+    let blk = buf.get_mut(..n).ok_or(BAD)?;
+    for (d, &v) in blk.iter_mut().zip(lv) {
+        *d = i32::from(v);
+    }
+    Ok(blk)
 }
 
 /// residual_coding of component `c`, a block of `l` (log2) predicted with `mode`.
@@ -526,8 +684,11 @@ struct Coder<'a> {
     work: Work,
     /// The quantized levels of Y, Cb and Cr of the transform block being tried.
     levels: [[i32; 1024]; 3],
-    /// The source of Y, Cb and Cr of the transform unit, extended past the edge of the picture.
+    /// The source of Y, Cb and Cr of the block in `loaded`, extended past the edge of the
+    /// picture.
     orig: [[u16; 1024]; 3],
+    /// The block (x, y, log2) of each component in `orig`.
+    loaded: [Option<(usize, usize, u32)>; 3],
     /// The residual that `forward` takes, then the levels that `reconstruct` takes (and clears).
     blk: [i32; 1024],
     /// Scratch of `reconstruct`.
@@ -612,8 +773,8 @@ impl Coder<'_> {
     }
 
     /// coding_quadtree (7.3.8.4) search of the block of `log2` at (x0, y0) at CtDepth `depth`:
-    /// the 2Nx2N CU where the block fits and the speed searches its size, then the split (the
-    /// only candidate where the block crosses the edge of the picture). A tie keeps the CU. The
+    /// the CU where the block fits and the speed searches its size, then the split (the only
+    /// candidate where the block crosses the edge of the picture). A tie keeps the CU. The
     /// winner's samples, cells, record entries, levels and contexts are left in place; returns
     /// its J.
     fn search_tree(&mut self, x0: usize, y0: usize, log2: u32, depth: u32) -> Result<u64> {
@@ -673,9 +834,9 @@ impl Coder<'_> {
                 self.keep(x0, y0, log2, depth, false)?;
                 *self.work.cus.get_mut(first).ok_or(BAD)? = cu;
                 self.work.n = first + 1;
-                let mode = cu.mode as u8;
+                let [mode, ..] = cu.mode;
                 self.frame.fill_ct_depth(x0, y0, size, size, depth as u8)?;
-                self.frame.fill_intra_mode(x0, y0, size, size, mode)?;
+                self.frame.fill_intra_mode(x0, y0, size, size, mode as u8)?;
                 self.ctx = after;
                 Ok(j)
             }
@@ -683,10 +844,11 @@ impl Coder<'_> {
         }
     }
 
-    /// The 2Nx2N CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag`
-    /// (its ctxInc) says it is coded: the modes of the lowest RD cost, its reconstruction,
-    /// CtDepth and IntraPredModeY, its record entry and levels. The contexts advance over its
-    /// syntax. Returns its J and whether a cbf is 1.
+    /// The CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag` (its
+    /// ctxInc) says it is coded: 2Nx2N, then NxN for an 8x8 CU at `Slow` and `Default` (a tie
+    /// keeps 2Nx2N), each with the modes and the transform tree of the lowest RD cost. Leaves the
+    /// winner's reconstruction, CtDepth and IntraPredModeY, its record entry and levels. The
+    /// contexts advance over its syntax. Returns its J and whether a cbf is 1.
     fn search_cu(
         &mut self,
         x0: usize,
@@ -701,13 +863,6 @@ impl Coder<'_> {
             b.decision(ctx_at(&mut self.ctx.split_cu_flag, inc)?, false);
         }
         self.frame.fill_ct_depth(x0, y0, n, n, depth as u8)?;
-        if log2 <= 5 {
-            // One transform unit: its source is loaded once.
-            for c in 0..3 {
-                let (x, y, l) = component(c, x0, y0, log2);
-                self.load_source(c, x, y, l)?;
-            }
-        }
         let (xi, yi) = (x0 as i32, y0 as i32);
         let a = cand_mode::<true>(self.frame, self.act, x0, y0, xi - 1, yi, false);
         let above = cand_mode::<true>(self.frame, self.act, x0, y0, xi, yi - 1, true);
@@ -715,80 +870,254 @@ impl Coder<'_> {
             x0,
             y0,
             log2,
-            mpm: mpm_list::<true>(a, above),
+            mpm: [mpm_list::<true>(a, above); 4],
             ..Cu::default()
         };
         let d_y = self.search_luma(&mut cu)?;
-        self.frame.fill_intra_mode(x0, y0, n, n, cu.mode as u8)?;
+        let [m0, ..] = cu.mode;
+        self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
         let d_c = self.search_chroma(&mut cu)?;
-        write_cu(
-            &mut b,
-            &mut self.ctx,
-            &cu,
-            Part::All,
-            &self.work.levels,
-            &mut self.blk,
-        )?;
+        let (mut j, mut ctx) = self.cu_cost(&cu, d_y.saturating_add(d_c), b.q8)?;
+        if log2 == 3 && self.speed != Speed::Fast {
+            self.keep(x0, y0, log2, depth, true)?;
+            let mut nxn = Cu {
+                x0,
+                y0,
+                log2,
+                nxn: true,
+                ..Cu::default()
+            };
+            let d_y = self.search_nxn(&mut nxn)?;
+            let d_c = self.search_chroma(&mut nxn)?;
+            let (j_nxn, after) = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
+            if j_nxn < j {
+                (cu, j, ctx) = (nxn, j_nxn, after);
+            } else {
+                // NxN was the last candidate: the kept 2Nx2N CU comes back.
+                self.keep(x0, y0, log2, depth, false)?;
+                self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
+            }
+        }
+        self.ctx = ctx;
         *self.work.cus.get_mut(self.work.n).ok_or(BAD)? = cu;
         self.work.n += 1;
-        let coded = cu.cbf.iter().flatten().any(|&f| f);
-        Ok((rd_cost(d_y.saturating_add(d_c), self.lambda, b.q8), coded))
+        let coded = cu.cbf.iter().any(|&m| m != 0);
+        Ok((j, coded))
     }
 
-    /// The luma mode of the lowest RD cost on the shortlist of the speed for `cu` (position,
-    /// size and candModeList set): sets its mode and luma cbfs, and leaves its levels in the
-    /// record and its reconstruction in the frame. Returns its weighted SSE.
+    /// The luma mode of the lowest RD cost on the shortlist of the speed for the 2Nx2N `cu`
+    /// (position, size and candModeList set), with its transform tree: at `Slow` the tree is
+    /// searched for every mode on the list; at `Default` and `Fast` the mode is chosen at the
+    /// CU's least trafoDepth, then the tree is searched for it. Sets its mode, split and luma
+    /// cbfs, and leaves its levels in the record and its reconstruction in the frame. Returns its
+    /// weighted SSE.
     fn search_luma(&mut self, cu: &mut Cu) -> Result<u64> {
         let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
         let units = all.get(..count).ok_or(BAD)?;
-        let (speed, sqrt_lambda, mpm) = (self.speed, self.sqrt_lambda, cu.mpm);
+        let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
+        let [mpm, ..] = cu.mpm;
         let (list, len) = luma_shortlist(speed, cu.log2, mpm, |m| {
             let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
             let sad = self.pred_satd(units, tl, m)?;
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
             Ok(sad.saturating_mul(256).saturating_add(rate))
         })?;
-        let mut best: Option<(u64, u32, u64, [[bool; 3]; 4])> = None;
+        // A 64x64 CU starts at trafoDepth 1: its split is inferred.
+        let min = u32::from(cu.log2 > LOG2_MAX_TB);
+        let max = tt_depth(speed).max(min);
+        let each = if speed == Speed::Slow { max } else { min };
+        let mut best: Option<(u64, u32, u64, u32, [u32; 3])> = None;
         let mut last = None;
         for &m in list.get(..len).ok_or(BAD)? {
             let mut cand = *cu;
-            cand.mode = m;
-            let d = self.luma_tus(units, tl, m, &mut cand.cbf)?;
-            let r = self.rate(&cand, Part::Luma)?;
-            let j = rd_cost(d, self.lambda, r);
+            cand.mode = [m; 4];
+            let (d, j) = self.luma_mode(&mut cand, each)?;
             if best.is_none_or(|(bj, bm, ..)| (j, m) < (bj, bm)) {
-                best = Some((j, m, d, cand.cbf));
+                best = Some((j, m, d, cand.split, cand.cbf));
             }
             last = Some(m);
         }
-        let (_, mode, d, cbf) = best.ok_or(BAD)?;
-        (cu.mode, cu.cbf) = (mode, cbf);
-        if last != Some(mode) {
-            // Not the last one tried: its blocks again, which gives the same levels.
-            self.luma_tus(units, tl, mode, &mut cu.cbf)?;
+        let (_, mode, d, split, cbf) = best.ok_or(BAD)?;
+        cu.mode = [mode; 4];
+        if each < max || last != Some(mode) {
+            // The tree to `max` for the chosen mode; at `Slow` (not the last one tried) its
+            // blocks again, which gives the same tree and levels.
+            return Ok(self.luma_mode(cu, max)?.0);
         }
+        (cu.split, cu.cbf) = (split, cbf);
         Ok(d)
     }
 
-    /// The intra_chroma_pred_mode of the lowest RD cost for `cu` (luma mode set): 4 (DM, the
-    /// last one tried) at `Fast`, all 5 otherwise. Sets it, the chroma mode and the chroma cbfs,
-    /// and leaves the levels in the record and the reconstruction in the frame. Returns the
-    /// weighted SSE of Cb and Cr.
+    /// prev_intra_luma_pred_flag and mpm_idx or rem_intra_luma_pred_mode of the 2Nx2N `cu` (mode
+    /// set), and its transform tree searched to trafoDepth `max`, from a copy of the contexts.
+    /// Returns the weighted SSE and the J of its luma syntax.
+    fn luma_mode(&mut self, cu: &mut Cu, max: u32) -> Result<(u64, u64)> {
+        let ([m, ..], [mpm, ..]) = (cu.mode, cu.mpm);
+        let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
+        write_luma_mode(&mut b, &mut ctx, m, mpm);
+        let root = Node::root(cu);
+        let (d, j) = self.luma_tt(cu, root, max, &mut ctx)?;
+        Ok((d, rd_cost(0, self.lambda, b.q8).saturating_add(j)))
+    }
+
+    /// The transform tree search of luma below node `t` of `cu` (modes set) to trafoDepth `max`:
+    /// the transform unit, then the split into four where split_transform_flag is coded and `t`
+    /// is above `max` (a tie keeps the transform unit), or the split alone where it is inferred.
+    /// Each transform unit is predicted from the reconstruction of the ones before it. Sets the
+    /// split and cbf_luma bits of the subtree, and leaves the winner's levels in the record, its
+    /// reconstruction in the frame and `ctx` after its syntax. Returns its weighted SSE and the J
+    /// of its luma syntax.
+    fn luma_tt(
+        &mut self,
+        cu: &mut Cu,
+        t: Node,
+        max: u32,
+        ctx: &mut Contexts,
+    ) -> Result<(u64, u64)> {
+        let coded = split_coded(cu.nxn, t);
+        let below = t.bit() | t.below();
+        let mut unsplit = None;
+        if !split_inferred(cu.nxn, t) {
+            let start = (coded && t.depth < max).then(|| ctx.clone());
+            cu.split &= !below;
+            let [y, ..] = &mut cu.cbf;
+            *y &= !below;
+            let d = self.luma_leaf(cu, t)?;
+            let mut b = Cost::default();
+            write_tt(
+                &mut b,
+                ctx,
+                cu,
+                Part::Luma,
+                &self.work.levels,
+                &mut self.blk,
+                t,
+            )?;
+            let j = rd_cost(d, self.lambda, b.q8);
+            let Some(start) = start else {
+                return Ok((d, j));
+            };
+            self.keep_tu(t, true)?;
+            let [y, ..] = cu.cbf;
+            unsplit = Some((d, j, std::mem::replace(ctx, start), y & t.bit()));
+        }
+        // The split, the last candidate.
+        let mut b = Cost::default();
+        if coded {
+            let i = 5usize.saturating_sub(t.log2 as usize);
+            b.decision(ctx_at(&mut ctx.split_transform_flag, i)?, true);
+        }
+        cu.split |= t.bit();
+        let [y, ..] = &mut cu.cbf;
+        *y &= !t.bit();
+        let (mut d, mut j) = (0u64, rd_cost(0, self.lambda, b.q8));
+        for blk in 0..4 {
+            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx)?;
+            d = d.saturating_add(dc);
+            j = j.saturating_add(jc);
+        }
+        match unsplit {
+            Some((du, ju, after, f)) if ju <= j => {
+                // The kept transform unit comes back.
+                self.keep_tu(t, false)?;
+                cu.split &= !below;
+                let [y, ..] = &mut cu.cbf;
+                *y = (*y & !below) | f;
+                *ctx = after;
+                Ok((du, ju))
+            }
+            _ => Ok((d, j)),
+        }
+    }
+
+    /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
+    /// node `t` of `cu`: its levels go to the record, its cbf_luma to `cu`. Returns the weighted
+    /// SSE.
+    fn luma_leaf(&mut self, cu: &mut Cu, t: Node) -> Result<u64> {
+        let mode = cu.mode_at(t.x, t.y)?;
+        self.load_source(0, t.x, t.y, t.log2)?;
+        let f = self.trial(0, t.x, t.y, t.log2, mode)?;
+        if f {
+            self.stash(0, t.x, t.y, t.log2)?;
+            self.recon(0, t.x, t.y, t.log2)?;
+        }
+        let [y, ..] = &mut cu.cbf;
+        *y = (*y & !t.bit()) | (u32::from(f) << t.id);
+        let [w, ..] = self.w;
+        Ok(self.sse(0, t.x, t.y, t.log2)?.saturating_mul(w))
+    }
+
+    /// The four 4x4 luma PBs of the NxN `cu` in z-order, each with the mode of the lowest RD
+    /// cost on the shortlist of the speed: the candModeList of a PB reads the mode of the one
+    /// before it, and its prediction that one's reconstruction. Sets the modes, candModeLists,
+    /// split and luma cbfs of `cu` and IntraPredModeY, and leaves the levels in the record and
+    /// the reconstruction in the frame. Returns the weighted SSE.
+    fn search_nxn(&mut self, cu: &mut Cu) -> Result<u64> {
+        let root = Node::root(cu);
+        // split_transform_flag is inferred 1 at depth 0.
+        cu.split = root.bit();
+        let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
+        let mut ctx = self.ctx.clone();
+        let mut d_y = 0u64;
+        for k in 0..4 {
+            let t = root.child(k)?;
+            let (xi, yi) = (t.x as i32, t.y as i32);
+            let a = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi - 1, yi, false);
+            let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
+            let mpm = mpm_list::<true>(a, above);
+            *cu.mpm.get_mut(k).ok_or(BAD)? = mpm;
+            let (list, len) = luma_shortlist(speed, t.log2, mpm, |m| {
+                let bits = luma_mode_bits_q8(&ctx, m, mpm);
+                let sad = self.pred_satd(&[(t.x, t.y)], t.log2, m)?;
+                let rate = sqrt_lambda.saturating_mul(bits) >> 8;
+                Ok(sad.saturating_mul(256).saturating_add(rate))
+            })?;
+            let mut best: Option<(u64, u32, u64, Cu, Contexts)> = None;
+            let mut last = None;
+            for &m in list.get(..len).ok_or(BAD)? {
+                let mut cand = *cu;
+                *cand.mode.get_mut(k).ok_or(BAD)? = m;
+                let (mut c, mut b) = (ctx.clone(), Cost::default());
+                write_luma_mode(&mut b, &mut c, m, mpm);
+                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c)?;
+                let j = rd_cost(0, self.lambda, b.q8).saturating_add(j);
+                if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
+                    best = Some((j, m, d, cand, c));
+                }
+                last = Some(m);
+            }
+            let (_, m, d, cand, c) = best.ok_or(BAD)?;
+            *cu = cand;
+            ctx = c;
+            if last != Some(m) {
+                // Not the last one tried: its block again, which gives the same levels.
+                self.luma_leaf(cu, t)?;
+            }
+            self.frame.fill_intra_mode(t.x, t.y, 4, 4, m as u8)?;
+            d_y = d_y.saturating_add(d);
+        }
+        Ok(d_y)
+    }
+
+    /// The intra_chroma_pred_mode of the lowest RD cost for `cu` (luma modes and transform tree
+    /// set): 4 (DM, the last one tried) at `Fast`, all 5 otherwise. Sets it, the chroma mode and
+    /// the chroma cbfs, and leaves the levels in the record and the reconstruction in the frame.
+    /// Returns the weighted SSE of Cb and Cr.
     fn search_chroma(&mut self, cu: &mut Cu) -> Result<u64> {
-        let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
-        let units = all.get(..count).ok_or(BAD)?;
+        let root = Node::root(cu);
+        let [m0, ..] = cu.mode;
         // The 5 chroma modes are distinct (Table 8-2 puts 34 in place of the luma mode).
         let icpms: &[u32] = if self.speed == Speed::Fast {
             &[4]
         } else {
             &[0, 1, 2, 3, 4]
         };
-        let mut best: Option<(u64, u32, u64, [[bool; 3]; 4])> = None;
+        let mut best: Option<(u64, u32, u64, [u32; 3])> = None;
         for &icpm in icpms {
             let mut cand = *cu;
             cand.icpm = icpm;
-            cand.chroma_mode = chroma_pred_mode::<true>(icpm, cu.mode);
-            let d = self.chroma_tus(units, tl, cand.chroma_mode, &mut cand.cbf)?;
+            cand.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
+            let d = self.chroma_tt(&mut cand, root)?;
             let r = self.rate(&cand, Part::Chroma)?;
             let j = rd_cost(d, self.lambda, r);
             if best.is_none_or(|(bj, bi, ..)| (j, icpm) < (bj, bi)) {
@@ -797,66 +1126,61 @@ impl Coder<'_> {
         }
         let (_, icpm, d, cbf) = best.ok_or(BAD)?;
         cu.icpm = icpm;
-        cu.chroma_mode = chroma_pred_mode::<true>(icpm, cu.mode);
+        cu.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
         cu.cbf = cbf;
         if icpm != 4 {
             // Not the last one tried: its blocks again, which gives the same levels.
-            self.chroma_tus(units, tl, cu.chroma_mode, &mut cu.cbf)?;
+            self.chroma_tt(cu, root)?;
         }
         Ok(d)
     }
 
-    /// Predicts, transforms, quantizes and reconstructs the luma blocks of the transform units
-    /// at `units` (of `tl`, log2) in z-order with `mode`: their levels go to the record, their
-    /// cbfs to `cbf`. Returns the weighted SSE.
-    fn luma_tus(
-        &mut self,
-        units: &[(usize, usize)],
-        tl: u32,
-        mode: u32,
-        cbf: &mut [[bool; 3]; 4],
-    ) -> Result<u64> {
-        let [w, ..] = self.w;
+    /// Predicts, transforms, quantizes and reconstructs the Cb and Cr blocks of the transform
+    /// tree below node `t` of `cu` (split and chroma mode set) in decoding order, each block's Cb
+    /// then Cr: one block per leaf above 4x4, and one 4x4 block at an 8x8 node that splits (at
+    /// the parent's position, 7.3.8.10). Their levels go to the record and their cbfs to `cu`; a
+    /// node's cbf is 1 where one below it is. Returns the weighted SSE.
+    fn chroma_tt(&mut self, cu: &mut Cu, t: Node) -> Result<u64> {
         let mut d = 0u64;
-        for (&(x, y), [f, ..]) in units.iter().zip(cbf.iter_mut()) {
-            if units.len() > 1 {
-                self.load_source(0, x, y, tl)?;
+        if t.log2 > 3 && cu.split & t.bit() != 0 {
+            for blk in 0..4 {
+                d = d.saturating_add(self.chroma_tt(cu, t.child(blk)?)?);
             }
-            *f = self.trial(0, x, y, tl, mode)?;
-            if *f {
-                self.stash(0, x, y, tl)?;
-                self.recon(0, x, y, tl)?;
+            for m in cu.cbf.iter_mut().skip(1) {
+                let on = *m & t.below() != 0;
+                *m = (*m & !t.bit()) | (u32::from(on) << t.id);
             }
-            d = d.saturating_add(self.sse(0, x, y, tl)?.saturating_mul(w));
+            return Ok(d);
+        }
+        for c in 1..3 {
+            let (x, y, l) = component(c, t.x, t.y, t.log2);
+            self.load_source(c, x, y, l)?;
+            let f = self.trial(c, x, y, l, cu.chroma_mode)?;
+            if f {
+                self.stash(c, t.x, t.y, l)?;
+                self.recon(c, x, y, l)?;
+            }
+            let m = cu.cbf.get_mut(c).ok_or(BAD)?;
+            *m = (*m & !t.bit()) | (u32::from(f) << t.id);
+            let w = *self.w.get(c).ok_or(BAD)?;
+            d = d.saturating_add(self.sse(c, x, y, l)?.saturating_mul(w));
         }
         Ok(d)
     }
 
-    /// [`Coder::luma_tus`] for Cb and Cr, each unit's Cb then Cr, with the chroma mode `mode`.
-    fn chroma_tus(
-        &mut self,
-        units: &[(usize, usize)],
-        tl: u32,
-        mode: u32,
-        cbf: &mut [[bool; 3]; 4],
-    ) -> Result<u64> {
-        let mut d = 0u64;
-        for (&(x, y), [_, cb, cr]) in units.iter().zip(cbf.iter_mut()) {
-            for (c, f) in [(1, cb), (2, cr)] {
-                let (xc, yc, l) = component(c, x, y, tl);
-                if units.len() > 1 {
-                    self.load_source(c, xc, yc, l)?;
-                }
-                *f = self.trial(c, xc, yc, l, mode)?;
-                if *f {
-                    self.stash(c, x, y, l)?;
-                    self.recon(c, xc, yc, l)?;
-                }
-                let w = *self.w.get(c).ok_or(BAD)?;
-                d = d.saturating_add(self.sse(c, xc, yc, l)?.saturating_mul(w));
-            }
-        }
-        Ok(d)
+    /// J of `cu` with the weighted SSE `d` and the rate `r` (1/256 bit) of the syntax before it,
+    /// and the contexts after its syntax, from a copy of the contexts.
+    fn cu_cost(&mut self, cu: &Cu, d: u64, r: u64) -> Result<(u64, Contexts)> {
+        let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
+        write_cu(
+            &mut b,
+            &mut ctx,
+            cu,
+            Part::All,
+            &self.work.levels,
+            &mut self.blk,
+        )?;
+        Ok((rd_cost(d, self.lambda, r.saturating_add(b.q8)), ctx))
     }
 
     /// The rate in 1/256 bit of the syntax `part` of `cu`, from a copy of the contexts.
@@ -911,7 +1235,7 @@ impl Coder<'_> {
     }
 
     /// coding_unit (7.3.8.5) of the record entry `cu`, and the grids that the decoder fills
-    /// with its syntax: the deblocking edges of each transform unit and QpY. Its samples,
+    /// with its syntax: the deblocking edges of each transform block and QpY. Its samples,
     /// CtDepth and IntraPredModeY are in the frame since the search.
     fn put_cu(&mut self, cu: &Cu) -> Result<()> {
         let n = 1usize << cu.log2;
@@ -932,10 +1256,7 @@ impl Coder<'_> {
             &self.work.levels,
             &mut self.blk,
         )?;
-        let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
-        for &(x, y) in all.get(..count).ok_or(BAD)? {
-            deblock::mark_tb(self.frame, self.act, &edges, x, y, tl)?;
-        }
+        self.mark_tt(&edges, cu, Node::root(cu))?;
         let qp = i8::try_from(self.qp).map_err(|_| Error::InvalidInput("qp"))?;
         self.frame.fill_qp_y(cu.x0, cu.y0, n, n, qp)?;
         #[cfg(test)]
@@ -943,11 +1264,46 @@ impl Coder<'_> {
         Ok(())
     }
 
+    /// The deblocking edges of the transform blocks below node `t` of `cu` (8.7.2.2), marked at
+    /// each leaf as the decoder does.
+    fn mark_tt(&mut self, edges: &CuEdges, cu: &Cu, t: Node) -> Result<()> {
+        if cu.split & t.bit() == 0 {
+            return deblock::mark_tb(self.frame, self.act, edges, t.x, t.y, t.log2);
+        }
+        for blk in 0..4 {
+            self.mark_tt(edges, cu, t.child(blk)?)?;
+        }
+        Ok(())
+    }
+
     /// Saves (`save`) or restores the kept copy of quadtree depth `depth`: the samples of Y, Cb
     /// and Cr of the block of `log2` at (x0, y0), and their levels in the record.
     fn keep(&mut self, x0: usize, y0: usize, log2: u32, depth: u32, save: bool) -> Result<()> {
-        let mut at = *KEPT_AT.get(depth as usize).ok_or(BAD)?;
-        for c in 0..3 {
+        let at = *KEPT_AT.get(depth as usize).ok_or(BAD)?;
+        self.copy_kept(at, 3, x0, y0, log2, save)
+    }
+
+    /// Saves (`save`) or restores the kept copy of transform tree node `t`: its luma samples
+    /// and levels.
+    fn keep_tu(&mut self, t: Node, save: bool) -> Result<()> {
+        let i = (t.log2 as usize).checked_sub(3).ok_or(BAD)?;
+        let at = *KEPT_TU_AT.get(i).ok_or(BAD)?;
+        self.copy_kept(at, 1, t.x, t.y, t.log2, save)
+    }
+
+    /// Saves (`save`) or restores the kept values from `at` on: the samples of the first
+    /// `planes` of Y, Cb and Cr of the block of `log2` at (x0, y0), and their levels in the
+    /// record.
+    fn copy_kept(
+        &mut self,
+        mut at: usize,
+        planes: usize,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        save: bool,
+    ) -> Result<()> {
+        for c in 0..planes {
             let (x, y, l) = component(c, x0, y0, log2);
             let n = 1usize << l;
             let len = n * n;
@@ -1014,8 +1370,13 @@ impl Coder<'_> {
     }
 
     /// Copies the source of component `c` over the block of `l` (log2) at (x, y) into
-    /// `orig[c]`, extended past the edge of the picture by repeating the last row and column.
+    /// `orig[c]` (unless it is there), extended past the edge of the picture by repeating the
+    /// last row and column.
     fn load_source(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
+        let key = Some((x, y, l));
+        if self.loaded.get(c) == Some(&key) {
+            return Ok(());
+        }
         let n = 1usize << l;
         let (w, h) = (self.src.width as usize, self.src.height as usize);
         let (pw, ph) = plane_size(c, w, h);
@@ -1030,6 +1391,7 @@ impl Coder<'_> {
                 put(orig, j * n + i, s)?;
             }
         }
+        *self.loaded.get_mut(c).ok_or(BAD)? = key;
         Ok(())
     }
 
@@ -1066,9 +1428,7 @@ impl Coder<'_> {
     fn pred_satd(&mut self, units: &[(usize, usize)], l: u32, mode: u32) -> Result<u64> {
         let mut sum = 0u64;
         for &(x, y) in units {
-            if units.len() > 1 {
-                self.load_source(0, x, y, l)?;
-            }
+            self.load_source(0, x, y, l)?;
             intra::predict::<true>(&mut self.pred, self.frame, self.act, 0, x, y, l, mode)?;
             self.diff(0, x, y, l)?;
             sum = sum.saturating_add(satd(&self.blk, l)?);
@@ -1114,7 +1474,7 @@ impl Coder<'_> {
 /// Syntax paths that the record writer took, for the coverage test (docs/encoder.md section 9).
 #[cfg(test)]
 mod tally {
-    use super::{Contexts, Cu, LOG2_CTB};
+    use super::{Contexts, Cu, LOG2_CTB, LOG2_MAX_TB, Node, split_coded};
     use std::cell::Cell;
 
     /// prev_intra_luma_pred_flag 0 (rem_intra_luma_pred_mode).
@@ -1127,9 +1487,17 @@ mod tally {
     pub(super) const MODE34: usize = 9;
     /// CTUs after which the contexts of the search differ from the writer's.
     pub(super) const CTX_DIFF: usize = 10;
+    /// NxN CUs.
+    pub(super) const NXN: usize = 11;
+    /// Plus trafoDepth: split_transform_flag 1 at depth 0 and 1 (a split into depth 1 and 2).
+    pub(super) const TU_SPLIT: usize = 12;
+    /// Inferred splits above the largest transform block (one per 64x64 CU).
+    pub(super) const FORCED: usize = 14;
+    /// 4x4 Cb and Cr blocks with cbf 1 at an 8x8 node that splits.
+    pub(super) const CHROMA4: usize = 15;
     /// Plus LOG2_CTB - log2: CUs of 64, 32, 16 and 8 (the last four).
-    pub(super) const CU: usize = 11;
-    pub(super) const N: usize = 15;
+    pub(super) const CU: usize = 16;
+    pub(super) const N: usize = 20;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -1145,13 +1513,42 @@ mod tally {
 
     pub(super) fn cu(cu: &Cu) {
         add(CU + (LOG2_CTB - cu.log2) as usize);
-        match cu.mpm.iter().position(|&m| m == cu.mode) {
-            Some(i) => add(MPM + i),
-            None => add(REM),
+        if cu.nxn {
+            add(NXN);
+        }
+        let parts = if cu.nxn { 4 } else { 1 };
+        for (&mode, mpm) in cu.mode.iter().zip(&cu.mpm).take(parts) {
+            match mpm.iter().position(|&m| m == mode) {
+                Some(i) => add(MPM + i),
+                None => add(REM),
+            }
         }
         add(ICPM + cu.icpm as usize);
         if cu.icpm < 4 && cu.chroma_mode == 34 {
             add(MODE34);
+        }
+        tt(cu, Node::root(cu));
+    }
+
+    fn tt(cu: &Cu, t: Node) {
+        if cu.split & t.bit() == 0 {
+            return;
+        }
+        if split_coded(cu.nxn, t) {
+            add(TU_SPLIT + t.depth as usize);
+        }
+        if t.log2 > LOG2_MAX_TB {
+            add(FORCED);
+        }
+        if t.log2 == 3 {
+            for m in &cu.cbf[1..] {
+                if m & t.bit() != 0 {
+                    add(CHROMA4);
+                }
+            }
+        }
+        for blk in 0..4 {
+            tt(cu, t.child(blk).unwrap());
         }
     }
 
@@ -1468,17 +1865,63 @@ mod tests {
             }
             assert!(t[ICPM + 4] > 0, "{what}: intra_chroma_pred_mode 4");
             assert_eq!(t[CTX_DIFF], 0, "{what}: contexts");
+            assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
+            assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
+            if speed == Speed::Slow {
+                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
+            } else {
+                assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
+            }
             if speed == Speed::Fast {
                 assert_eq!(t[CU], 0, "{what}: 64x64 CU at Fast");
                 assert_eq!(t[ICPM..ICPM + 4], [0; 4], "{what}: chroma RD at Fast");
+                assert_eq!(t[NXN], 0, "{what}: NxN at Fast");
             } else {
                 assert!(t[CU] > 0, "{what}: no 64x64 CU");
                 for (icpm, &n) in t[ICPM..ICPM + 4].iter().enumerate() {
                     assert!(n > 0, "{what}: intra_chroma_pred_mode {icpm}");
                 }
                 assert!(t[MODE34] > 0, "{what}: no chroma mode 34");
+                assert!(t[NXN] > 0, "{what}: no NxN CU");
+                assert!(t[CHROMA4] > 0, "{what}: no 4x4 chroma block");
             }
         }
+    }
+
+    #[test]
+    fn node_ids_cover_the_tree() {
+        let root = Node::root(&Cu {
+            log2: 6,
+            ..Cu::default()
+        });
+        let mut seen = root.bit();
+        for a in 0..4 {
+            let n1 = root.child(a).unwrap();
+            assert_eq!((n1.log2, n1.depth, n1.up), (5, 1, 0));
+            let mut below = 0;
+            for b in 0..4 {
+                let n2 = n1.child(b).unwrap();
+                assert_eq!((n2.log2, n2.depth, n2.up), (4, 2, n1.id));
+                assert_eq!((n2.xb, n2.yb, n2.blk), (n1.x, n1.y, b));
+                assert!(n2.child(0).is_err());
+                assert_eq!(n2.below(), 0);
+                assert_eq!(seen & n2.bit(), 0);
+                seen |= n2.bit();
+                below |= n2.bit();
+            }
+            assert_eq!(n1.below(), below);
+            assert_eq!(seen & n1.bit(), 0);
+            seen |= n1.bit();
+        }
+        assert_eq!(seen, (1 << 21) - 1);
+        assert_eq!(root.below(), seen & !1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn work_bytes() {
+        // The arithmetic in the doc comment of WORK_BYTES and in docs/limits.md.
+        assert_eq!(WORK_BYTES, 57_472);
     }
 
     #[test]

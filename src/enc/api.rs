@@ -65,14 +65,17 @@ pub struct Image<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Speed {
-    /// The slowest and best: CUs of 64x64 to 8x8; the SATD of all 35 luma modes, full RD on the
-    /// best 8 (8x8 CUs) or 4 and the most probable modes; RD on the 5 chroma modes.
+    /// The slowest and best: CUs of 64x64 to 8x8, and NxN 8x8 CUs; the SATD of all 35 luma
+    /// modes, full RD on the best 8 (8x8 and 4x4 PBs) or 4 and the most probable modes, each
+    /// with its transform tree searched to depth 2; RD on the 5 chroma modes.
     Slow,
-    /// The default: CUs of 64x64 to 8x8; the SATD of 11 luma modes refined around the best,
-    /// full RD on the best 3 and the most probable modes; RD on the 5 chroma modes.
+    /// The default: CUs of 64x64 to 8x8, and NxN 8x8 CUs; the SATD of 11 luma modes refined
+    /// around the best, full RD on the best 3 and the most probable modes, then the transform
+    /// tree of the chosen mode searched to depth 1; RD on the 5 chroma modes.
     Default,
     /// The fastest: CUs of 32x32 to 8x8; the SATD as `Default`, full RD on the best luma mode
-    /// and the most probable modes; chroma takes the luma mode.
+    /// and the most probable modes, then the transform tree of the chosen mode searched to depth
+    /// 1; chroma takes the luma mode.
     Fast,
 }
 
