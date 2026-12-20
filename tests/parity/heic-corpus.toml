@@ -2,7 +2,7 @@
 # parity"; docs/parity.md). These are the HEVC sources of isobmff-rs's tests/parity/corpus.toml,
 # at the same pinned commits. Nothing of it is committed to this repo. heic-fetch.sh makes one
 # blobless sparse git checkout per [[source]] at the pinned `commit` (a SHA, checked after the
-# fetch) into the BuildKit cache mount id=hevc-rs-heic-data, and puts hardlinks of the checked-out
+# fetch; run by .github/workflows/corpus.yml, once per corpus version), and puts hardlinks of the checked-out
 # files, which are the files selected by `include` minus `exclude`, and only *.heic *.heif *.hif
 # among them (any case), under <dir>/x/<name>/<path in the repo>. `lfs = true` sources also run
 # `git lfs pull` for the included paths only.

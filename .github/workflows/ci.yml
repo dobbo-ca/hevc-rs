@@ -137,16 +137,28 @@ jobs:
           secrets: |
             gh_token=${{ steps.app.outputs.token }}
 
+  # The public corpus, fetched once per corpus version into the Actions cache (corpus.yml); parity
+  # and parity-ref restore it and pass it as the build context `corpus`.
+  corpus:
+    if: github.event_name != 'pull_request'
+    uses: ./.github/workflows/corpus.yml
+
   # libde265 (dec265), ffmpeg and examples/oracle.rs decode the same inputs, and libheif and examples/heic.rs the HEIC
   # corpus; the output must be equal (tests/parity/run.sh). The stage never fails on a diff: the
   # report is the build output, and the last step fails on its status file.
   parity:
     if: github.event_name != 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: corpus
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: ${{ needs.corpus.outputs.key }}
+          fail-on-cache-miss: true
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
@@ -166,7 +178,7 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: parity-report
-          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+          build-contexts: corpus=${{ runner.temp }}/parity-corpus
           push: false
           outputs: type=local,dest=parity-out
           cache-from: type=gha,scope=hevc-rs-parity
@@ -233,11 +245,17 @@ jobs:
   # parity-arm64.
   parity-ref:
     if: github.event_name != 'pull_request' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: corpus
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: ${{ needs.corpus.outputs.key }}
+          fail-on-cache-miss: true
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
@@ -257,7 +275,7 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: x86-ref-out
-          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+          build-contexts: corpus=${{ runner.temp }}/parity-corpus
           push: false
           outputs: type=local,dest=parity-ref
           cache-from: type=gha,scope=hevc-rs-parity-ref

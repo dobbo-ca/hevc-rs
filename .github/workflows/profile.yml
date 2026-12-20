@@ -18,11 +18,16 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  # The public corpus, fetched once per corpus version into the Actions cache (corpus.yml).
+  corpus:
+    uses: ./.github/workflows/corpus.yml
+
   # Not a check: where hevc-rs and dec265 spend their time (tests/parity/profile.sh), in the job
   # summary, to choose what to optimize. perf needs a privileged container; callgrind is the
   # fallback when the host does not allow perf events.
   profile:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: corpus
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -42,6 +47,11 @@ jobs:
           if [ "$REQ" = true ] && [ $ok = 0 ]; then echo "require_avx512: this host has no AVX-512" >&2; exit 1; fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: ${{ needs.corpus.outputs.key }}
+          fail-on-cache-miss: true
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
@@ -61,7 +71,7 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: profile
-          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
+          build-contexts: corpus=${{ runner.temp }}/parity-corpus
           load: true
           push: false
           tags: hevc-profile:local

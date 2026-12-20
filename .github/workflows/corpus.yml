@@ -1,0 +1,44 @@
+name: corpus
+# The public corpus of the parity gates, fetched once per corpus version into the Actions cache:
+# tests/parity/fetch.sh (corpus.toml) and heic-fetch.sh (heic-corpus.toml), run on the runner.
+# Only their x/ trees are kept, as data/x and heic/x, the files the Dockerfile stages read. The
+# key is the hash of the lists, the scripts and this file, so a change to any fetches again.
+# Called by the workflows whose Docker builds read the corpus: each consumer job restores the
+# entry (key: the output `key`) and passes the directory as the named build context `corpus`.
+# A fetch refused by a host fails this job, and its consumers skip; rerun the failed jobs.
+on:
+  workflow_call:
+    outputs:
+      key:
+        value: ${{ jobs.fetch.outputs.key }}
+permissions:
+  contents: read
+jobs:
+  fetch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    outputs:
+      key: ${{ steps.restore.outputs.cache-primary-key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false }
+      # lookup-only: a hit downloads nothing here; the consumers restore it.
+      - id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: parity-corpus-${{ hashFiles('tests/parity/corpus.toml', 'tests/parity/heic-corpus.toml', 'tests/parity/fetch.sh', 'tests/parity/heic-fetch.sh', '.github/workflows/corpus.yml') }}
+          lookup-only: true
+      - if: steps.restore.outputs.cache-hit != 'true'
+        run: |
+          sh tests/parity/fetch.sh tests/parity/corpus.toml "$RUNNER_TEMP/fetch/data"
+          sh tests/parity/heic-fetch.sh tests/parity/heic-corpus.toml "$RUNNER_TEMP/fetch/heic"
+          mkdir -p "$RUNNER_TEMP/parity-corpus/data" "$RUNNER_TEMP/parity-corpus/heic"
+          mv "$RUNNER_TEMP/fetch/data/x" "$RUNNER_TEMP/parity-corpus/data/x"
+          mv "$RUNNER_TEMP/fetch/heic/x" "$RUNNER_TEMP/parity-corpus/heic/x"
+          du -sh "$RUNNER_TEMP/parity-corpus"
+      - if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: ${{ steps.restore.outputs.cache-primary-key }}

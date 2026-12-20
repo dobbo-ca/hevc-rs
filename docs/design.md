@@ -638,7 +638,8 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   when `PARITY_DECODE=1` (the default).
 - Corpus: JCT-VC HEVC_v1 conformance streams (all 147, since every one starts with an intra
   picture); RExt streams for rejection classes and public HEIC samples are planned; fuzz-grown
-  files. Fetched in CI into a BuildKit cache mount (`id=hevc-rs-data`), never committed.
+  files. Fetched in CI once per corpus version into the Actions cache
+  (`.github/workflows/corpus.yml`), never committed.
 
 ## Metadata (owner rule, 2026-11-19)
 

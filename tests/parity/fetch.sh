@@ -6,7 +6,7 @@
 # <dir>/x/<path without .zip>/md5/ (stamp <dir>/x/<name>.md5ok). A file that is already there with its
 # stamp (<path>.ok, written after the sum matched) is not downloaded again, and an extraction with
 # its stamp (<dir>/x/<name>.ok) is not repeated, so a second run is a no-op.
-# Run it inside a BuildKit cache mount, id=hevc-rs-data, sharing=locked.
+# Run on the runner by .github/workflows/corpus.yml, which keeps <dir>/x in the Actions cache.
 set -eu
 [ $# -eq 2 ] || { echo "usage: fetch.sh <corpus.toml> <dir>" >&2; exit 2; }
 toml=$1 dir=$2

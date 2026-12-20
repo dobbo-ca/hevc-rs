@@ -126,23 +126,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 ENV CARGO_NET_OFFLINE=true
 
-# The public corpus (tests/parity/corpus.toml: sizes and SHA-256 are checked, "TODO" is printed
-# instead) in a cache mount, so a build downloads it once. sharing=locked: two builds never
-# download at once. A list of the bitstream files and the fuzz seeds (/seeds/annexb: the first
-# 64 KiB of the first 20 listed streams) reach the layer; the stages that read the corpus mount
-# the same cache and depend on this stage through that list.
-# A cache mount is not saved to the Actions cache, and each hosted job starts a new builder, so the
-# mount is empty there. CORPUS_RUN (the workflow run id) makes the fetch run again in each build,
-# so a fetch layer restored from the Actions cache never leaves the readers with an empty mount.
-# The fuzz stage reads only /seeds, which a restored layer carries, so fuzz.yml does not set it.
+# The public corpus (tests/parity/corpus.toml) is not downloaded here: .github/workflows/corpus.yml
+# fetches it once per corpus version on the runner (fetch.sh checks sizes and SHA-256) into the
+# Actions cache, and each job that builds a stage reading it passes it as the named build context
+# `corpus` (data/x: the bitstream files of fetch.sh, heic/x: those of heic-fetch.sh). The stages
+# bind it read-only at /data/x and /heic/x; a bind mount is not a layer, so the corpus is not
+# saved in the BuildKit cache, but its content is in the cache key of the step.
+# A list of the bitstream files and the fuzz seeds (/seeds/annexb: the first 64 KiB of the first
+# 20 listed streams) reach the layer; the stages that read the corpus depend on this stage through
+# that list.
 FROM debian:bookworm-slim AS data
-RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip \
-    && rm -rf /var/lib/apt/lists/*
-COPY tests/parity/fetch.sh tests/parity/corpus.toml /parity/
-ARG CORPUS_RUN=0
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked \
-    echo "corpus run $CORPUS_RUN" && sh /parity/fetch.sh /parity/corpus.toml /data \
-    && (cd /data/x && find . -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort) > /data.list \
+RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
+    (cd /data/x && find . -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort) > /data.list \
     && wc -l /data.list \
     && mkdir -p /seeds/annexb \
     && head -n 20 /data.list | while IFS= read -r f; do \
@@ -150,19 +145,13 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked \
        done
 
 # The public HEIC/HEIF corpus (tests/parity/heic-corpus.toml: blobless sparse git checkouts at
-# pinned commits, only *.heic *.heif *.hif) in a second cache mount, so a build downloads it once.
-# sharing=locked: two builds never download at once. A list of the files and the fuzz seeds
-# (/seeds/heic: the first 20 files under 64 KiB and the `mini` box files) reach the layer; the
-# stage that reads the corpus mounts the same cache and depends on this stage through that
-# list. git-lfs is for the LFS sources. CORPUS_RUN: as for `data` above.
+# pinned commits, only *.heic *.heif *.hif), from the build context `corpus` as for `data` above.
+# A list of the files and the fuzz seeds (/seeds/heic: the first 20 files under 64 KiB and the
+# `mini` box files) reach the layer; the stages that read the corpus depend on this stage through
+# that list.
 FROM debian:bookworm-slim AS heic-data
-RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-COPY tests/parity/heic-fetch.sh tests/parity/heic-corpus.toml /parity/
-ARG CORPUS_RUN=0
-RUN --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked \
-    echo "corpus run $CORPUS_RUN" && sh /parity/heic-fetch.sh /parity/heic-corpus.toml /heic \
-    && (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list \
+RUN --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
+    (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list \
     && mkdir -p /seeds/heic \
     && (cd /heic/x && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname '*mini*' -o -name C71.heic \) | sort; }) | while IFS= read -r f; do \
          n=${f#./}; cp "/heic/x/$n" "/seeds/heic/$(echo "$n" | tr / _)" || exit 1; \
@@ -188,7 +177,7 @@ COPY --from=data /data.list /data.list
 RUN --mount=type=cache,id=hevc-rs-target-parity,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --example oracle && cp target/release/examples/oracle /usr/local/bin/hevc-oracle
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
     sh tests/parity/run.sh ref /ref
 
 # Parity gates (tests/parity/run.sh full): ffprobe vs probe, libde265 and ffmpeg vs hevc-rs
@@ -211,8 +200,8 @@ RUN --mount=type=cache,id=hevc-rs-target-parity,sharing=locked,target=/src/targe
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
     && cp target/release/examples/heic /usr/local/bin/hevc-heic
 ARG PARITY_DECODE=1
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
-    --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
+RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
+    --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
     mkdir -p /report && { PARITY_DECODE=$PARITY_DECODE sh tests/parity/run.sh full /report; echo $? > /report/status; }
 
 FROM scratch AS parity-report
@@ -261,9 +250,8 @@ ENV CARGO_NET_OFFLINE=true
 # intra slices. hvcc: a split byte, a minimal hvcC record with one SPS array, and one
 # length-prefixed AUD sample. params: the SPS bytes with no start code or NAL header. heic: the
 # first 20 HEIC corpus files under 64 KiB, plus the `mini` box files (C71 and both
-# lightning_mini). The corpus seeds are made in the `data` and `heic-data` layers, not read from
-# the cache mounts, so a layer restored from the Actions cache still has them; the build prints
-# their count per target (the hand-written seeds not counted). Fuzz-grown files are added by
+# lightning_mini). The corpus seeds are made in the `data` and `heic-data` layers (so fuzz.yml
+# passes the build context `corpus` too); the build prints their count per target (the hand-written seeds not counted). Fuzz-grown files are added by
 # fuzz.yml.
 FROM fuzz-tools AS fuzz
 COPY . .
@@ -336,8 +324,8 @@ RUN --mount=type=cache,id=hevc-rs-target-bench-base,sharing=locked,target=/src/b
 ARG BENCH_RUN=0
 # Threads of the A/B columns (bench.yml matrix; read by bench.sh as BENCH_THREADS).
 ARG BENCH_THREADS=1
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
-    --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
+RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
+    --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
     echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh /report; echo $? > /report/status; }
 
 FROM scratch AS bench-report
@@ -402,7 +390,7 @@ COPY --from=enc-profile /report /
 # Where the time goes (profile.yml, tests/parity/profile.sh): perf (and valgrind's callgrind as
 # the fallback when the host does not allow perf events) on the bench example built with line
 # debug info, and on dec265 for comparison, over the intra prefix of every corpus stream. The
-# prefix files are made here and kept in the image, since `docker run` has no cache mount.
+# prefix files are made here and kept in the image, since `docker run` has no corpus.
 FROM profile-tools AS profile
 COPY --from=c-oracle /usr/local/bin/dec265 /usr/local/bin/dec265
 COPY --from=data /data.list /data.list
@@ -412,7 +400,7 @@ RUN --mount=type=cache,id=hevc-rs-target-profile,sharing=locked,target=/src/targ
     && CARGO_PROFILE_RELEASE_DEBUG=line-tables-only cargo build --locked --release --example oracle --example bench \
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
     && cp target/release/examples/bench /usr/local/bin/hevc-bench
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
+RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
     mkdir -p /prof/in && while IFS= read -r f; do \
          n=${f#./}; e=$(printf '%s' "${n##*.}" | tr 'A-Z' 'a-z'); cp "/data/x/$n" "/prof/in/$(echo "${n%.*}" | tr / _).$e"; \
        done < /data.list \

@@ -202,8 +202,9 @@ differences cannot hide a hevc-rs change.
 
 JCT-VC HEVC_v1 conformance streams (all 148 in `tests/parity/corpus.toml`, since each starts
 with an intra picture), plus 9 RExt streams (4:0:0, 10/12-bit, PCM, bit depth) for 4:0:0 and
-depth coverage and the rejection classes; fuzz-grown files are added when present. Fetched in CI into a BuildKit cache mount
-(`id=hevc-rs-data`), never committed.
+depth coverage and the rejection classes; fuzz-grown files are added when present. Fetched in CI once per corpus version
+into the Actions cache (`.github/workflows/corpus.yml`), passed to the Docker builds as the build
+context `corpus` (files under `/data/x/<zip>/...`), never committed.
 
 HEIC corpus (`tests/parity/heic-corpus.toml`): the HEVC-coded HEIC/HEIF sources of isobmff-rs's
 corpus, at the same pinned commits, except the libheif fuzzing corpora (`fuzzing/data`: libheif
@@ -215,6 +216,6 @@ imazen/heic (`testdata/apple-hdr`, and `testdata/libheif-examples/lightning_mini
 pre-final draft syntax of the `mini` box) and aaron-rust/hdr-sample-images (Git LFS, the `3A*` and `3B*`
 `.heic` files). `tests/parity/heic-fetch.sh` makes a blobless sparse checkout of each source at
 its commit (verified after the fetch), pulls the LFS files, and keeps only `*.heic`, `*.heif` and
-`*.hif` files, into a second BuildKit cache mount (`id=hevc-rs-heic-data`, files under
+`*.hif` files, in the same Actions cache entry and build context (files under
 `/heic/x/<source>/...`), never committed. `run.sh` copies them flat (`/` becomes `__`) before the
 two decoders run.
