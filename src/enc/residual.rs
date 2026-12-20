@@ -200,8 +200,11 @@ pub(crate) fn residual_coding<B: Bins>(
         if i == last_sb {
             sig |= 1 << last_scan_pos;
         }
-        let scan_pos = sub.iter().zip(raster).enumerate().take(top);
-        for (n, (&c, &r)) in scan_pos.rev() {
+        // Slices, not `take(top).rev()`: that steps back through `nth_back`, a call per
+        // position on aarch64.
+        let sub_top = sub.get(..top).ok_or(BAD)?;
+        let raster_top = raster.get(..top).ok_or(BAD)?;
+        for (n, (&c, &r)) in sub_top.iter().zip(raster_top).enumerate().rev() {
             if n == 0 && infer_dc {
                 // Inferred 1: the sub-block is coded and has no other non-zero coefficient.
                 sig |= 1;
