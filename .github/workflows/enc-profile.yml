@@ -12,14 +12,23 @@ jobs:
   # speeds default and fast, on synthetic pictures and the photographs of
   # tests/parity/enc-photos.txt, fetched in the image build and kept in its layer cache as in
   # enc-bench) and how many trials each block gets in the search (the ignored unit test
-  # trial_counts), as the job summary; the callgrind files are in the artifact.
+  # trial_counts, on synthetic picture 0 and on the photographs), as the job summary; the
+  # callgrind files are in the artifact. On x86_64 (AVX2 tier) and arm64 (NEON tier), one job
+  # each.
   enc-profile:
-    runs-on: ubuntu-24.04
+    name: enc-profile ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON('{"include":[{"runner":"ubuntu-24.04","arch":"x86","scope":""},{"runner":"ubuntu-24.04-arm","arch":"arm64","scope":"-arm64"}]}') }}
     timeout-minutes: 60
     steps:
+      # The CPU model in the job summary (arm64 /proc/cpuinfo has no "model name" line).
       - name: CPU
         run: |
           model=$(lscpu | sed -n 's/^Model name: *//p' | head -n1)
+          echo "## ${{ matrix.arch }}" >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
           echo "CPU: $model, $(nproc) CPUs" | tee -a "$GITHUB_STEP_SUMMARY"
           echo >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -42,8 +51,8 @@ jobs:
           outputs: type=local,dest=enc-profile-out
           build-args: |
             PROFILE_RUN=${{ github.run_id }}-${{ github.run_attempt }}
-          cache-from: type=gha,scope=hevc-rs-enc-profile
-          cache-to: type=gha,mode=max,scope=hevc-rs-enc-profile
+          cache-from: type=gha,scope=hevc-rs-enc-profile${{ matrix.scope }}
+          cache-to: type=gha,mode=max,scope=hevc-rs-enc-profile${{ matrix.scope }}
           secrets: |
             gh_token=${{ steps.app.outputs.token }}
       - if: always()
@@ -51,7 +60,7 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: enc-profile
+          name: enc-profile-${{ matrix.arch }}
           path: enc-profile-out
           if-no-files-found: ignore
       - run: exit "$(cat enc-profile-out/status)"

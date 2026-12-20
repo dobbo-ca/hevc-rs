@@ -6,28 +6,51 @@
 # Then the photographs (/photos/yuv/*.yuv, tests/parity/enc-photos.txt): the time of each, then
 # one callgrind run over all of them (every picture is an IDR, so the run of the concatenated
 # pictures is the sum of the runs of each), with the same 40 functions. Then the trial counts of
-# the search at every speed: the ignored unit test `trial_counts` of the release test binary
-# hevc-lib-tests.
+# the search at every speed, on synthetic picture 0 and on the photographs (HEVC_TALLY_YUV): the
+# ignored unit test `trial_counts` of the release test binary hevc-lib-tests.
 # Writes <report-dir>/summary.md and <report-dir>/status and exits 0. Information only, no gate:
 # the status is 0 unless a step fails; a failed step does not stop the ones after it.
 set -u
 export LC_ALL=C
 REP=$1 bad=0
 mkdir -p "$REP"
-# callgrind cannot run AVX-512 code: on x86_64 the callgrind runs force the AVX2 tier.
-TIER=default SIMD=
-[ "$(uname -m)" = x86_64 ] && TIER=avx2 SIMD=HEVC_SIMD=avx2
+# callgrind cannot run AVX-512 code: on x86_64 the callgrind runs force the AVX2 tier; on aarch64
+# they force NEON.
+ARCH=$(uname -m) TIER=default SIMD=
+case $ARCH in
+  x86_64) TIER=avx2 SIMD=HEVC_SIMD=avx2 ;;
+  aarch64) TIER=neon SIMD=HEVC_SIMD=neon ;;
+esac
 # top <out> <speed> <what>: the total line (PROGRAM TOTALS), then the 40 functions of the highest
 # self and inclusive cost.
 top() {
   for inc in no yes; do
     [ $inc = no ] && k=self || k=inclusive
     echo "#### $2: callgrind, $k cost, $3"; echo
+    # callgrind on aarch64 loses track of calls and returns, so inclusive costs (and recursion
+    # cycles, the '2 names) are wrong there; self costs hold.
+    [ $inc = yes ] && [ $ARCH = aarch64 ] && echo 'Not reliable on aarch64: use self cost.' && echo
     echo '```'
     callgrind_annotate --inclusive=$inc "$1" 2> /dev/null | grep -E '^ *[0-9][0-9,]* ' \
       | head -n 41 | cut -c1-200
     echo '```'; echo
   done
+}
+# counts <what> [<VAR=value>]: the tables of the ignored unit test trial_counts, every speed, with
+# the variable set where given.
+counts() {
+  echo "### Trial counts of the search, $1, every speed"; echo
+  if env ${2:-} hevc-lib-tests --exact enc::pic::tests::trial_counts --ignored --nocapture \
+    --test-threads 1 > /tmp/counts.txt 2>&1 && grep -q '^test result: ok\. 1 passed' /tmp/counts.txt
+  then
+    # The rows of the tables (libtest may print the first on the line of the test's name) and
+    # the blank lines that part them.
+    sed -n -e 's/^[^|]*\(|.*|\)$/\1/p' -e '/^$/p' /tmp/counts.txt
+  else
+    bad=1
+    echo '```'; tail -n 40 /tmp/counts.txt | cut -c1-200; echo '```'
+  fi
+  echo
 }
 # The photographs, concatenated: one picture each.
 P=/tmp/photos.yuv np=0
@@ -39,7 +62,7 @@ for f in /photos/yuv/*.yuv; do
 done
 [ $np -gt 0 ] || bad=1
 {
-  echo "## hevc-rs encoder profile: 1920x1080 8-bit synthetic pictures and photographs, QP 26, 1 thread"; echo
+  echo "## hevc-rs encoder profile, $ARCH: 1920x1080 8-bit synthetic pictures and photographs, QP 26, 1 thread"; echo
   cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
   echo "CPU: ${cpu:-unknown}, $(nproc) CPUs. SIMD tier of the callgrind runs: $TIER."; echo
   for s in default fast; do
@@ -72,14 +95,7 @@ done
       hevc-encx bench --threads 1 --pictures $np --speed $s --yuv $P > /dev/null 2>&1 || bad=1
     top "$out" $s "$np photographs"
   done
-  echo "### Trial counts of the search, picture 0, every speed"; echo
-  if hevc-lib-tests --exact enc::pic::tests::trial_counts --ignored --nocapture --test-threads 1 \
-    > /tmp/counts.txt 2>&1 && grep -q '^test result: ok\. 1 passed' /tmp/counts.txt; then
-    # libtest may print the first row on the line of the test's name.
-    grep -o '|.*|$' /tmp/counts.txt
-  else
-    bad=1
-    echo '```'; tail -n 40 /tmp/counts.txt | cut -c1-200; echo '```'
-  fi
+  counts "synthetic picture 0"
+  [ $np -gt 0 ] && counts "$np photographs" HEVC_TALLY_YUV=$P
 } > "$REP/summary.md"
 echo $bad > "$REP/status"
