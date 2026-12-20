@@ -481,6 +481,13 @@ and by browsers. These hold from task E4 and are tested in this crate:
   from the `trial_counts` unit test (section 12). It does the same on the photographs of the
   encoder bench (the `photos` stage, checked in every build): the time of 1 picture of each, and
   one callgrind run over the three. The callgrind files are in the artifact.
+- **SIMD.** The forward transform (`fdct::forward`, AVX2 `madd_epi16` and NEON `vmlal_n_s16`
+  matrix products of both stages) and the SATD of the mode search (`rdo::satd_px`, Hadamard
+  tiles in i16 straight from the source and the predicted samples, without the difference
+  pass) have AVX2 and NEON kernels with the same output as the scalar code (docs/safety.md,
+  "SIMD: encoder"); Avx512 runs the AVX2 kernels. The differences of `trial` are taken row by
+  row, the rows of a prediction and of the kept samples are copied as fixed-size arrays, and
+  only the n x n coefficients and the RDOQ levels (in a reused scratch buffer) are copied.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.

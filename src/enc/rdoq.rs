@@ -423,7 +423,8 @@ fn cost(
 /// RDOQ-light of a transform block of `p`: `coef` are the coefficients (raster) and `levels`
 /// their dead-zone levels, `ctx` the contexts at the start of the block and `cbf` the context
 /// of its cbf. Replaces the levels when the guard takes RDOQ's (strictly cheaper by distortion
-/// plus the exact rate) and they differ; returns whether it did.
+/// plus the exact rate) and they differ; returns whether it did. `scratch` (at least n * n
+/// entries) holds the candidate levels.
 pub(super) fn rdoq(
     coef: &[i32],
     levels: &mut [i32],
@@ -431,6 +432,7 @@ pub(super) fn rdoq(
     ctx: &Contexts,
     cbf: Ctx,
     rd: &Rd,
+    scratch: &mut [i32],
 ) -> Result<bool> {
     if !(2..=5).contains(&p.log2_size) {
         return Err(BAD);
@@ -441,8 +443,7 @@ pub(super) fn rdoq(
     if dz.iter().all(|&l| l == 0) {
         return Ok(false);
     }
-    let mut buf = [0i32; 1024];
-    let out = buf.get_mut(..n2).ok_or(BAD)?;
+    let out = scratch.get_mut(..n2).ok_or(BAD)?;
     for (o, &v) in out.iter_mut().zip(dz.iter()) {
         *o = v;
     }
@@ -502,7 +503,16 @@ mod tests {
         fn run(&self) -> (Vec<i32>, bool) {
             let mut lv = self.dz.clone();
             let p = self.p();
-            let r = rdoq(&self.coef, &mut lv, &p, &self.ctx, self.cbf, &self.rd);
+            let mut scratch = [0; 1024];
+            let r = rdoq(
+                &self.coef,
+                &mut lv,
+                &p,
+                &self.ctx,
+                self.cbf,
+                &self.rd,
+                &mut scratch,
+            );
             (lv, r.unwrap())
         }
 
@@ -639,6 +649,7 @@ mod tests {
         let b = block(vec![1 << 12; 16], (2, 0, 0), 30, 8);
         let mut lv = b.dz.clone();
         let p = params(6, 0, 0);
-        assert!(rdoq(&b.coef, &mut lv, &p, &b.ctx, b.cbf, &b.rd).is_err());
+        let r = rdoq(&b.coef, &mut lv, &p, &b.ctx, b.cbf, &b.rd, &mut [0; 1024]);
+        assert!(r.is_err());
     }
 }

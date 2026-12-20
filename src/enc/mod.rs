@@ -23,6 +23,12 @@ mod residual;
 mod sei;
 mod slice;
 
+// SIMD kernels of the forward transform and the SATD (docs/safety.md).
+#[cfg(target_arch = "aarch64")]
+mod arm;
+#[cfg(target_arch = "x86_64")]
+mod x86;
+
 #[cfg(feature = "fuzzing")]
 pub use api::encode_debug;
 #[cfg(feature = "fuzzing")]
