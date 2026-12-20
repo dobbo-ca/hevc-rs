@@ -1025,9 +1025,21 @@ impl Coder<'_> {
         }
         let mut j_split = rd_cost(0, self.lambda, b.q8);
         let (x1, y1) = (x0 + (size >> 1), y0 + (size >> 1));
+        #[cfg(test)]
+        if unsplit.is_some() {
+            tally::add(tally::QT_TRY);
+        }
         for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
             if x < pw && y < ph {
                 let j = self.search_tree(x, y, log2 - 1, depth + 1)?;
+                #[cfg(test)]
+                if unsplit
+                    .as_ref()
+                    .is_some_and(|(ju, ..)| j_split.saturating_add(j) >= *ju)
+                {
+                    let k = usize::from(x != x0) + 2 * usize::from(y != y0);
+                    tally::add(tally::QT_BOUND + k);
+                }
                 j_split = j_split.saturating_add(j);
             }
         }
@@ -1090,6 +1102,13 @@ impl Coder<'_> {
         if log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0) {
             let (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
             self.keep(x0, y0, log2, depth, true)?;
+            #[cfg(test)]
+            {
+                let (mut c, mut pm) = (self.ctx.part_mode, Cost::default());
+                pm.decision(ctx_at(&mut c, 0)?, false);
+                let base = rd_cost(0, self.lambda, b.q8.saturating_add(pm.q8));
+                tally::NXN_J.with(|t| t.set((j, base)));
+            }
             let mut nxn = Cu {
                 x0,
                 y0,
@@ -1100,6 +1119,16 @@ impl Coder<'_> {
             let d_y = self.search_nxn(&mut nxn)?;
             let d_c = self.search_chroma(&mut nxn)?;
             let (j_nxn, after) = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
+            #[cfg(test)]
+            {
+                let split = cu.split & Node::root(&cu).bit() != 0;
+                if split {
+                    tally::add(tally::NXN_SPLIT_2N);
+                }
+                if j_nxn < j {
+                    tally::add(tally::NXN_WIN + usize::from(split));
+                }
+            }
             costed = if j_nxn < j {
                 cu = nxn;
                 Some((j_nxn, after))
@@ -1148,6 +1177,9 @@ impl Coder<'_> {
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
             Ok(sad.saturating_mul(256).saturating_add(rate))
         })?;
+        // The MPMs appended after the `best` of the shortlist.
+        #[cfg(test)]
+        let appended = if rank { len } else { best.min(len) };
         // A 64x64 CU starts at trafoDepth 1: its split is inferred.
         let min = u32::from(cu.log2 > LOG2_MAX_TB);
         let max = tt_depth(speed).max(min);
@@ -1172,6 +1204,23 @@ impl Coder<'_> {
             last = Some(m);
         }
         let (_, mode, d, split, cbf, tried) = best.ok_or(BAD)?;
+        #[cfg(test)]
+        {
+            tally::add_n(tally::MPM_TRY, modes.len().saturating_sub(appended));
+            if modes
+                .iter()
+                .position(|&m| m == mode)
+                .is_some_and(|i| i >= appended)
+            {
+                tally::add(tally::MPM_WIN);
+            }
+            if each < max {
+                tally::add(tally::D0);
+                if tried.cbf & Node::root(cu).bit() == 0 {
+                    tally::add(tally::D0_CBF0);
+                }
+            }
+        }
         cu.mode = [mode; 4];
         if each < max {
             // The tree to `max` for the chosen mode, from its unit at trafoDepth 0 tried above.
@@ -1280,8 +1329,20 @@ impl Coder<'_> {
         let [y, ..] = &mut cu.cbf;
         *y &= !t.bit();
         let (mut d, mut j) = (0u64, rd_cost(0, self.lambda, b.q8));
+        #[cfg(test)]
+        if unsplit.is_some() {
+            tally::add(tally::TT_TRY);
+        }
         for blk in 0..4 {
             let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx, None)?;
+            // The chroma of the split only adds to its J.
+            #[cfg(test)]
+            if unsplit
+                .as_ref()
+                .is_some_and(|u| j.saturating_add(jc) >= u.2)
+            {
+                tally::add(tally::TT_BOUND + blk);
+            }
             d = d.saturating_add(dc);
             j = j.saturating_add(jc);
         }
@@ -1437,6 +1498,9 @@ impl Coder<'_> {
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let mut ctx = self.ctx.clone();
         let mut d_y = 0u64;
+        // The 2Nx2N J, and the J of the NxN CU so far: its split_cu_flag and part_mode.
+        #[cfg(test)]
+        let (j_2n, mut j_part) = tally::NXN_J.with(std::cell::Cell::get);
         for k in 0..4 {
             let t = root.child(k)?;
             let (xi, yi) = (t.x as i32, t.y as i32);
@@ -1451,6 +1515,8 @@ impl Coder<'_> {
                 let rate = sqrt_lambda.saturating_mul(bits) >> 8;
                 Ok(sad.saturating_mul(256).saturating_add(rate))
             })?;
+            #[cfg(test)]
+            let appended = if rank { len } else { best.min(len) };
             let mut best: Option<(u64, u32, u64, Cu, Contexts)> = None;
             let mut last = None;
             let modes = list.get(..len).ok_or(BAD)?;
@@ -1470,7 +1536,24 @@ impl Coder<'_> {
                 }
                 last = Some(m);
             }
+            #[cfg(test)]
+            let j = best.as_ref().map_or(0, |b| b.0);
             let (_, m, d, cand, c) = best.ok_or(BAD)?;
+            #[cfg(test)]
+            {
+                tally::add_n(tally::MPM_TRY + 1, modes.len().saturating_sub(appended));
+                if modes
+                    .iter()
+                    .position(|&x| x == m)
+                    .is_some_and(|i| i >= appended)
+                {
+                    tally::add(tally::MPM_WIN + 1);
+                }
+                j_part = j_part.saturating_add(j);
+                if j_part >= j_2n {
+                    tally::add(tally::NXN_BOUND + k);
+                }
+            }
             *cu = cand;
             if last != Some(m) {
                 // Not the last one tried: its samples and levels come back. Tried again, its
@@ -2151,16 +2234,46 @@ mod tally {
     pub(super) const RDOQ_RUN: usize = 30;
     /// Transform blocks with a coded level reconstructed in the search.
     pub(super) const TU_TRY: usize = 31;
-    pub(super) const N: usize = 32;
+    /// NxN searches whose 2Nx2N CU has its transform tree split at depth 0.
+    pub(super) const NXN_SPLIT_2N: usize = 32;
+    /// Plus 0 where the 2Nx2N tree is not split at depth 0, 1 where it is: NxN wins in the search.
+    pub(super) const NXN_WIN: usize = 33;
+    /// Plus k (0 to 3): NxN searches whose J after PB k (lambda times the rate of
+    /// split_cu_flag and part_mode, plus the J of PBs 0 to k) is at least the 2Nx2N J.
+    pub(super) const NXN_BOUND: usize = 35;
+    /// Luma transform splits searched against the unsplit unit (split_transform_flag coded).
+    pub(super) const TT_TRY: usize = 39;
+    /// Plus k (0 to 3): of those, the ones whose luma J after child k is at least the unsplit J.
+    pub(super) const TT_BOUND: usize = 40;
+    /// CU splits searched against the unsplit CU.
+    pub(super) const QT_TRY: usize = 44;
+    /// Plus k (0 to 3): of those, the ones whose J after quadrant k is at least the unsplit J.
+    pub(super) const QT_BOUND: usize = 45;
+    /// 2Nx2N luma searches whose mode is chosen on the unit at trafoDepth 0 (`Default`, `Fast`).
+    pub(super) const D0: usize = 49;
+    /// Of those, the ones whose chosen mode's unit at trafoDepth 0 has cbf_luma 0.
+    pub(super) const D0_CBF0: usize = 50;
+    /// Plus 0 for a 2Nx2N CU, 1 for an NxN PB: trials of an MPM appended after the shortlist.
+    pub(super) const MPM_TRY: usize = 51;
+    /// Plus 0 for a 2Nx2N CU, 1 for an NxN PB: mode decisions an appended MPM wins.
+    pub(super) const MPM_WIN: usize = 53;
+    pub(super) const N: usize = 55;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
+        /// The J of the 2Nx2N CU and lambda times the rate of split_cu_flag and part_mode NxN,
+        /// for the NxN search that follows.
+        pub(super) static NXN_J: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     }
 
     pub(super) fn add(i: usize) {
+        add_n(i, 1);
+    }
+
+    pub(super) fn add_n(i: usize, n: usize) {
         COUNTS.with(|t| {
             let mut a = t.get();
-            a[i] += 1;
+            a[i] += n as u64;
             t.set(a);
         });
     }
@@ -2584,10 +2697,17 @@ mod tests {
         }
     }
 
-    /// The trial counts of the search on picture 0 of `encx bench` (1920x1080, 8 bit, 4:2:0,
-    /// pattern "mix", QP 26, one thread) at every speed, as a markdown table: the CUs searched
-    /// and written by size, and each count of the search in total and (in brackets) per CU
-    /// searched. Run by the profile job (docs/encoder.md section 11); no check on the numbers.
+    /// The trial counts of the search (1920x1080, 8 bit, 4:2:0, QP 26, one thread) at every
+    /// speed, per picture and, where there are several, summed, as two markdown tables. The
+    /// first: the CUs searched and written by size, and each count of the search in total and
+    /// (in brackets) per CU searched. The second: the NxN searches and wins by the transform
+    /// split of the 2Nx2N CU at depth 0; the NxN searches, luma transform splits and CU splits
+    /// whose J so far has reached the J they compete with, after each PB, child or quadrant; the
+    /// 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0 and those of them with
+    /// cbf_luma 0; and the trials and wins of the MPMs appended to the shortlist. The pictures
+    /// are those of the raw file that the environment variable HEVC_TALLY_YUV names, else
+    /// picture 0 of `encx bench` (pattern "mix"). Run by the profile job (docs/encoder.md
+    /// section 11); no check on the numbers.
     #[test]
     #[ignore]
     fn trial_counts() {
@@ -2595,35 +2715,94 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let mut cfg = config();
         cfg.rps_sets.clear();
-        let planes = super::synth::picture("mix", 1920, 1080, 0);
-        let img = image(&cfg, &planes);
+        let (w, h) = (cfg.width as usize, cfg.height as usize);
+        let pictures: Vec<(String, [Vec<u16>; 3])> = match std::env::var("HEVC_TALLY_YUV") {
+            Ok(path) => {
+                let data = std::fs::read(&path).unwrap();
+                let size = w * h * 3 / 2;
+                let whole = !data.is_empty() && data.len().is_multiple_of(size);
+                assert!(whole, "{path}: not 1920x1080 4:2:0 pictures");
+                let planes = |p: &[u8]| -> [Vec<u16>; 3] {
+                    let (y, c) = p.split_at(w * h);
+                    let (cb, cr) = c.split_at(w * h / 4);
+                    [y, cb, cr].map(|s| s.iter().map(|&v| u16::from(v)).collect())
+                };
+                let pics = data.chunks(size).map(planes).enumerate();
+                pics.map(|(k, p)| (format!("photo {k}"), p)).collect()
+            }
+            Err(_) => vec![("mix 0".to_string(), super::synth::picture("mix", w, h, 0))],
+        };
+        let mut rows = Vec::new();
+        let mut sums = [[0u64; N]; 3];
+        for (name, planes) in &pictures {
+            let img = image(&cfg, planes);
+            for (speed, sum) in SPEEDS.into_iter().zip(&mut sums) {
+                COUNTS.with(|t| t.set([0; N]));
+                let ledger = ledger();
+                let coder = new_coder(&cfg, speed, &ledger);
+                let mut f = Frame::new(&coder.act, &ledger).unwrap();
+                coder
+                    .code_slice(&mut f, &img, INIT_QP, &ledger, &cancel)
+                    .unwrap();
+                let t = COUNTS.with(std::cell::Cell::get);
+                for (s, n) in sum.iter_mut().zip(t) {
+                    *s += n;
+                }
+                rows.push((name.clone(), speed, t));
+            }
+        }
+        if pictures.len() > 1 {
+            for (speed, t) in SPEEDS.into_iter().zip(sums) {
+                rows.push(("all".to_string(), speed, t));
+            }
+        }
+        let cells = |t: &[u64; N], i: usize, n: usize| {
+            let s: Vec<_> = t[i..i + n].iter().map(u64::to_string).collect();
+            s.join("/")
+        };
         let counts = [SATD, MODE, NXN_TRY, TRIAL, TRIAL + 1, RDOQ_RUN, TU_TRY];
+        println!();
         println!(
-            "| speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
+            "| picture | speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
              | luma modes | NxN | luma trials | chroma trials | RDOQ runs | TUs reconstructed |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|");
-        for speed in SPEEDS {
-            COUNTS.with(|t| t.set([0; N]));
-            let ledger = ledger();
-            let coder = new_coder(&cfg, speed, &ledger);
-            let mut f = Frame::new(&coder.act, &ledger).unwrap();
-            coder
-                .code_slice(&mut f, &img, INIT_QP, &ledger, &cancel)
-                .unwrap();
-            let t = COUNTS.with(std::cell::Cell::get);
-            let sizes = |i: usize| {
-                let s: Vec<_> = t[i..i + 4].iter().map(u64::to_string).collect();
-                s.join("/")
-            };
+        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        for (name, speed, t) in &rows {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
             let per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
             println!(
-                "| {speed:?} | {} | {} | {} |",
-                sizes(SEARCH_CU),
-                sizes(CU),
+                "| {name} | {speed:?} | {} | {} | {} |",
+                cells(t, SEARCH_CU, 4),
+                cells(t, CU, 4),
                 per.join(" | ")
             );
+        }
+        println!();
+        println!(
+            "| picture | speed | NxN searches | of them 2Nx2N TU split at depth 0 \
+             | NxN wins, 2Nx2N TU not split/split | NxN J >= 2Nx2N J after PB 0/1/2/3 \
+             | luma TU splits searched | of them split luma J >= unsplit J after child 0/1/2/3 \
+             | CU splits searched | of them split J >= CU J after quadrant 0/1/2/3 \
+             | 2Nx2N modes chosen at trafoDepth 0 | of them cbf_luma 0 \
+             | appended MPMs 2Nx2N tried/won | appended MPMs NxN PB tried/won |"
+        );
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        for (name, speed, t) in &rows {
+            let row = [
+                t[NXN_TRY].to_string(),
+                t[NXN_SPLIT_2N].to_string(),
+                cells(t, NXN_WIN, 2),
+                cells(t, NXN_BOUND, 4),
+                t[TT_TRY].to_string(),
+                cells(t, TT_BOUND, 4),
+                t[QT_TRY].to_string(),
+                cells(t, QT_BOUND, 4),
+                t[D0].to_string(),
+                t[D0_CBF0].to_string(),
+                format!("{}/{}", t[MPM_TRY], t[MPM_WIN]),
+                format!("{}/{}", t[MPM_TRY + 1], t[MPM_WIN + 1]),
+            ];
+            println!("| {name} | {speed:?} | {} |", row.join(" | "));
         }
     }
 

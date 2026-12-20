@@ -473,14 +473,16 @@ and by browsers. These hold from task E4 and are tested in this crate:
   different pictures, so the photo rows compare base and head within one cell, not across
   architectures. A change of the encoder's decisions is judged on all inputs, not on `mix`
   alone. No gate.
-- **Profile job** (`enc-profile.yml`, dispatch only, `ubuntu-24.04`, 1 thread; not a check):
-  `tests/parity/enc-profile.sh` times `encx bench --speed default` and `--speed fast` on 2
-  pictures, runs callgrind on 1 picture of each (AVX2 tier, since callgrind cannot run AVX-512;
-  encx built with line debug info) and puts the top 40 functions by self and by inclusive cost
-  in the job summary, with the callers of memset and memcpy and the trial counts of the search
-  from the `trial_counts` unit test (section 12). It does the same on the photographs of the
-  encoder bench (the `photos` stage, checked in every build): the time of 1 picture of each, and
-  one callgrind run over the three. The callgrind files are in the artifact.
+- **Profile job** (`enc-profile.yml`, dispatch only, one job each on `ubuntu-24.04` and
+  `ubuntu-24.04-arm`, 1 thread; not a check): `tests/parity/enc-profile.sh` times `encx bench
+  --speed default` and `--speed fast` on 2 pictures, runs callgrind on 1 picture of each (AVX2
+  tier on x86_64, since callgrind cannot run AVX-512, and NEON on arm64; encx built with line
+  debug info) and puts the top 40 functions by self and by inclusive cost in the job summary,
+  headed by the architecture, with the callers of memset and memcpy. It does the same on the
+  photographs of the encoder bench (the `photos` stage, checked in every build): the time of 1
+  picture of each, and one callgrind run over the three. Then the trial counts of the search
+  from the `trial_counts` unit test (section 12), on synthetic picture 0 and on the photographs.
+  The callgrind files are in the artifacts `enc-profile-x86` and `enc-profile-arm64`.
 - **SIMD.** The forward transform (`fdct::forward`, AVX2 `madd_epi16` and NEON `vmlal_n_s16`
   matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
@@ -824,8 +826,14 @@ Global rules for every task:
     CU of the speed.
   - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
-    RDOQ-light runs and reconstructed transform blocks. The ignored unit test `trial_counts`
-    prints them per speed for picture 0 of `encx bench` (the profile job, section 11).
+    RDOQ-light runs and reconstructed transform blocks. It also counts, without changing a
+    decision: NxN searches and wins by whether the 2Nx2N CU split its transform tree at depth 0;
+    the NxN searches, luma transform splits and CU splits whose J so far has already reached the
+    J they compete with, after each PB, child or quadrant (the reach of a branch and bound); the
+    2Nx2N CUs whose mode, chosen at trafoDepth 0, has cbf_luma 0 there; and the trials and wins of
+    the MPMs appended to the luma shortlist. The ignored unit test `trial_counts` prints them per
+    speed as two tables, for picture 0 of `encx bench`, or for each picture of the raw 8-bit
+    4:2:0 1920x1080 file that `HEVC_TALLY_YUV` names and their sum (the profile job, section 11).
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at
