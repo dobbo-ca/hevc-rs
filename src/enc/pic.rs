@@ -8,11 +8,11 @@
 //! costed with the bins of `residual_coding` and reconstructed. The levels are those of the
 //! dead-zone quantizer, then of RDOQ-light (`rdoq`): in every candidate at `Slow`; at `Default`
 //! and `Fast` the chosen CU is coded again with it (`rdoq_in_search`). SAO type is 0. The
-//! reconstruction is made by the decoder's own code (`intra::predict`,
-//! `transform::reconstruct`, `deblock`, `sao`) over the decoder's `Frame`, so the encoder and
-//! the decoder cannot disagree on a sample. The search writes only the samples, CtDepth and
-//! IntraPredModeY; the edges and QpY are filled by the writer, in the order of the decoder's CU
-//! loop.
+//! reconstruction is made by the decoder's own code (`intra::predict_cached`, which shares
+//! `gather` and `compute_into` with `intra::predict`; `transform::reconstruct`, `deblock`,
+//! `sao`) over the decoder's `Frame`, so the encoder and the decoder cannot disagree on a
+//! sample. The search writes only the samples, CtDepth and IntraPredModeY; the edges and QpY
+//! are filled by the writer, in the order of the decoder's CU loop.
 
 use super::api::{Image, Speed, plane_size};
 use super::cabac::{Bins, Enc};
@@ -38,7 +38,7 @@ use crate::deblock::{self, CuEdges};
 use crate::decoder::filter_workers;
 use crate::error::{Error, Result};
 use crate::frame::{self, Frame};
-use crate::intra::{self, Scratch};
+use crate::intra::{self, RefCache, Scratch};
 use crate::ledger::{Ledger, filled};
 use crate::limits::Limits;
 use crate::nal::{header, unescape};
@@ -252,6 +252,7 @@ impl PicCoder {
             enc: Enc::new(),
             ctx: Contexts::init(qp, init_type(2, false)),
             pred: Scratch::default(),
+            cache: RefCache::default(),
             rs: 0,
             work: Work::new()?,
             levels: [[0; 1024]; 3],
@@ -273,6 +274,10 @@ impl PicCoder {
         c.sqrt_lambda = sqrt_lambda_q8(qp_y)?;
         c.w = [256, w(qp_cb)?, w(qp_cr)?];
         let done = c.ctus(slice, ctbs, ledger, cancel);
+        #[cfg(test)]
+        for (i, &n) in c.cache.stats.iter().enumerate() {
+            tally::add_n(tally::CACHE + i, n as usize);
+        }
         let booked = c.booked;
         match done.and_then(|()| c.enc.into_bytes()) {
             Ok(data) => Ok((data, booked)),
@@ -872,6 +877,8 @@ struct Coder<'a> {
     /// The contexts of the writer; during the search of a CTU, the search's own.
     ctx: Contexts,
     pred: Scratch,
+    /// The reference samples of the blocks of the CU and of the NxN PB being searched.
+    cache: RefCache,
     /// CtbAddrInRs of the CTB being coded.
     rs: usize,
     /// The record of the CTU and the kept candidates of the search.
@@ -1065,7 +1072,32 @@ impl Coder<'_> {
     /// lowest RD cost; at the RDOQ-light pass `Winner`, the winner is then coded again with it.
     /// Leaves the winner's reconstruction, CtDepth and IntraPredModeY, its record entry and
     /// levels. The contexts advance over its syntax. Returns its J and whether a cbf is 1.
+    ///
+    /// The search of a CU writes samples only inside the CU, and the reference samples of its
+    /// luma, Cb and Cr blocks lie outside it: up to 32x32 they are kept across its predictions
+    /// (`intra::RefCache`), until it returns.
     fn search_cu(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        depth: u32,
+        flag: Option<usize>,
+    ) -> Result<(u64, bool)> {
+        if log2 <= LOG2_MAX_TB {
+            // Slot 0 luma, slot 1 the NxN PB (search_nxn), slots 2 and 3 Cb and Cr.
+            for c in 0..3 {
+                let (x, y, l) = component(c, x0, y0, log2);
+                self.cache.arm(if c == 0 { 0 } else { 1 + c }, c, x, y, l);
+            }
+        }
+        let r = self.search_cu_in(x0, y0, log2, depth, flag);
+        self.cache.clear();
+        r
+    }
+
+    /// [`Self::search_cu`] with the reference samples of its blocks armed.
+    fn search_cu_in(
         &mut self,
         x0: usize,
         y0: usize,
@@ -1503,6 +1535,9 @@ impl Coder<'_> {
         let (j_2n, mut j_part) = tally::NXN_J.with(std::cell::Cell::get);
         for k in 0..4 {
             let t = root.child(k)?;
+            // The search of a PB writes samples only inside it: its reference samples are kept
+            // across its predictions, until the end of its turn (or `search_cu` clears them).
+            self.cache.arm(1, 0, t.x, t.y, t.log2);
             let (xi, yi) = (t.x as i32, t.y as i32);
             let a = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi - 1, yi, false);
             let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
@@ -1573,6 +1608,7 @@ impl Coder<'_> {
             ctx = c;
             self.frame.fill_intra_mode(t.x, t.y, 4, 4, m as u8)?;
             d_y = d_y.saturating_add(d);
+            self.cache.disarm(1);
         }
         Ok(d_y)
     }
@@ -2092,7 +2128,7 @@ impl Coder<'_> {
         rd: Option<(&Contexts, Ctx)>,
     ) -> Result<bool> {
         count_trial(c);
-        intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
+        self.predict(c, x, y, l, mode, true)?;
         self.diff(c, x, y, l)?;
         let tu = self.tu_params(c, l);
         let out = self.levels.get_mut(c).ok_or(BAD)?;
@@ -2116,15 +2152,49 @@ impl Coder<'_> {
         Ok(out.get(..n).ok_or(BAD)?.iter().any(|&v| v != 0))
     }
 
+    /// `intra::predict_cached` of component `c` over the block of `l` (log2) at (x, y) with
+    /// `mode`, into the frame where `write`.
+    fn predict(
+        &mut self,
+        c: usize,
+        x: usize,
+        y: usize,
+        l: u32,
+        mode: u32,
+        write: bool,
+    ) -> Result<()> {
+        let (s, f, k) = (&mut self.pred, &mut *self.frame, &mut self.cache);
+        intra::predict_cached(s, f, self.act, k, c, x, y, l, mode, write)
+    }
+
     /// The SATD of the prediction of component `c` with `mode` of the blocks at `units` (of `l`,
     /// log2, in the plane of `c`), summed in z-order; each is predicted next to the prediction of
-    /// the ones before it.
+    /// the ones before it. A single block is predicted into the scratch only: every SATD stage
+    /// is followed by trials that predict the block again before anything reads it.
     fn pred_satd(&mut self, c: usize, units: &[(usize, usize)], l: u32, mode: u32) -> Result<u64> {
         count_satd();
+        if let [(x, y)] = *units {
+            self.load_source(c, x, y, l)?;
+            self.predict(c, x, y, l, mode, false)?;
+            let orig = self.orig.get(c).ok_or(BAD)?;
+            let pred = self.pred.out_flat();
+            if let Some(s) = satd_px(orig, pred, 0, 32, l) {
+                return Ok(s);
+            }
+            // `orig` minus the prediction, whose rows are 32 samples apart.
+            let n = 1usize << l;
+            let blk = self.blk.chunks_exact_mut(n).take(n);
+            for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.as_chunks::<32>().0) {
+                for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
+                    *d = i32::from(s) - i32::from(q);
+                }
+            }
+            return satd(&self.blk, l);
+        }
         let mut sum = 0u64;
         for &(x, y) in units {
             self.load_source(c, x, y, l)?;
-            intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
+            self.predict(c, x, y, l, mode, true)?;
             let orig = self.orig.get(c).ok_or(BAD)?;
             let plane = self.frame.planes.get(c).ok_or(BAD)?;
             let stride = *self.frame.stride.get(c).ok_or(BAD)?;
@@ -2257,7 +2327,11 @@ mod tally {
     pub(super) const MPM_TRY: usize = 51;
     /// Plus 0 for a 2Nx2N CU, 1 for an NxN PB: mode decisions an appended MPM wins.
     pub(super) const MPM_WIN: usize = 53;
-    pub(super) const N: usize = 55;
+    /// Plus 0 to 3 (`intra::RefCache`, also in the checks that try a unit again): predictions
+    /// from the kept reference samples of an armed block, predictions that kept them, of a
+    /// block not armed, and kept samples checked against a fresh gather.
+    pub(super) const CACHE: usize = 55;
+    pub(super) const N: usize = 59;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -2699,14 +2773,16 @@ mod tests {
 
     /// The trial counts of the search (1920x1080, 8 bit, 4:2:0, QP 26, one thread) at every
     /// speed, per picture and, where there are several, summed, as two markdown tables. The
-    /// first: the CUs searched and written by size, and each count of the search in total and
-    /// (in brackets) per CU searched. The second: the NxN searches and wins by the transform
+    /// first: the CUs searched and written by size, each count of the search in total and (in
+    /// brackets) per CU searched, and the counts of the reference sample cache (`CACHE`). In
+    /// this test build every cached prediction checks its samples against a fresh gather, so a
+    /// stale sample fails the test. The second: the NxN searches and wins by the transform
     /// split of the 2Nx2N CU at depth 0; the NxN searches, luma transform splits and CU splits
     /// whose J so far has reached the J they compete with, after each PB, child or quadrant; the
     /// 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0 and those of them with
     /// cbf_luma 0; and the trials and wins of the MPMs appended to the shortlist. The pictures
-    /// are those of the raw file that the environment variable HEVC_TALLY_YUV names, else
-    /// picture 0 of `encx bench` (pattern "mix"). Run by the profile job (docs/encoder.md
+    /// are those of the raw file that the environment variable HEVC_TALLY_YUV names, else the 8
+    /// pictures of `encx bench` (pattern "mix"). Run by the profile job (docs/encoder.md
     /// section 11); no check on the numbers.
     #[test]
     #[ignore]
@@ -2730,7 +2806,10 @@ mod tests {
                 let pics = data.chunks(size).map(planes).enumerate();
                 pics.map(|(k, p)| (format!("photo {k}"), p)).collect()
             }
-            Err(_) => vec![("mix 0".to_string(), super::synth::picture("mix", w, h, 0))],
+            Err(_) => {
+                let mix = |k: usize| (format!("mix {k}"), super::synth::picture("mix", w, h, k));
+                (0..8).map(mix).collect()
+            }
         };
         let mut rows = Vec::new();
         let mut sums = [[0u64; N]; 3];
@@ -2764,17 +2843,19 @@ mod tests {
         println!();
         println!(
             "| picture | speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
-             | luma modes | NxN | luma trials | chroma trials | RDOQ runs | TUs reconstructed |"
+             | luma modes | NxN | luma trials | chroma trials | RDOQ runs | TUs reconstructed \
+             | ref cache hits/misses/uncached/checks |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (name, speed, t) in &rows {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
             let per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
             println!(
-                "| {name} | {speed:?} | {} | {} | {} |",
+                "| {name} | {speed:?} | {} | {} | {} | {} |",
                 cells(t, SEARCH_CU, 4),
                 cells(t, CU, 4),
-                per.join(" | ")
+                per.join(" | "),
+                cells(t, CACHE, 4)
             );
         }
         println!();

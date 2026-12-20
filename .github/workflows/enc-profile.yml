@@ -12,7 +12,7 @@ jobs:
   # speeds default and fast, on synthetic pictures and the photographs of
   # tests/parity/enc-photos.txt, fetched in the image build and kept in its layer cache as in
   # enc-bench) and how many trials each block gets in the search (the ignored unit test
-  # trial_counts, on synthetic picture 0 and on the photographs), as the job summary; the
+  # trial_counts, on the 8 synthetic pictures and on the photographs), as the job summary; the
   # callgrind files are in the artifact. On x86_64 (AVX2 tier) and arm64 (NEON tier), one job
   # each.
   enc-profile:

@@ -6,10 +6,12 @@
 # Then the photographs (/photos/yuv/*.yuv, tests/parity/enc-photos.txt): the time of each, then
 # one callgrind run over all of them (every picture is an IDR, so the run of the concatenated
 # pictures is the sum of the runs of each), with the same 40 functions. Then the trial counts of
-# the search at every speed, on synthetic picture 0 and on the photographs (HEVC_TALLY_YUV): the
-# ignored unit test `trial_counts` of the release test binary hevc-lib-tests.
-# Writes <report-dir>/summary.md and <report-dir>/status and exits 0. Information only, no gate:
-# the status is 0 unless a step fails; a failed step does not stop the ones after it.
+# the search at every speed, on the 8 synthetic pictures of the bench and on the photographs
+# (HEVC_TALLY_YUV): the ignored unit test `trial_counts` of the release test binary
+# hevc-lib-tests; a failed test-build check (the cached intra reference samples) sets the status.
+# Writes <report-dir>/summary.md and <report-dir>/status and exits 0. The numbers are
+# information only; the status is 0 unless a step fails; a failed step does not stop the ones
+# after it, and a status other than 0 fails the job (enc-profile.yml).
 set -u
 export LC_ALL=C
 REP=$1 bad=0
@@ -95,7 +97,7 @@ done
       hevc-encx bench --threads 1 --pictures $np --speed $s --yuv $P > /dev/null 2>&1 || bad=1
     top "$out" $s "$np photographs"
   done
-  counts "synthetic picture 0"
+  counts "8 synthetic pictures"
   [ $np -gt 0 ] && counts "$np photographs" HEVC_TALLY_YUV=$P
 } > "$REP/summary.md"
 echo $bad > "$REP/status"
