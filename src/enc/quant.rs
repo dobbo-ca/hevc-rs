@@ -77,6 +77,51 @@ fn quantize_simd(
     }
 }
 
+/// Builds one block from fuzz bytes (header: size, bit depth 8 to 10, qP 0 to 99 and an
+/// extremes flag; then 4 bytes per coefficient, or one byte each picking 0, +-1, +-32767,
+/// +-32768, +-2^20 or an i32 extreme) and checks that every tier gives the scalar levels and
+/// flag in a 1024-entry buffer, with nothing past n * n changed.
+pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
+    const EDGES: [i32; 12] = [
+        0,
+        1,
+        -1,
+        32767,
+        -32767,
+        32768,
+        -32768,
+        1 << 20,
+        -(1 << 20),
+        i32::MAX,
+        i32::MIN,
+        i32::MIN + 1,
+    ];
+    let h = |i: usize| data.get(i).copied().unwrap_or(0);
+    let log2 = 2 + u32::from(h(0) % 4);
+    let bit_depth = 8 + u32::from(h(1) % 3);
+    let qp = i32::from(h(2) % 100);
+    let rest = data.get(4..).unwrap_or_default();
+    let mut coeffs = vec![0i32; 1024];
+    if h(3) & 1 != 0 {
+        for (c, &b) in coeffs.iter_mut().zip(rest) {
+            let i = usize::from(b) % EDGES.len();
+            *c = EDGES.get(i).copied().unwrap_or(0);
+        }
+    } else {
+        for (c, b) in coeffs.iter_mut().zip(rest.chunks(4)) {
+            *c = b.iter().rev().fold(0u32, |v, &x| (v << 8) | u32::from(x)) as i32;
+        }
+    }
+    let mut want = coeffs.clone();
+    let Ok(flag) = quantize_in(Tier::Scalar, &mut want, qp, log2, bit_depth) else {
+        return false;
+    };
+    simd::available().into_iter().all(|t| {
+        let mut got = coeffs.clone();
+        quantize_in(t, &mut got, qp, log2, bit_depth).ok() == Some(flag) && got == want
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,6 +278,18 @@ mod tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// [`fuzz_tiers`] on random bytes of several lengths (every header, short and full blocks).
+    #[test]
+    fn fuzz_tiers_random_bytes() {
+        let mut s = 11u64;
+        for len in [0usize, 1, 4, 40, 300, 4100] {
+            for _ in 0..40 {
+                let data: Vec<u8> = (0..len).map(|_| lcg(&mut s) as u8).collect();
+                assert!(fuzz_tiers(&data), "len {len}");
             }
         }
     }

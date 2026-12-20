@@ -24,7 +24,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs examples/encx.rs \
-    && for t in annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers; do touch tests/fuzz/fuzz_targets/$t.rs; done
+    && for t in annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers; do touch tests/fuzz/fuzz_targets/$t.rs; done
 RUN --mount=type=secret,id=gh_token \
     git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
@@ -250,23 +250,24 @@ ENV CARGO_NET_OFFLINE=true
 # parameter sets and the first intra slices. hvcc: a split byte, a minimal hvcC record with one
 # SPS array, and one length-prefixed AUD sample. params: the SPS bytes with no start code or NAL
 # header. heic: the first 20 HEIC corpus files under 64 KiB, plus the `mini` box files (C71 and
-# both lightning_mini). Fuzz-grown files are added by fuzz.yml.
+# both lightning_mini). Fuzz-grown files are added by fuzz.yml. A corpus file missing from the
+# cache mount gives no seed rather than a failed build: the targets still run.
 FROM fuzz-tools AS fuzz
 COPY . .
 COPY --from=data /data.list /data.list
 COPY --from=heic-data /heic.list /heic.list
 RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
     --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
-    mkdir -p tests/fuzz/seeds/annexb tests/fuzz/seeds/probe tests/fuzz/seeds/decode tests/fuzz/seeds/hvcc tests/fuzz/seeds/params tests/fuzz/seeds/heic tests/fuzz/seeds/transform_tiers tests/fuzz/seeds/intra_tiers tests/fuzz/seeds/sao_tiers tests/fuzz/seeds/deblock_tiers \
+    mkdir -p tests/fuzz/seeds/annexb tests/fuzz/seeds/probe tests/fuzz/seeds/decode tests/fuzz/seeds/hvcc tests/fuzz/seeds/params tests/fuzz/seeds/heic tests/fuzz/seeds/transform_tiers tests/fuzz/seeds/intra_tiers tests/fuzz/seeds/sao_tiers tests/fuzz/seeds/deblock_tiers tests/fuzz/seeds/fdct_tiers tests/fuzz/seeds/satd_tiers tests/fuzz/seeds/quant_tiers \
     && printf '\000\000\000\001\100\001\014\001\377\377\001\140\000\000\003\000\220\000\000\003\000\000\003\000\135\254\131' > tests/fuzz/seeds/annexb/vps.bit \
     && printf '\000\000\000\001\102\001\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244' > tests/fuzz/seeds/annexb/sps.bit \
     && printf '\000\000\001\106\001\120' > tests/fuzz/seeds/annexb/aud.bit \
     && printf '\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244' > tests/fuzz/seeds/params/sps.bin \
     && printf '\064\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\377\001\041\000\001\000\030\102\001\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244\000\000\000\003\106\001\120' > tests/fuzz/seeds/hvcc/hvcc.bin \
     && head -n 20 /data.list | while IFS= read -r f; do \
-         n=${f#./}; head -c 65536 "/data/x/$n" > "tests/fuzz/seeds/annexb/$(echo "$n" | tr / _)"; \
+         n=${f#./}; [ ! -f "/data/x/$n" ] || head -c 65536 "/data/x/$n" > "tests/fuzz/seeds/annexb/$(echo "$n" | tr / _)"; \
        done \
-    && (cd /heic/x && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname "*mini*" -o -name C71.heic \) | sort; }) | while IFS= read -r f; do \
+    && (cd /heic/x 2> /dev/null && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname "*mini*" -o -name C71.heic \) | sort; } || true) | while IFS= read -r f; do \
          n=${f#./}; cp "/heic/x/$n" "tests/fuzz/seeds/heic/$(echo "$n" | tr / _)"; \
        done \
     && cp tests/fuzz/seeds/annexb/* tests/fuzz/seeds/probe/ \
@@ -278,7 +279,7 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
 FROM fuzz-tools AS fuzz-arm64
 COPY . .
 # `cargo fuzz build` takes one target.
-RUN for t in transform_tiers intra_tiers sao_tiers deblock_tiers; do \
+RUN for t in transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers; do \
       cargo +nightly fuzz build --fuzz-dir tests/fuzz $t || exit 1; \
     done
 
