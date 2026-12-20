@@ -8,7 +8,9 @@
 //! prints `<bytes> <psnr_y> <psnr_yuv> <j>` of its reconstruction (PSNR 10 log10(255^2 / MSE) per
 //! plane, 99.9999 for MSE 0; psnr_yuv weighs Y, Cb and Cr 6:1:1). J is the RD cost in integers,
 //! (SSE_Y + SSE_Cb + SSE_Cr) * 256 + lambda_q8 * 8 * bytes with lambda_q8 = round(256 * 0.57 *
-//! 2^((Q - 12) / 3)), 3706 at QP 26. Exit 2 on bad usage. Needs the feature `fuzzing`.
+//! 2^((Q - 12) / 3)), 3706 at QP 26. With the environment variable `ENCX_OUT` set to a path,
+//! `encx rd` also writes its stream there (Annex B). Exit 2 on bad usage. Needs the feature
+//! `fuzzing`.
 
 use hevc::{
     ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Speed, VideoTiming,
@@ -215,6 +217,10 @@ fn rd(args: impl Iterator<Item = String>) {
     set_qp(&mut enc, qp).unwrap();
     let cancel = AtomicBool::new(false);
     let out = encode_debug(&mut enc, &[frame(&img, 0)], &cancel).unwrap();
+    if let Ok(p) = std::env::var("ENCX_OUT") {
+        let units: Vec<&[u8]> = out.iter().map(|(u, _)| &u.data[..]).collect();
+        std::fs::write(p, annex_b(enc.hvcc(), &units)).unwrap();
+    }
     let bytes: usize = out.iter().map(|(u, _)| u.data.len()).sum();
     let mut sse_all = 0;
     let psnr: Vec<f64> = pics[0]

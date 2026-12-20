@@ -52,6 +52,19 @@ if [ "${1:-}" = enc ]; then
       done
     done
   done
+  # streams.sha256: per photo and speed, the sha256 of the stream of `hevc-encx rd` (this build,
+  # picture 0, QP 26, TH threads). enc-bench.yml (photo-streams) fails on any difference between
+  # x86_64 and arm64.
+  : > "$REP/streams.sha256"
+  for f in /photos/yuv/*.yuv; do
+    [ -f "$f" ] || continue
+    for s in slow default fast; do
+      rm -f /tmp/rd.265
+      ENCX_OUT=/tmp/rd.265 hevc-encx rd --threads "$TH" --speed $s --yuv "$f" > /dev/null \
+        && echo "$(basename "$f" .yuv) $s t$TH $(sha256sum < /tmp/rd.265 | cut -d" " -f1)" >> "$REP/streams.sha256" \
+        || bad=1
+    done
+  done
   med() { sort -g | awk '{ a[NR] = $1 } END { if (NR) print (NR % 2) ? a[(NR + 1) / 2] : (a[NR / 2] + a[NR / 2 + 1]) / 2 }'; }
   # sp <input|all> <build>: s/picture; ratio <input|all>; rd <input|all> <build> <column of encx rd>.
   sp() { awk -v n=$1 -v b=$2 '$3 == b && (n == "all" || $1 == n) { t[$2] += $4 } END { for (k in t) print t[k] }' $T | med; }

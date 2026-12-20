@@ -2,11 +2,11 @@
 # enc-photos.sh fetch <list> <dir>: download every photograph of <list> (enc-photos.txt) into
 # <dir>/png/ (3 tries for a failed download or a wrong sha256, then fail) and convert it with
 # ffmpeg to one 1920x1080 8-bit 4:2:0 picture, <dir>/yuv/<name without .png>.yuv: scaled to cover
-# 1920x1080 keeping the aspect ratio, then centre-cropped. Then the check below.
+# 1920x1080 keeping the aspect ratio, then centre-cropped. The swscale flags accurate_rnd, bitexact
+# and full_chroma_int make the picture the same on x86_64 and aarch64 (without them the SIMD paths
+# of libswscale round differently per architecture).
 # enc-photos.sh check <list> <dir>: every PNG matches its sha256, every picture has 1920*1080*3/2 =
-# 3110400 bytes (its sha256 is printed: the ffmpeg of x86_64 and of aarch64 convert a photo to
-# slightly different pictures, so compare bytes and PSNR within one bench cell, base against
-# this, not across architectures), and there is one picture per list
+# 3110400 bytes and matches the picture sha256 of its list line, and there is one picture per list
 # line; fails otherwise. Needs sh and coreutils.
 set -eu
 export LC_ALL=C
@@ -26,7 +26,7 @@ if [ "$mode" = fetch ]; then
       sleep 10
     done
     ffmpeg -nostdin -v error -y -i "$f" \
-      -vf 'scale=1920:1080:force_original_aspect_ratio=increase,crop=1920:1080' \
+      -vf 'scale=1920:1080:force_original_aspect_ratio=increase:flags=bicubic+accurate_rnd+bitexact+full_chroma_int,crop=1920:1080' \
       -pix_fmt yuv420p -frames:v 1 -f rawvideo "$dir/yuv/$(basename "$name" .png).yuv"
     echo "$name: $(stat -c %s "$f") bytes, converted"
   done
@@ -35,11 +35,13 @@ elif [ "$mode" != check ]; then
 fi
 lines | {
   n=0
-  while read -r kind sum url name _; do
+  while read -r kind sum url name ysum _; do
     f=$dir/png/$(basename "$name") y=$dir/yuv/$(basename "$name" .png).yuv
     echo "$sum  $f" | sha256sum -c --quiet - || { echo "$f: sha256 mismatch" >&2; exit 1; }
     [ "$(stat -c %s "$y")" = 3110400 ] || { echo "$y: not 3110400 bytes" >&2; exit 1; }
-    echo "$(basename "$y"): sha256 $(sha256sum "$y" | cut -d" " -f1)"
+    h=$(sha256sum "$y" | cut -d" " -f1)
+    [ "$h" = "$ysum" ] || { echo "$y: sha256 $h, want $ysum" >&2; exit 1; }
+    echo "$(basename "$y"): sha256 $h"
     n=$((n + 1))
   done
   got=$(find "$dir/yuv" -name '*.yuv' | wc -l)

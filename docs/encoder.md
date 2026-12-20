@@ -461,7 +461,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
   The worse of the two decides. Hosted runners vary in CPU model and the time per picture moves
   by up to 1.6 times with it, so a run on another model is reported but does not judge the
   targets. A/B ratios may come from any cell.
-- **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
+- **Bench job** (`enc-bench.yml`, dispatch, push to `main`, and pull requests that change `src/`,
+  `examples/encx.rs`, the bench scripts, the photo list, `Cargo.*` or the CI image): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
   CPU model is recorded. Inputs: `mix` (8 synthetic 8-bit 1080p pictures) and the three
@@ -474,11 +475,22 @@ and by browsers. These hold from task E4 and are tested in this crate:
   bytes over the inputs. Column J change: the change of J = SSE * 256 + lambda_q8 * 8 * bytes
   (SSE of Y, Cb and Cr, QP 26), head vs base, summed in row `all`; column BD-rate: the
   Bjontegaard rate of head vs base, bytes at equal PSNR-YUV from `encx rd --qp` at QP 22, 27, 32
-  and 37 (cubic fit of log bytes), and in row `all` the mean over the inputs. The ffmpeg of
-  x86_64 and of aarch64 convert a photograph to slightly
-  different pictures, so the photo rows compare base and head within one cell, not across
-  architectures. A change of the encoder's decisions is judged on all inputs, not on `mix`
-  alone. No gate.
+  and 37 (cubic fit of log bytes), and in row `all` the mean over the inputs. A change of the
+  encoder's decisions is judged on all inputs, not on `mix` alone. No gate on speed or bytes.
+  Check `photo-streams`: each cell writes the sha256 of the `encx rd` stream of every photograph
+  at `slow`, `default` and `fast` (`ENCX_OUT`), and the job fails on any difference between
+  x86_64 and arm64 at 1 or 4 threads; it runs on such pull requests, so it catches an
+  architecture-dependent change before the merge.
+- **Photo pictures equal on both architectures (2026-12-20).** `enc-photos.sh` scales with the
+  swscale flags `bicubic+accurate_rnd+bitexact+full_chroma_int`; without them the x86_64 and
+  aarch64 builds of libswscale gave different pictures (the encoder gives the same bytes on equal
+  input). `enc-photos.txt` holds the sha256 of each picture and every bench build checks it. The
+  new pictures equal the earlier aarch64 ones, so the arm64 photo baselines stay and the x86_64
+  photo baselines move to the arm64 values. Bytes of picture 0 at `Default`, QP 26, x86_64 before
+  -> after: white car 71068 -> 70983, carnivorous plant 202676 -> 202447, church 207325 ->
+  207347; `mix` unchanged (625178). x86_64 photo rows (bytes, PSNR, BD-rate, trial counts) from
+  before this change are not comparable with later ones; photo rows are now comparable across
+  architectures.
 - **Profile job** (`enc-profile.yml`, dispatch only, one job each on `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 thread; not a check): `tests/parity/enc-profile.sh` times `encx bench
   --speed default` and `--speed fast` on 2 pictures, runs callgrind on 1 picture of each (AVX2
