@@ -41,7 +41,7 @@ fn sub_block(
     (xs, ys): (usize, usize),
 ) -> Result<[i32; 16]> {
     let mut blk = [0; 16]; // yP * 4 + xP
-    for (yp, row) in blk.chunks_exact_mut(4).enumerate() {
+    for (yp, row) in blk.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let start = (((ys << 2) + yp) << log2) + (xs << 2);
         let src = coeffs.get(start..start + 4).ok_or(BAD)?;
         for (d, &c) in row.iter_mut().zip(src) {
@@ -125,7 +125,7 @@ pub(crate) fn residual_coding<B: Bins>(
     // The non-zero sub-blocks, bit yS * 8 + xS: chunk k is row k >> (log2 - 2) of the block,
     // columns 4 * xS to 4 * xS + 3 with xS = k % sb_dim.
     let mut nz = 0u64;
-    for (k, row) in coeffs.chunks_exact(4).enumerate() {
+    for (k, row) in coeffs.as_chunks::<4>().0.iter().enumerate() {
         let max = row.iter().fold(0, |m, c| c.unsigned_abs().max(m));
         if max > 32768 {
             return Err(BAD);
