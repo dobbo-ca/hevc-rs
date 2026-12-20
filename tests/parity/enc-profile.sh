@@ -27,6 +27,9 @@ top() {
   for inc in no yes; do
     [ $inc = no ] && k=self || k=inclusive
     echo "#### $2: callgrind, $k cost, $3"; echo
+    # callgrind on aarch64 loses track of calls and returns, so inclusive costs (and recursion
+    # cycles, the '2 names) are wrong there; self costs hold.
+    [ $inc = yes ] && [ $ARCH = aarch64 ] && echo 'Not reliable on aarch64: use self cost.' && echo
     echo '```'
     callgrind_annotate --inclusive=$inc "$1" 2> /dev/null | grep -E '^ *[0-9][0-9,]* ' \
       | head -n 41 | cut -c1-200
