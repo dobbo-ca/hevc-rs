@@ -850,7 +850,10 @@ Global rules for every task:
     the MPMs appended to the luma shortlist. The ignored unit test `trial_counts` prints them per
     speed as two tables, for each of the 8 pictures of `encx bench` or of the raw 8-bit 4:2:0
     1920x1080 file that `HEVC_TALLY_YUV` names, and their sum (the profile job, section 11). In
-    the first table: the predictions from cached reference samples, and their checks.
+    the first table: the RDOQ-light runs that changed the levels and their share of the runs
+    (counted in the search: at `Slow` over every candidate, also those that lose; at `Default`
+    and `Fast` in the second coding of the chosen CU, which a CU split can still beat), and the
+    predictions from cached reference samples, and their checks.
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at
