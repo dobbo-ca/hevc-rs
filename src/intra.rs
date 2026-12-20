@@ -33,6 +33,74 @@ pub(crate) struct Scratch {
     out: Pred,
 }
 
+impl Scratch {
+    /// The block of the last prediction, rows 32 samples apart.
+    pub(crate) fn out_flat(&self) -> &[u16] {
+        self.out.as_flattened()
+    }
+}
+
+/// The unfiltered reference samples of blocks that the encoder's search predicts more than
+/// once (once per mode tried), for [`predict_cached`]. 4 slots: the luma CU, the luma NxN PB,
+/// Cb and Cr. A slot is armed with a block only where the caller makes sure that no sample of
+/// the block's reference line changes until it clears the slot; its samples are gathered at the
+/// first prediction of the block and copied at the next ones.
+pub(crate) struct RefCache {
+    slots: [CacheSlot; 4],
+    /// Predictions with the samples of a slot, that filled a slot, of a block not armed, and
+    /// slot samples checked against a fresh gather (test builds).
+    #[cfg(test)]
+    pub(crate) stats: [u64; 4],
+}
+
+struct CacheSlot {
+    /// (c, x, y, log2) of the block, while armed.
+    key: Option<(usize, usize, usize, u32)>,
+    /// `refs` holds the block's samples.
+    filled: bool,
+    refs: Refs,
+}
+
+impl Default for RefCache {
+    fn default() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| CacheSlot {
+                key: None,
+                filled: false,
+                refs: Refs {
+                    r: [0; MAX_REF],
+                    n: 0,
+                },
+            }),
+            #[cfg(test)]
+            stats: [0; 4],
+        }
+    }
+}
+
+impl RefCache {
+    /// Arms slot `slot` (0 to 3) with the block of `log2` at (x, y) of component `c`, empty.
+    pub(crate) fn arm(&mut self, slot: usize, c: usize, x: usize, y: usize, log2: u32) {
+        if let Some(e) = self.slots.get_mut(slot) {
+            (e.key, e.filled) = (Some((c, x, y, log2)), false);
+        }
+    }
+
+    /// Clears slot `slot`.
+    pub(crate) fn disarm(&mut self, slot: usize) {
+        if let Some(e) = self.slots.get_mut(slot) {
+            e.key = None;
+        }
+    }
+
+    /// Clears every slot.
+    pub(crate) fn clear(&mut self) {
+        for e in &mut self.slots {
+            e.key = None;
+        }
+    }
+}
+
 /// intraPredAngle (Table 8-5) for predModeIntra 2..=34, index = mode - 2.
 const INTRA_PRED_ANGLE: [i32; 33] = [
     32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26, -32, -26, -21, -17, -13, -9,
@@ -75,7 +143,8 @@ impl Refs {
 /// 8.4.4.2: predicts the `1 << log2_size` square block at (x0, y0) of component `c_idx` and
 /// writes it into the frame. `mode` is IntraPredModeY or IntraPredModeC.
 ///
-/// `ENC` is true for the encoder's calls and false for the decoder's: each caller gets its own
+/// `ENC` is false for the decoder's calls and true for the tests' (the encoder calls
+/// `predict_cached`, which gathers with `gather::<true>`): each caller gets its own
 /// instance of `predict`, `predict_in`, `gather` and `frame::Avail::at`, so every function of
 /// the decoder's instance has one caller and is inlined as when the decoder was the only caller
 /// (docs/encoder.md section 11).
@@ -160,6 +229,117 @@ fn predict_in<const ENC: bool>(
         frame
             .row_mut(c_idx, x0, y0 + y, n)?
             .copy_from_slice(row.get(..n).ok_or_else(bad)?);
+    }
+    Ok(())
+}
+
+/// `predict::<true>` for the encoder's search, with the reference samples of the blocks armed
+/// in `cache` gathered once. With `write` false the frame is not written: the prediction is
+/// only in `s` ([`Scratch::out_flat`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn predict_cached(
+    s: &mut Scratch,
+    frame: &mut Frame,
+    act: &Active,
+    cache: &mut RefCache,
+    c_idx: usize,
+    x0: usize,
+    y0: usize,
+    log2_size: u32,
+    mode: u32,
+    write: bool,
+) -> Result<()> {
+    predict_cached_in(
+        simd::tier(),
+        s,
+        frame,
+        act,
+        cache,
+        c_idx,
+        x0,
+        y0,
+        log2_size,
+        mode,
+        write,
+    )
+}
+
+/// `predict_cached` on an explicit tier.
+#[allow(clippy::too_many_arguments)]
+fn predict_cached_in(
+    tier: Tier,
+    s: &mut Scratch,
+    frame: &mut Frame,
+    act: &Active,
+    cache: &mut RefCache,
+    c_idx: usize,
+    x0: usize,
+    y0: usize,
+    log2_size: u32,
+    mode: u32,
+    write: bool,
+) -> Result<()> {
+    if !(2..=5).contains(&log2_size) || mode > 34 || c_idx >= frame.num_planes() {
+        return Err(Error::InvalidData("bad intra prediction parameters"));
+    }
+    let n = 1usize << log2_size;
+    // The whole block must lie inside the plane (checked via its last row).
+    frame.row_mut(c_idx, x0, y0.checked_add(n - 1).ok_or_else(bad)?, n)?;
+
+    let (bit_depth, sub) = if c_idx == 0 {
+        (act.sps.bit_depth_luma, 1)
+    } else {
+        (act.sps.bit_depth_chroma, 2) // SubWidthC = SubHeightC = 2 for 4:2:0
+    };
+    let key = Some((c_idx, x0, y0, log2_size));
+    // `compute_into` filters the samples in place: each prediction takes a copy.
+    let mut p = match cache.slots.iter_mut().find(|e| e.key == key) {
+        Some(e) if e.filled => {
+            #[cfg(test)]
+            {
+                cache.stats[0] += 1;
+                let mut fresh = Refs { r: [0; MAX_REF], n };
+                gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut fresh)?;
+                let len = 4 * n + 1;
+                assert_eq!(
+                    fresh.r[..len],
+                    e.refs.r[..len],
+                    "reference samples of {key:?} changed while cached"
+                );
+                cache.stats[3] += 1;
+            }
+            e.refs.clone()
+        }
+        slot => {
+            let mut p = Refs { r: [0; MAX_REF], n };
+            gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
+            #[cfg(test)]
+            {
+                cache.stats[if slot.is_some() { 1 } else { 2 }] += 1;
+            }
+            if let Some(e) = slot {
+                (e.refs, e.filled) = (p.clone(), true);
+            }
+            p
+        }
+    };
+
+    let strong = act.sps.strong_intra_smoothing_enabled;
+    compute_into(
+        tier,
+        s,
+        &mut p,
+        mode,
+        log2_size,
+        c_idx == 0,
+        strong,
+        bit_depth,
+    )?;
+    if write {
+        for (y, row) in s.out.iter().take(n).enumerate() {
+            let dst = frame.row_mut(c_idx, x0, y0 + y, n)?;
+            copy_row(dst, row.get(..n).ok_or_else(bad)?);
+        }
     }
     Ok(())
 }
@@ -1179,5 +1359,101 @@ mod tests {
             l.release(f.charged);
             l.release(act.charged);
         }
+    }
+
+    /// `predict_cached`, armed (a miss, then hits) and not, writing the frame and not, gives the
+    /// samples of `predict::<true>` on every tier: random planes, every component, size and
+    /// mode, at random aligned blocks.
+    #[test]
+    fn cached_matches_predict() {
+        for t in simd::available() {
+            let (act, mut f) = setup();
+            let mut rng = Rng(4242);
+            for c in 0..3 {
+                let w = if c == 0 { 64 } else { 32 };
+                for y in 0..w {
+                    for x in 0..w {
+                        f.set_sample(c, x, y, (rng.next_u64() & 0xff) as u16)
+                            .unwrap();
+                    }
+                }
+            }
+            let mut cache = RefCache::default();
+            for c in 0..3 {
+                let w = if c == 0 { 64 } else { 32 };
+                for log2 in 2..=5u32 {
+                    let n = 1usize << log2;
+                    for _ in 0..3 {
+                        let (x0, y0) = (rng.below(w / n) * n, rng.below(w / n) * n);
+                        cached_block(t, &act, &mut f, &mut cache, (c, x0, y0, log2));
+                    }
+                }
+            }
+            let [hit, miss, uncached, checked] = cache.stats;
+            assert!(hit > 0 && miss > 0 && uncached > 0 && hit == checked);
+        }
+    }
+
+    /// Every mode of the block `b` = (c, x0, y0, log2) by `predict_cached_in` on tier `t`
+    /// against `predict_in::<true>`: armed (a miss, then hits) and not, writing the frame and
+    /// not.
+    fn cached_block(
+        t: Tier,
+        act: &Active,
+        f: &mut Frame,
+        cache: &mut RefCache,
+        b: (usize, usize, usize, u32),
+    ) {
+        let (c, x0, y0, log2) = b;
+        let n = 1usize << log2;
+        let (mut s, mut s2) = (Scratch::default(), Scratch::default());
+        for arm in [true, false] {
+            for write in [false, true] {
+                if arm {
+                    cache.arm(0, c, x0, y0, log2);
+                }
+                for mode in 0..=34 {
+                    predict_in::<true>(t, &mut s2, f, act, c, x0, y0, log2, mode)
+                        .unwrap();
+                    let want = block(f, c, x0, y0, n);
+                    // The block is not among its own reference samples. Zeroed, it shows
+                    // whether the prediction wrote it.
+                    for y in y0..y0 + n {
+                        f.row_mut(c, x0, y, n).unwrap().fill(0);
+                    }
+                    predict_cached_in(t, &mut s, f, act, cache, c, x0, y0, log2, mode, write)
+                        .unwrap();
+                    let got = if write {
+                        block(f, c, x0, y0, n)
+                    } else {
+                        (0..n * n).map(|i| s.out[i / n][i % n]).collect()
+                    };
+                    assert!(got == want, "{t:?} {b:?} {mode} {arm} {write}");
+                }
+                cache.clear();
+            }
+        }
+    }
+
+    /// The samples of the n x n block at (x0, y0) of component `c`, in raster order.
+    fn block(f: &Frame, c: usize, x0: usize, y0: usize, n: usize) -> Vec<u16> {
+        let at = |i: usize| f.sample(c, x0 + i % n, y0 + i / n).unwrap();
+        (0..n * n).map(at).collect()
+    }
+
+    /// The check of test builds catches a reference sample that changes while cached.
+    #[test]
+    #[should_panic(expected = "changed while cached")]
+    fn cache_check_catches_a_changed_sample() {
+        let (act, mut f) = setup();
+        let (mut s, mut cache) = (Scratch::default(), RefCache::default());
+        cache.arm(0, 0, 16, 16, 2);
+        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true)
+            .unwrap();
+        // p[-1][1], in the left reference column.
+        let v = f.sample(0, 15, 17).unwrap();
+        f.set_sample(0, 15, 17, v ^ 1).unwrap();
+        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true)
+            .unwrap();
     }
 }

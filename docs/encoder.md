@@ -481,8 +481,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
   headed by the architecture, with the callers of memset and memcpy. It does the same on the
   photographs of the encoder bench (the `photos` stage, checked in every build): the time of 1
   picture of each, and one callgrind run over the three. Then the trial counts of the search
-  from the `trial_counts` unit test (section 12), on synthetic picture 0 and on the photographs.
-  The callgrind files are in the artifacts `enc-profile-x86` and `enc-profile-arm64`.
+  from the `trial_counts` unit test (section 12), on the 8 `mix` pictures and on the
+  photographs; a failed check of that test build fails the job. The callgrind files are in the
+  artifacts `enc-profile-x86` and `enc-profile-arm64`.
 - **SIMD.** The forward transform (`fdct::forward`, AVX2 `madd_epi16` and NEON `vmlal_n_s16`
   matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
@@ -496,6 +497,11 @@ and by browsers. These hold from task E4 and are tested in this crate:
   unit at trafoDepth 0 (`Default`, `Fast`), NxN PB and chroma mode come back from a kept copy,
   the rest from the result already computed; test builds try them again and compare. The CU's J
   before the `Winner` pass and the chroma J of a single candidate are computed only where read.
+- **Reference samples.** Those of a CU's luma, Cb and Cr blocks (CUs up to 32x32) and of an NxN
+  PB are gathered once per search of the CU or PB, which writes samples only inside the CU or
+  PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and
+  compare. The SATD of a single block is taken from the scratch prediction without writing the
+  frame.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
@@ -832,8 +838,9 @@ Global rules for every task:
     J they compete with, after each PB, child or quadrant (the reach of a branch and bound); the
     2Nx2N CUs whose mode, chosen at trafoDepth 0, has cbf_luma 0 there; and the trials and wins of
     the MPMs appended to the luma shortlist. The ignored unit test `trial_counts` prints them per
-    speed as two tables, for picture 0 of `encx bench`, or for each picture of the raw 8-bit
-    4:2:0 1920x1080 file that `HEVC_TALLY_YUV` names and their sum (the profile job, section 11).
+    speed as two tables, for each of the 8 pictures of `encx bench` or of the raw 8-bit 4:2:0
+    1920x1080 file that `HEVC_TALLY_YUV` names, and their sum (the profile job, section 11). In
+    the first table: the predictions from cached reference samples, and their checks.
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at
