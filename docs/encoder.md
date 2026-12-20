@@ -455,6 +455,11 @@ and by browsers. These hold from task E4 and are tested in this crate:
   E13 (WPP). Derivation: the final target above, 10 min at 1 thread and 3 min at 4 threads per
   minute of 1080p30 (1800 pictures), is 0.33 s and 0.10 s per picture on average, and an intra
   picture may cost about 3 times the average.
+- **Reference cells (2026-12-19).** The targets are judged on the photographs of the bench job
+  at 1 thread, on two reference CPUs: Intel Xeon 6975P-C (x86_64) and Arm Neoverse-N2 (aarch64).
+  The worse of the two decides. Hosted runners vary in CPU model and the time per picture moves
+  by up to 1.6 times with it, so a run on another model is reported but does not judge the
+  targets. A/B ratios may come from any cell.
 - **Bench job** (`enc-bench.yml`, dispatch and push to `main`): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
@@ -502,6 +507,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and
   compare. The SATD of a single block is taken from the scratch prediction without writing the
   frame.
+- **Residual walk.** `residual_coding` finds the last position and the empty sub-blocks from
+  a mask of the non-zero sub-blocks built in the range check, gathers each coded sub-block
+  once (rows of 4, then a const 4x4 scan table) and skips empty ones without a gather. Bins
+  and rate are those of the old walk; a unit test compares the two on every size and scan.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
