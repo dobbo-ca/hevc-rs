@@ -47,8 +47,12 @@ jobs:
           # The tier targets of the list also run on aarch64 (job fuzz-arm64).
           arm=$(for t in $list; do case $t in *_tiers) printf '%s ' $t ;; esac; done)
           echo "arm64=[$(echo $arm | sed 's/[a-z_][a-z_]*/"&"/g; s/" "/","/g')]" >> "$GITHUB_OUTPUT"
+  # The public corpus, fetched once per corpus version into the Actions cache (corpus.yml): the
+  # image build cuts the corpus seeds from it.
+  corpus:
+    uses: ./.github/workflows/corpus.yml
   fuzz:
-    needs: plan
+    needs: [plan, corpus]
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     strategy:
@@ -78,6 +82,11 @@ jobs:
           if [ "$REQ" = true ] && [ $ok = 0 ]; then echo "require_avx512: this host has no AVX-512" >&2; exit 1; fi
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/parity-corpus
+          key: ${{ needs.corpus.outputs.key }}
+          fail-on-cache-miss: true
       - id: app
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
         with:
@@ -97,6 +106,7 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: fuzz
+          build-contexts: corpus=${{ runner.temp }}/parity-corpus
           load: true
           push: false
           tags: hevc-fuzz:local
@@ -217,7 +227,7 @@ jobs:
   # A failed or cancelled scheduled run opens the issue "Scheduled fuzz run failed" (label
   # scheduled-failure), or adds a comment to it while it is open. A green run does nothing.
   alert:
-    needs: [plan, fuzz, fuzz-arm64]
+    needs: [plan, corpus, fuzz, fuzz-arm64]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && (github.event_name == 'schedule' || inputs.alert)
     runs-on: ubuntu-latest
     permissions:

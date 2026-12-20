@@ -1,6 +1,6 @@
 # The public HEVC conformance streams of the parity gates (docs/design.md, "Oracles and parity").
-# fetch.sh downloads each [[file]] once into the BuildKit cache mount id=hevc-rs-data, checks size
-# and sha256, and extracts the bitstream files (*.bit *.bin *.hevc *.265, any depth, any case) into
+# fetch.sh (run by .github/workflows/corpus.yml, once per corpus version) downloads each [[file]],
+# checks size and sha256, and extracts the bitstream files (*.bit *.bin *.hevc *.265, any depth, any case) into
 # <dir>/x/<path without .zip>/. sha256 = "TODO" is accepted: fetch.sh prints the computed sum, to be
 # pinned here afterwards.
 

@@ -28,9 +28,9 @@ of an SPS and an AUD, plus the first 64 KiB of the first 20 conformance streams.
 `transform_tiers`, `intra_tiers`, `sao_tiers`, `deblock_tiers`, `fdct_tiers`, `satd_tiers` and `quant_tiers` have no seeds: their seed directories start empty. The workflow adds the files of `tests/data/fuzz-grown` and keeps each target's corpus between runs.
 
 The corpus seeds (20 per Annex B target; up to 20 small HEIC files plus the `mini` files for
-`heic`) are cut in the `data` and `heic-data` stages from the downloaded corpora and kept in those
-layers, so a job that restores the layers from the Actions cache gets the same seeds without
-downloading. A missing corpus file fails the build. The build log prints one line per target,
+`heic`) are cut in the `data` and `heic-data` stages from the `corpus` build context (the corpora that
+`.github/workflows/corpus.yml` keeps in the Actions cache) and kept in those layers. A missing
+corpus file fails the build. The build log prints one line per target,
 `corpus seeds <target>: N`, for `annexb`, `probe`, `decode` and `heic`.
 
 A scheduled run with a failed or cancelled job opens the issue "Scheduled fuzz run failed"

@@ -6,8 +6,8 @@
 # selected by `include` minus `exclude` and named *.heic, *.heif or *.hif (any case) are in x/. A
 # source whose stamp <dir>/<name>.ok matches
 # (commit, lfs, include, exclude) is not fetched again, so a second run is a no-op.
-# Run it inside a BuildKit cache mount, id=hevc-rs-heic-data, sharing=locked. Needs git, and git-lfs
-# for the LFS sources. The sources are fetched one after the other with a pause and a retry with
+# Run on the runner by .github/workflows/corpus.yml, which keeps <dir>/x in the Actions cache.
+# Needs git, and git-lfs for the LFS sources. The sources are fetched one after the other with a pause and a retry with
 # backoff, so a run does not hit a rate limit of GitHub.
 set -eu
 [ $# -eq 2 ] || { echo "usage: heic-fetch.sh <corpus.toml> <dir>" >&2; exit 2; }
