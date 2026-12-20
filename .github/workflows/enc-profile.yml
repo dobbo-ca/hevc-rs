@@ -9,8 +9,10 @@ concurrency:
   cancel-in-progress: false
 jobs:
   # Not a check, no gate: where the encoder spends its time (callgrind on examples/encx.rs at the
-  # speeds default and fast) and how many trials each block gets in the search (the ignored unit
-  # test trial_counts), as the job summary; the callgrind files are in the artifact.
+  # speeds default and fast, on synthetic pictures and the photographs of
+  # tests/parity/enc-photos.txt, fetched in the image build and kept in its layer cache as in
+  # enc-bench) and how many trials each block gets in the search (the ignored unit test
+  # trial_counts), as the job summary; the callgrind files are in the artifact.
   enc-profile:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
