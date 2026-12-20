@@ -85,3 +85,24 @@ path = "fuzz_targets/deblock_tiers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fdct_tiers"
+path = "fuzz_targets/fdct_tiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "satd_tiers"
+path = "fuzz_targets/satd_tiers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "quant_tiers"
+path = "fuzz_targets/quant_tiers.rs"
+test = false
+doc = false
+bench = false

@@ -220,4 +220,6 @@ coefficients within +-2^16 and over all of i32; 1024-entry buffers) and
 sizes, bit depths 8 and 10, random samples, max against 0 and 0 against max, +-max Hadamard basis
 patterns, the block at an offset in a plane with a wider stride that ends with the block, and a
 plane one sample short). The stream hash of
-`tests/encode.rs` runs on the default tier and with `HEVC_SIMD=scalar`.
+`tests/encode.rs` runs on the default tier and with `HEVC_SIMD=scalar`. Each module also has
+`fuzz_tiers_random_bytes`. Fuzz targets `fdct_tiers` (`__fuzz_fdct::tiers`), `satd_tiers`
+(`__fuzz_satd::tiers`) and `quant_tiers` (`__fuzz_quant::tiers`).

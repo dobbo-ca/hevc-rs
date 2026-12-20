@@ -429,6 +429,36 @@ pub mod __fuzz_deblock {
     }
 }
 
+/// Cross-tier fuzz entry for the encoder's forward transform. Not public API.
+#[doc(hidden)]
+pub mod __fuzz_fdct {
+    /// Builds one residual block (DCT 4 to 32 or DST 4, bit depth 8 to 10) from `data`, runs
+    /// every SIMD tier of this CPU and returns whether all equal the scalar tier.
+    pub fn tiers(data: &[u8]) -> bool {
+        crate::enc::fdct::fuzz_tiers(data)
+    }
+}
+
+/// Cross-tier fuzz entry for the encoder's pixel SATD. Not public API.
+#[doc(hidden)]
+pub mod __fuzz_satd {
+    /// Builds an original block and a prediction plane (4x4 to 32x32, bit depth 8 to 10) from
+    /// `data`, runs every SIMD tier of this CPU and returns whether all equal the scalar SATD.
+    pub fn tiers(data: &[u8]) -> bool {
+        crate::enc::rdo::fuzz_tiers(data)
+    }
+}
+
+/// Cross-tier fuzz entry for the encoder's dead-zone quantizer. Not public API.
+#[doc(hidden)]
+pub mod __fuzz_quant {
+    /// Builds one coefficient block (4x4 to 32x32, bit depth 8 to 10, qP 0 to 99) from `data`,
+    /// runs every SIMD tier of this CPU and returns whether all give the scalar levels and flag.
+    pub fn tiers(data: &[u8]) -> bool {
+        crate::enc::quant::fuzz_tiers(data)
+    }
+}
+
 /// Test access to the encoder's reconstruction; not part of the API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

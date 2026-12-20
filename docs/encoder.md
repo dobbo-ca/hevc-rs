@@ -427,7 +427,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
   at 1 thread (E4); cancel per CTU returns `Cancelled`.
 - **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
-  (round trip and no panic); one differential target per new SIMD kernel (tier against scalar).
+  (round trip and no panic); one differential target per new SIMD kernel (tier against scalar):
+  `fdct_tiers`, `satd_tiers` and `quant_tiers`.
 
 ## 10. Quality gate
 

@@ -203,6 +203,45 @@ fn satd_px_in(
     }
 }
 
+/// Builds an original block and a prediction plane from fuzz bytes (header: size, bit depth 8
+/// to 10, stride padding and an extremes flag, offset of the block; then 2 bytes per sample, or
+/// one bit each to 0 or max with the extremes flag; the plane ends with the block) and checks
+/// that every tier with a kernel gives [`satd`] of the differences, and the scalar tier None.
+pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
+    let h = |i: usize| data.get(i).copied().unwrap_or(0);
+    let log2 = 2 + u32::from(h(0) % 4);
+    let max = (1u32 << (8 + u32::from(h(1) % 3))) - 1;
+    let n = 1usize << log2;
+    let stride = n + usize::from(h(2) % 8);
+    let at = usize::from(h(3) % 16);
+    let extremes = h(2) & 0x80 != 0;
+    let rest = data.get(4..).unwrap_or_default();
+    let mut samples = rest
+        .chunks(if extremes { 1 } else { 2 })
+        .map(|c| {
+            let v = c.iter().rev().fold(0u32, |v, &x| (v << 8) | u32::from(x));
+            let v = if extremes { (v & 1) * max } else { v };
+            (v % (max + 1)) as u16
+        })
+        .chain(std::iter::repeat(0));
+    let orig: Vec<u16> = samples.by_ref().take(n * n).collect();
+    let plane: Vec<u16> = samples.take(at + (n - 1) * stride + n).collect();
+    let rows = plane.get(at..).unwrap_or_default().chunks(stride);
+    let pred = rows.flat_map(|r| r.iter().take(n));
+    let diff: Vec<i32> = orig
+        .iter()
+        .zip(pred)
+        .map(|(&a, &b)| i32::from(a) - i32::from(b))
+        .collect();
+    let Ok(want) = satd(&diff, log2) else {
+        return false;
+    };
+    simd::available().into_iter().all(|t| {
+        let got = satd_px_in(t, &orig, &plane, at, stride, log2);
+        got == (t != Tier::Scalar).then_some(want)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,5 +412,24 @@ mod tests {
         assert_eq!(rd_cost(1000, 3706, 512), 1000 + 3706 * 2);
         assert_eq!(rd_cost(1, u64::MAX, u64::MAX), 1 + (u64::MAX >> 8));
         assert_eq!(rd_cost(u64::MAX, u64::MAX, u64::MAX), u64::MAX);
+    }
+
+    /// [`fuzz_tiers`] on random bytes of several lengths (every header, short and full blocks).
+    #[test]
+    fn fuzz_tiers_random_bytes() {
+        let mut s = 11u64;
+        for len in [0usize, 1, 4, 40, 300, 4800] {
+            for _ in 0..40 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        s = s
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        (s >> 33) as u8
+                    })
+                    .collect();
+                assert!(fuzz_tiers(&data), "len {len}");
+            }
+        }
     }
 }

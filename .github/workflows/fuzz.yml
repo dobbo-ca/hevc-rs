@@ -34,7 +34,7 @@ jobs:
         run: |
           case "$MAXT" in *[!0-9]*|'') echo "max_total_time must be a number" >&2; exit 1 ;; esac
           [ "$MAXT" -le 3000 ] || { echo "max_total_time over 3000 s would pass the job timeout" >&2; exit 1; }
-          all="annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers"
+          all="annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers"
           case "$ONLY" in
             '') list=$all ;;
             *) case " $all " in *" $ONLY "*) list=$ONLY ;; *) echo "unknown target $ONLY" >&2; exit 1 ;; esac ;;
@@ -134,7 +134,7 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
-  # The NEON kernels: the four tier targets built and run natively on an arm64 runner (default
+  # The NEON kernels: the tier targets built and run natively on an arm64 runner (default
   # sanitizer), so every NEON tier is compared with scalar.
   # It starts after the x86_64 job, so there are never more than two fuzz jobs at a time.
   fuzz-arm64:
