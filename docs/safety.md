@@ -187,30 +187,37 @@ kernel; a partial one (the right or bottom end of a plane) and everything on `Ti
 - Tests: `deblock::tests::tiers_match_scalar` (whole pictures: random bS, QpY, two slices with
   random beta/tC offsets, PCM/bypass cells, bit depths 8, 9, 10 and 12, sizes with partial
   batches) and `fuzz_tiers_random_bytes`. Fuzz target `deblock_tiers` (`__fuzz_deblock::tiers`).
-## SIMD: encoder (`src/enc/fdct.rs`, `src/enc/rdo.rs`, `src/enc/{x86,arm}.rs`)
+## SIMD: encoder (`src/enc/fdct.rs`, `src/enc/rdo.rs`, `src/enc/quant.rs`, `src/enc/{x86,arm}.rs`)
 
-Two kernel families of the encoder. Scalar is the oracle and the `Scalar` tier; `HEVC_SIMD=scalar`
+Three kernel families of the encoder. Scalar is the oracle and the `Scalar` tier; `HEVC_SIMD=scalar`
 runs it. Avx512 runs the AVX2 kernels.
 
 | Kernel | Does | Exactness |
 |---|---|---|
 | `forward` | the forward transform of `fdct::forward` (DCT 4 to 32, DST 4): both stages as the plain matrix product, AVX2 `madd_epi16` on pairs of inputs, NEON `vmlal_n_s16` | the residuals (at most 10 bits) and the stage 1 outputs (at most `2^15 - 2^(15 - B)`, 32736 at 10 bits, `fdct.rs` module docs) fit i16, the sums fit i32, and the rounding is the same add and arithmetic shift; within that range the matrix product is the butterflies' integers |
 | `satd` | the SATD of `rdo::satd` straight from the source and the predicted samples (`rdo::satd_px`): Hadamard 8x8 tiles (two per 256-bit vector on AVX2) or the 4x4 tile | the samples are at most 10 bits, so every Hadamard level but the last stays at or below 32 * 1023 = 32736 in i16; the last is summed as `|a + b| + |a - b| = 2 * max(|a|, |b|)`, and the order of the levels does not change the sum |
+| `quantize` | the dead-zone levels and the coded block flag of `quant::quantize`: `(abs(c) * scale + offset) >> qbits` in unsigned 64-bit lanes (AVX2 `mul_epu32` on the even then the odd coefficients, NEON `vmlal_n_u32` / `vmlal_high_n_u32`), the cap to 32767 / 32768 and the sign in 32-bit lanes | `abs(c) <= 2^31` (i32::MIN included), scale < 2^15 and qbits 14 to 35, so the sum stays below 2^47 and is not negative: the logical shift is the scalar arithmetic one; the level is cut to 32768 in 64 bits (AVX2 `cmpgt_epi64`, NEON saturating narrow) before it is narrowed, then to 32767 where c >= 0; the sign is restored by `sign_epi32` / `(l ^ m) - m`, and c = 0 has level 0 |
 
-`unsafe` blocks: four, the calls of the kernels in `fdct::forward_simd` and `rdo::satd_px_in`
-(`#[allow(unsafe_code)]` on those two fns). Invariant: the CPU has AVX2 / NEON; checked by
-`is_x86_feature_detected!("avx2")` / `is_aarch64_feature_detected!("neon")` in the match guard
-right before the call, so a tier the CPU lacks falls back to scalar. The kernels contain no
-`unsafe`: arrays come from slices with `as_chunks` and `first_chunk`, loads and stores are the
-shared helpers of `src/simd/{x86,arm}.rs`. `forward_in` validates the size, the bit depth and the
-buffer lengths before the call; `satd_px_in` cuts the block out of the plane with checked
-arithmetic and returns None (the caller runs `diff` and `satd`) when it is not there.
+`unsafe` blocks: six, the calls of the kernels in `fdct::forward_simd`, `rdo::satd_px_in` and
+`quant::quantize_simd` (`#[allow(unsafe_code)]` on those three fns). Invariant: the CPU has
+AVX2 / NEON; checked by `is_x86_feature_detected!("avx2")` / `is_aarch64_feature_detected!("neon")`
+in the match guard right before the call, so a tier the CPU lacks falls back to scalar. The
+kernels contain no `unsafe`: arrays come from slices with `as_chunks` and `first_chunk`, loads and
+stores are the shared helpers of `src/simd/{x86,arm}.rs`. `forward_in` validates the size, the
+bit depth and the buffer lengths before the call, `quantize_in` the qP, the size, the bit depth
+and the buffer length; `satd_px_in` cuts the block out of the plane with checked arithmetic and
+returns None (the caller runs `diff` and `satd`) when it is not there.
 
 Tests: `fdct::tests::tiers_match_scalar` (every tier against the matrix product: all sizes and
 the DST, bit depths 8, 9 and 10, random residuals, flat +-max, checkerboard, alternating columns,
 Hadamard patterns, and the sign patterns of the rows that reach the stage 1 bound; 1024-entry
-buffers, nothing past n * n changes) and `rdo::tests::satd_tiers_match_scalar` (every tier
-against the Hadamard matrix reference: all sizes, bit depths 8 and 10, random samples, max
-against 0 and 0 against max, +-max Hadamard basis patterns, the block at an offset in a plane
-with a wider stride that ends with the block, and a plane one sample short). The stream hash of
+buffers, nothing past n * n changes), `quant::tests::tiers_match_scalar` (every tier against
+scalar, levels and flag: all sizes, bit depths 8, 9 and 10, qP 0, 51, 63, 99 and every qP % 6,
+flat 0, +-1, +-32767, +-32768, +-2^20 and i32 extremes, the inputs at and next to the thresholds
+of levels 1, 2 and 32767 to 32769, one i32::MIN in each of the first 16 positions, random
+coefficients within +-2^16 and over all of i32; 1024-entry buffers) and
+`rdo::tests::satd_tiers_match_scalar` (every tier against the Hadamard matrix reference: all
+sizes, bit depths 8 and 10, random samples, max against 0 and 0 against max, +-max Hadamard basis
+patterns, the block at an offset in a plane with a wider stride that ends with the block, and a
+plane one sample short). The stream hash of
 `tests/encode.rs` runs on the default tier and with `HEVC_SIMD=scalar`.

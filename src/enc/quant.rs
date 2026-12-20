@@ -1,8 +1,15 @@
 //! Quantization of transform coefficients to levels: the inverse of the decoder's scaling
 //! (8.6.3, flat scaling list) with the 1/3 dead zone of the HM reference encoder for intra
 //! blocks.
+//!
+//! Range: qbits = 29 + qP / 6 - bit_depth - log2 is 14 to 35 over the accepted qP (0 to 99),
+//! sizes and bit depths, `|c| <= 2^31` and scale < 2^15, so `|c| * scale + offset < 2^47`: the
+//! SIMD tiers (`super::x86`, `super::arm`) compute it in unsigned 64-bit lanes, where the
+//! logical shift equals the scalar arithmetic one on a value that is not negative, for every
+//! i32 input (`tests::tiers_match_scalar`).
 
 use crate::error::{Error, Result};
+use crate::simd::{self, Tier};
 
 /// Quantizer scale of qP % 6 (HM `g_quantScales`, TComRom.cpp): `QUANT_SCALE[i] *
 /// levelScale[i] * 16` is close to 2^24, so the two cancel against the decoder's bdShift.
@@ -13,6 +20,11 @@ const QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
 /// `sign(c) * ((|c| * scale + offset) >> qbits)` clipped to 16 bits, with the offset 171 / 512
 /// of one step (about 1/3: the dead zone of HM for intra blocks, xQuant in TComTrQuant.cpp).
 pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -> Result<bool> {
+    quantize_in(simd::tier(), coeffs, qp, log2, bit_depth)
+}
+
+/// [`quantize`] on an explicit tier.
+fn quantize_in(tier: Tier, coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -> Result<bool> {
     const BAD: Error = Error::InvalidInput("quantize");
     if !(0..=99).contains(&qp) || !(2..=5).contains(&log2) || !(8..=10).contains(&bit_depth) {
         return Err(BAD);
@@ -21,6 +33,9 @@ pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -
     let scale = QUANT_SCALE.get((qp % 6) as usize).copied().ok_or(BAD)?;
     let qbits = 14 + qp as u32 / 6 + 15 - bit_depth - log2;
     let offset = 171i64 << (qbits - 9);
+    if let Some(any) = quantize_simd(tier, coeffs, scale, qbits, offset) {
+        return Ok(any);
+    }
     let mut any = false;
     for c in coeffs {
         let level = (i64::from(c.unsigned_abs()) * scale + offset) >> qbits;
@@ -30,6 +45,36 @@ pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -
         any |= level != 0;
     }
     Ok(any)
+}
+
+/// The levels and the flag of [`quantize`] by the SIMD tier; None when `tier` has no kernel
+/// (scalar, or not detected here). The arguments are validated: `coeffs` has 16, 64, 256 or
+/// 1024 entries, `scale` is a [`QUANT_SCALE`] entry, `qbits` is 14 to 35 and `offset` is
+/// `171 << (qbits - 9)`.
+#[allow(unsafe_code)]
+fn quantize_simd(
+    tier: Tier,
+    coeffs: &mut [i32],
+    scale: i64,
+    qbits: u32,
+    offset: i64,
+) -> Option<bool> {
+    match tier {
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx512 if std::arch::is_x86_feature_detected!("avx2") => {
+            // SAFETY: the guard above found AVX2 on this CPU, the only feature the kernel
+            // enables (Avx512 implies it, see src/simd/mod.rs); the arguments are validated
+            // (quantize_in).
+            Some(unsafe { super::x86::quantize(coeffs, scale, qbits, offset) })
+        }
+        #[cfg(target_arch = "aarch64")]
+        Tier::Neon if std::arch::is_aarch64_feature_detected!("neon") => {
+            // SAFETY: the guard above found NEON on this CPU, the only feature the kernel
+            // enables; the arguments are validated (quantize_in).
+            Some(unsafe { super::arm::quantize(coeffs, scale, qbits, offset) })
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +167,73 @@ mod tests {
         assert!(quantize(&mut b, 26, 2, 7).is_err());
         assert!(quantize(&mut b, 26, 2, 11).is_err());
         assert!(quantize(&mut b[..15], 26, 2, 8).is_err());
+    }
+
+    fn lcg(s: &mut u64) -> u64 {
+        *s = s
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        *s >> 33
+    }
+
+    /// `quantize_in` of every tier against `Tier::Scalar`, levels and flag, for every size, bit
+    /// depths 8 to 10 and a spread of qP (every qP % 6, 0, 51, 63 and 99): flat blocks of 0,
+    /// +-1, +-32767, +-32768, +-2^20, the i32 extremes and the inputs at and next to the
+    /// thresholds of levels 1, 2, 32767, 32768 and 32769; all of them cycled in one block; one
+    /// i32::MIN among zeros at each of the first 16 positions; random coefficients within +-2^16
+    /// and over all of i32. 1024-entry buffers as the encoder passes them: nothing past n * n
+    /// changes.
+    #[test]
+    fn tiers_match_scalar() {
+        let avail = simd::available();
+        let mut s = 5u64;
+        for qp in [0, 1, 4, 5, 12, 22, 26, 37, 51, 57, 63, 70, 85, 99] {
+            for bit_depth in 8..=10u32 {
+                for log2 in 2..=5u32 {
+                    let n2 = 1usize << (2 * log2);
+                    let scale = QUANT_SCALE[(qp % 6) as usize];
+                    let qbits = 14 + qp as u32 / 6 + 15 - bit_depth - log2;
+                    let offset = 171i64 << (qbits - 9);
+                    let mut vals = vec![0, 1, -1, 32767, -32767, 32768, -32768, 1 << 20];
+                    vals.extend([-(1 << 20), i32::MAX, i32::MIN, i32::MIN + 1]);
+                    for k in [1i64, 2, 32767, 32768, 32769] {
+                        let c = ((k << qbits) - offset) / scale;
+                        for d in c - 1..=c + 1 {
+                            if let Ok(d) = i32::try_from(d) {
+                                vals.extend([d, -d]);
+                            }
+                        }
+                    }
+                    let mut blocks: Vec<Vec<i32>> = vals.iter().map(|&v| vec![v; n2]).collect();
+                    blocks.push(vals.iter().copied().cycle().take(n2).collect());
+                    for i in 0..16 {
+                        let mut b = vec![0; n2];
+                        b[i] = i32::MIN;
+                        blocks.push(b);
+                    }
+                    for _ in 0..10 {
+                        let (mut a, mut b) = (vec![0; n2], vec![0; n2]);
+                        for (a, b) in a.iter_mut().zip(&mut b) {
+                            *a = (lcg(&mut s) % (1 << 17)) as i32 - (1 << 16);
+                            *b = ((lcg(&mut s) << 1) ^ lcg(&mut s)) as i32;
+                        }
+                        blocks.extend([a, b]);
+                    }
+                    for c in &blocks {
+                        let mut want = c.clone();
+                        want.resize(1024, 7);
+                        let flag = quantize_in(Tier::Scalar, &mut want, qp, log2, bit_depth);
+                        let flag = flag.unwrap();
+                        for &t in &avail {
+                            let mut got = c.clone();
+                            got.resize(1024, 7);
+                            let f = quantize_in(t, &mut got, qp, log2, bit_depth).unwrap();
+                            let what = format!("{t:?} qP {qp} B {bit_depth} log2 {log2}");
+                            assert_eq!((f, &got), (flag, &want), "{what} c {c:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

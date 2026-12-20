@@ -23,7 +23,7 @@ mod residual;
 mod sei;
 mod slice;
 
-// SIMD kernels of the forward transform and the SATD (docs/safety.md).
+// SIMD kernels of the forward transform, the SATD and the quantizer (docs/safety.md).
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "x86_64")]

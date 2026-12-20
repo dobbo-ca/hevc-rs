@@ -1,6 +1,7 @@
-//! AVX2 kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`) and the
-//! SATD of a prediction (`super::rdo`). Safe `#[target_feature]` fns; the arrays come from
-//! slices in safe code and the loads and stores go through `simd::x86`.
+//! AVX2 kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`), the
+//! SATD of a prediction (`super::rdo`) and the quantizer (`super::quant`). Safe
+//! `#[target_feature]` fns; the arrays come from slices in safe code and the loads and stores
+//! go through `simd::x86`.
 //!
 //! Forward transform: the plain matrix product of both stages with `madd_epi16`, which
 //! multiplies a pair of i16 inputs by a pair of i16 matrix entries and adds the two products in
@@ -354,4 +355,43 @@ fn tile8(d: [__m256i; 8]) -> __m256i {
         acc = _mm256_add_epi32(acc, _mm256_madd_epi16(mx, ones));
     }
     acc
+}
+
+/// The levels of `super::quant::quantize` in place and whether one is not zero: per
+/// coefficient `min((|c| * scale + offset) >> qbits, 32767 or 32768 when c < 0)` with the sign
+/// of c. The product, the offset and the shift are in the unsigned 64-bit lanes of
+/// `mul_epu32` (`|c| <= 2^31`, the sum below 2^47, see `super::quant`), even coefficients
+/// first, then odd ones; the level is cut to 32768 there, so it fits the 32-bit lane. `coeffs`
+/// has a multiple of 8 entries, `scale` < 2^15 and `qbits` < 64.
+#[target_feature(enable = "avx2")]
+pub(super) fn quantize(coeffs: &mut [i32], scale: i64, qbits: u32, offset: i64) -> bool {
+    let scale = _mm256_set1_epi32(scale as i32);
+    let offset = _mm256_set1_epi64x(offset);
+    let cnt = _mm_cvtsi32_si128(qbits as i32);
+    let (cap, pos) = (_mm256_set1_epi64x(32768), _mm256_set1_epi32(32767));
+    let mut any = _mm256_setzero_si256();
+    for c8 in coeffs.as_chunks_mut::<8>().0 {
+        let c = ld_i32x8(c8);
+        // i32::MIN gives 0x80000000: 2^31 as the unsigned operand of mul_epu32.
+        let a = _mm256_abs_epi32(c);
+        let even = level(a, scale, offset, cnt, cap);
+        let odd = level(_mm256_srli_epi64::<32>(a), scale, offset, cnt, cap);
+        let l = _mm256_blend_epi32::<0xAA>(even, _mm256_slli_epi64::<32>(odd));
+        // 32767, or 32768 where c < 0 (c >> 31 is -1 there).
+        let l = _mm256_min_epi32(l, _mm256_sub_epi32(pos, _mm256_srai_epi32::<31>(c)));
+        any = _mm256_or_si256(any, l);
+        // -l where c < 0, l where c > 0 and 0 where c = 0 (the level is 0 there).
+        st_i32x8(c8, _mm256_sign_epi32(l, c));
+    }
+    _mm256_testz_si256(any, any) == 0
+}
+
+/// `min((a * scale + offset) >> cnt, cap)` on the low 32 bits of each 64-bit lane of `a`, in
+/// unsigned 64 bits; `cap` is not negative and the sum stays below 2^63.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn level(a: __m256i, scale: __m256i, offset: __m256i, cnt: __m128i, cap: __m256i) -> __m256i {
+    let v = _mm256_add_epi64(_mm256_mul_epu32(a, scale), offset);
+    let v = _mm256_srl_epi64(v, cnt);
+    _mm256_blendv_epi8(v, cap, _mm256_cmpgt_epi64(v, cap))
 }
