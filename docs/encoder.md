@@ -477,8 +477,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   `tests/parity/enc-profile.sh` times `encx bench --speed default` and `--speed fast` on 2
   pictures, runs callgrind on 1 picture of each (AVX2 tier, since callgrind cannot run AVX-512;
   encx built with line debug info) and puts the top 40 functions by self and by inclusive cost
-  in the job summary, with the trial counts of the search from the `trial_counts` unit test
-  (section 12). The callgrind files are in the artifact.
+  in the job summary, with the callers of memset and memcpy and the trial counts of the search
+  from the `trial_counts` unit test (section 12). It does the same on the photographs of the
+  encoder bench (the `photos` stage, checked in every build): the time of 1 picture of each, and
+  one callgrind run over the three. The callgrind files are in the artifact.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
@@ -802,9 +804,11 @@ Global rules for every task:
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
-    `Default`, transform splits into depth 2 at `Slow` only while it searches 64x64 CUs: in smaller
-    CUs the CU split wins on its inputs) and that the search's contexts equal the
-    writer's after every CTU.
+    `Default`, transform splits into depth 2 at `Slow` only in 64x64 CUs: in smaller CUs the CU
+    split wins on its inputs) and that the search's contexts equal the writer's after every CTU.
+    Extra runs at `Slow` and `Default` with a test-only cap of 64x64 on the CU size check the
+    64x64 CU path at both speeds and the depth-2 transform split at `Slow`, whatever the largest
+    CU of the speed.
   - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
     RDOQ-light runs and reconstructed transform blocks. The ignored unit test `trial_counts`

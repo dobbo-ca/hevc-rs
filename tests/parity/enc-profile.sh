@@ -2,8 +2,12 @@
 # enc-profile.sh <report-dir>: where the encoder spends its time and how many trials each block
 # gets (enc-profile.yml). For the speeds default and fast: the wall time of `hevc-encx bench` (2
 # synthetic 1080p pictures, 1 thread), then callgrind (instructions, not time) on 1 picture, with
-# the 40 functions of the highest self and inclusive cost. Then the trial counts of the search at
-# every speed: the ignored unit test `trial_counts` of the release test binary hevc-lib-tests.
+# the 40 functions of the highest self and inclusive cost and the callers of memset and memcpy.
+# Then the photographs (/photos/yuv/*.yuv, tests/parity/enc-photos.txt): the time of each, then
+# one callgrind run over all of them (every picture is an IDR, so the run of the concatenated
+# pictures is the sum of the runs of each), with the same 40 functions. Then the trial counts of
+# the search at every speed: the ignored unit test `trial_counts` of the release test binary
+# hevc-lib-tests.
 # Writes <report-dir>/summary.md and <report-dir>/status and exits 0. Information only, no gate:
 # the status is 0 unless a step fails; a failed step does not stop the ones after it.
 set -u
@@ -13,8 +17,29 @@ mkdir -p "$REP"
 # callgrind cannot run AVX-512 code: on x86_64 the callgrind runs force the AVX2 tier.
 TIER=default SIMD=
 [ "$(uname -m)" = x86_64 ] && TIER=avx2 SIMD=HEVC_SIMD=avx2
+# top <out> <speed> <what>: the total line (PROGRAM TOTALS), then the 40 functions of the highest
+# self and inclusive cost.
+top() {
+  for inc in no yes; do
+    [ $inc = no ] && k=self || k=inclusive
+    echo "#### $2: callgrind, $k cost, $3"; echo
+    echo '```'
+    callgrind_annotate --inclusive=$inc "$1" 2> /dev/null | grep -E '^ *[0-9][0-9,]* ' \
+      | head -n 41 | cut -c1-200
+    echo '```'; echo
+  done
+}
+# The photographs, concatenated: one picture each.
+P=/tmp/photos.yuv np=0
+: > $P
+for f in /photos/yuv/*.yuv; do
+  [ -f "$f" ] || continue
+  cat "$f" >> $P || bad=1
+  np=$((np + 1))
+done
+[ $np -gt 0 ] || bad=1
 {
-  echo "## hevc-rs encoder profile: 1920x1080 8-bit synthetic pictures, QP 26, 1 thread"; echo
+  echo "## hevc-rs encoder profile: 1920x1080 8-bit synthetic pictures and photographs, QP 26, 1 thread"; echo
   cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
   echo "CPU: ${cpu:-unknown}, $(nproc) CPUs. SIMD tier of the callgrind runs: $TIER."; echo
   for s in default fast; do
@@ -25,15 +50,27 @@ TIER=default SIMD=
     out=$REP/callgrind.$s.out
     env $SIMD valgrind --tool=callgrind --callgrind-out-file="$out" \
       hevc-encx bench --threads 1 --pictures 1 --speed $s > /dev/null 2>&1 || bad=1
-    # The total line (PROGRAM TOTALS), then the 40 functions of the highest cost.
-    for inc in no yes; do
-      [ $inc = no ] && k=self || k=inclusive
-      echo "#### $s: callgrind, $k cost, 1 picture"; echo
+    top "$out" $s "1 picture"
+    # The callers of memset and of memcpy (glibc's memcpy runs as a __memmove_* variant): the
+    # first 10 lines of the callgrind_annotate --tree=caller entry of the costliest such function.
+    for fn in memset 'mem(cpy|move)'; do
+      echo "#### $s: callers of $fn, 1 picture"; echo
       echo '```'
-      callgrind_annotate --inclusive=$inc "$out" 2> /dev/null | grep -E '^ *[0-9][0-9,]* ' \
-        | head -n 41 | cut -c1-200
+      callgrind_annotate --tree=caller "$out" 2> /dev/null \
+        | awk -v RS= -F '\n' -v f="$fn" '$NF ~ f' | head -n 10 | cut -c1-200
       echo '```'; echo
     done
+    echo "### $s: photographs, 1 picture each"; echo
+    for f in /photos/yuv/*.yuv; do
+      [ -f "$f" ] || continue
+      r=$(hevc-encx bench --threads 1 --pictures 1 --speed $s --yuv "$f") || { bad=1; r=failed; }
+      echo "- $(basename "$f" .yuv): $r (seconds per picture, bytes)"
+    done
+    echo
+    out=$REP/callgrind.$s.photos.out
+    env $SIMD valgrind --tool=callgrind --callgrind-out-file="$out" \
+      hevc-encx bench --threads 1 --pictures $np --speed $s --yuv $P > /dev/null 2>&1 || bad=1
+    top "$out" $s "$np photographs"
   done
   echo "### Trial counts of the search, picture 0, every speed"; echo
   if hevc-lib-tests --exact enc::pic::tests::trial_counts --ignored --nocapture --test-threads 1 \

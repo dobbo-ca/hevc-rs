@@ -106,6 +106,9 @@ pub(crate) struct PicCoder {
     cfg: PsConfig,
     act: Active,
     speed: Speed,
+    /// The largest CU (log2) that the search tries at every speed, in place of the gate values.
+    #[cfg(test)]
+    cu_log2_cap: Option<u32>,
 }
 
 impl PicCoder {
@@ -120,7 +123,13 @@ impl PicCoder {
         let sps = parse_ps(&sps_nal(&cfg)?, parse_sps)?;
         let pps = parse_ps(&pps_nal(&cfg)?, parse_pps)?;
         let act = activate(Arc::new(sps), Arc::new(pps), limits, ledger)?;
-        Ok(Self { cfg, act, speed })
+        Ok(Self {
+            cfg,
+            act,
+            speed,
+            #[cfg(test)]
+            cu_log2_cap: None,
+        })
     }
 
     pub(crate) fn config(&self) -> &PsConfig {
@@ -237,6 +246,8 @@ impl PicCoder {
             src,
             qp,
             speed: self.speed,
+            #[cfg(test)]
+            cu_log2_cap: self.cu_log2_cap,
             enc: Enc::new(),
             ctx: Contexts::init(qp, init_type(2, false)),
             pred: Scratch::default(),
@@ -822,6 +833,9 @@ struct Coder<'a> {
     /// SliceQpY.
     qp: i32,
     speed: Speed,
+    /// As `PicCoder::cu_log2_cap`.
+    #[cfg(test)]
+    cu_log2_cap: Option<u32>,
     enc: Enc,
     /// The contexts of the writer; during the search of a CTU, the search's own.
     ctx: Contexts,
@@ -947,6 +961,8 @@ impl Coder<'_> {
             Speed::Default => gate::MAX_CU_LOG2_DEFAULT,
             Speed::Fast => 5,
         };
+        #[cfg(test)]
+        let max_log2 = self.cu_log2_cap.unwrap_or(max_log2);
         let first = self.work.n;
         let mut unsplit = None;
         if fits && log2 <= max_log2 {
@@ -2297,16 +2313,26 @@ mod tests {
 
     /// Every syntax path of the record writer is taken on the noise and gradient inputs at the
     /// speeds that have it, and the contexts of the search equal the writer's after each CTU.
+    /// `Slow` and `Default` run again with CUs of up to 64x64 (`cu_log2_cap`), for the paths of
+    /// a 64x64 CU and of a transform split at depth 1.
     #[test]
     fn syntax_paths_are_taken() {
         use super::tally::*;
         let cancel = AtomicBool::new(false);
         // 130x70, 8 bit.
         let cfg = configs().remove(5);
-        for speed in SPEEDS {
+        let runs = [
+            (Speed::Slow, None),
+            (Speed::Default, None),
+            (Speed::Fast, None),
+            (Speed::Slow, Some(LOG2_CTB)),
+            (Speed::Default, Some(LOG2_CTB)),
+        ];
+        for (speed, cap) in runs {
             COUNTS.with(|t| t.set([0; N]));
             let ledger = ledger();
-            let coder = new_coder(&cfg, speed, &ledger);
+            let mut coder = new_coder(&cfg, speed, &ledger);
+            coder.cu_log2_cap = cap;
             for qp in [22, 37, 51] {
                 for planes in [noise(&cfg, 11), gradient(&cfg)] {
                     let img = image(&cfg, &planes);
@@ -2317,8 +2343,8 @@ mod tests {
                 }
             }
             let t = COUNTS.with(std::cell::Cell::get);
-            println!("{speed:?}: {t:?}");
-            let what = format!("{speed:?} {t:?}");
+            println!("{speed:?} cap {cap:?}: {t:?}");
+            let what = format!("{speed:?} cap {cap:?} {t:?}");
             // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist.
             let mpms = if shortlist(speed, 3).1 { 0 } else { 3 };
             let first = t.iter().enumerate().take(MPM + mpms);
@@ -2333,17 +2359,19 @@ mod tests {
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
-            // smaller CU the split into four CUs wins instead.
-            if speed != Speed::Slow {
-                assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
-            } else if gate::MAX_CU_LOG2_SLOW == LOG2_CTB {
-                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
-            }
-            let cu64 = match speed {
+            // smaller CU the split into four CUs wins instead. The runs with the cap at 64x64
+            // take it whatever the gate values.
+            let by_gate = match speed {
                 Speed::Slow => gate::MAX_CU_LOG2_SLOW == LOG2_CTB,
                 Speed::Default => gate::MAX_CU_LOG2_DEFAULT == LOG2_CTB,
                 Speed::Fast => false,
             };
+            let cu64 = by_gate || cap == Some(LOG2_CTB);
+            if speed != Speed::Slow {
+                assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
+            } else if cu64 {
+                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
+            }
             assert_eq!(t[CU] > 0, cu64, "{what}: 64x64 CU");
             if speed == Speed::Fast {
                 assert_eq!(t[ICPM..ICPM + 4], [0; 4], "{what}: chroma RD at Fast");

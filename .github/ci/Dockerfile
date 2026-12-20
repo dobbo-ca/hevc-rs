@@ -364,8 +364,9 @@ FROM scratch AS enc-bench-report
 COPY --from=enc-bench /report /
 
 # Encoder profile (enc-profile.yml, tests/parity/enc-profile.sh): callgrind on encx built with
-# line debug info, and the trial counts of the search from the ignored unit test `trial_counts`
-# of the release lib test binary. From `src`, not `profile-tools`, so no ffmpeg build.
+# line debug info, on synthetic pictures and the photographs of `photos`, and the trial counts of
+# the search from the ignored unit test `trial_counts` of the release lib test binary. From `src`,
+# not `profile-tools`, so no ffmpeg build.
 FROM src AS enc-profile
 RUN apt-get update && apt-get install -y --no-install-recommends valgrind \
     && rm -rf /var/lib/apt/lists/*
@@ -380,7 +381,10 @@ RUN --mount=type=cache,id=hevc-rs-target-enc-profile,sharing=locked,target=/src/
        | tee /tmp/test-build.log \
     && bin=$(sed -n 's/^ *Executable unittests src\/lib\.rs (\(.*\))$/\1/p' /tmp/test-build.log) \
     && [ -n "$bin" ] && cp "$bin" /usr/local/bin/hevc-lib-tests
+COPY --from=photos /photos /photos
 ARG PROFILE_RUN=0
+# As in `enc-bench`: the check of the photographs runs in every build.
+RUN echo "run $PROFILE_RUN" && sh tests/parity/enc-photos.sh check tests/parity/enc-photos.txt /photos
 RUN echo "run $PROFILE_RUN" && sh tests/parity/enc-profile.sh /report
 
 FROM scratch AS enc-profile-report
