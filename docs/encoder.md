@@ -806,8 +806,8 @@ Global rules for every task:
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
     `Default`, transform splits into depth 2 at `Slow` only in 64x64 CUs: in smaller CUs the CU
     split wins on its inputs) and that the search's contexts equal the writer's after every CTU.
-    The 64x64 CU and depth-2 paths are checked in extra runs at `Slow` and `Default` with a
-    test-only cap of 64x64 on the CU size, whatever the largest CU of the speed.
+    Extra runs at `Slow` and `Default` with a test-only cap of 64x64 on the CU size check the
+    64x64 CU path at both speeds and the depth-2 transform split at `Slow`, whatever the largest CU of the speed.
   - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
     RDOQ-light runs and reconstructed transform blocks. The ignored unit test `trial_counts`
