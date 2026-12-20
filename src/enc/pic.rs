@@ -2184,7 +2184,7 @@ impl Coder<'_> {
             // `orig` minus the prediction, whose rows are 32 samples apart.
             let n = 1usize << l;
             let blk = self.blk.chunks_exact_mut(n).take(n);
-            for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.chunks_exact(32)) {
+            for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.as_chunks::<32>().0) {
                 for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
                     *d = i32::from(s) - i32::from(q);
                 }
