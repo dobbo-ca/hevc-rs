@@ -1413,8 +1413,7 @@ mod tests {
                     cache.arm(0, c, x0, y0, log2);
                 }
                 for mode in 0..=34 {
-                    predict_in::<true>(t, &mut s2, f, act, c, x0, y0, log2, mode)
-                        .unwrap();
+                    predict_in::<true>(t, &mut s2, f, act, c, x0, y0, log2, mode).unwrap();
                     let want = block(f, c, x0, y0, n);
                     // The block is not among its own reference samples. Zeroed, it shows
                     // whether the prediction wrote it.
@@ -1448,12 +1447,10 @@ mod tests {
         let (act, mut f) = setup();
         let (mut s, mut cache) = (Scratch::default(), RefCache::default());
         cache.arm(0, 0, 16, 16, 2);
-        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true)
-            .unwrap();
+        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true).unwrap();
         // p[-1][1], in the left reference column.
         let v = f.sample(0, 15, 17).unwrap();
         f.set_sample(0, 15, 17, v ^ 1).unwrap();
-        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true)
-            .unwrap();
+        predict_cached(&mut s, &mut f, &act, &mut cache, 0, 16, 16, 2, 1, true).unwrap();
     }
 }
