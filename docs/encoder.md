@@ -488,6 +488,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   "SIMD: encoder"); Avx512 runs the AVX2 kernels. The differences of `trial` are taken row by
   row, the rows of a prediction and of the kept samples are copied as fixed-size arrays, and
   only the n x n coefficients and the RDOQ levels (in a reused scratch buffer) are copied.
+- **No work done twice.** A winner is not tried again: the samples and levels of the chosen luma
+  unit at trafoDepth 0 (`Default`, `Fast`), NxN PB and chroma mode come back from a kept copy,
+  the rest from the result already computed; test builds try them again and compare. The CU's J
+  before the `Winner` pass and the chroma J of a single candidate are computed only where read.
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.

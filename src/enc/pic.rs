@@ -46,6 +46,7 @@ use crate::ps::{Active, activate, parse_pps, parse_sps};
 use crate::residual::{ResidualParams, get, put, scan_idx};
 use crate::sao;
 use crate::transform::{TuParams, extent, reconstruct};
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -541,6 +542,37 @@ const KEPT: usize = 10144;
 const WORK_BYTES: usize = MAX_CUS * size_of::<Cu>()
     + CTB_LEVELS * size_of::<i16>()
     + KEPT * (size_of::<u16>() + size_of::<i16>());
+
+/// Start of the kept copy of a transform tree node of `log2` (8x8 to 32x32). It also keeps the
+/// luma of the unit at trafoDepth 0 of the chosen mode while the luma modes of a CU of `log2` are
+/// tried, and at 8x8 the chosen 4x4 PB while the modes of an NxN PB are tried.
+fn kept_tu_at(log2: u32) -> Result<usize> {
+    let i = (log2 as usize).checked_sub(3).ok_or(BAD)?;
+    KEPT_TU_AT.get(i).copied().ok_or(BAD)
+}
+
+/// Start of the kept Cb and Cr of the chosen chroma mode while the chroma modes of a CU of `log2`
+/// are tried: the copy of the next quadtree depth, or after depth 3 the one of an 8x8 transform
+/// node, and those after it, which no search uses then (an 8x8 CU keeps its 2Nx2N CU at its own
+/// depth while NxN is tried). The n * n / 2 values of an n x n CU end at 8192 at every size.
+fn chroma_kept_at(log2: u32) -> Result<usize> {
+    let [_, d1, d2, d3] = KEPT_AT;
+    let [tu8, ..] = KEPT_TU_AT;
+    let depth = LOG2_CTB.checked_sub(log2).ok_or(BAD)?;
+    [d1, d2, d3, tu8].get(depth as usize).copied().ok_or(BAD)
+}
+
+/// The unsplit luma transform unit of a node, tried before with the same mode, position, size,
+/// neighbouring samples, contexts and lambda, so trying it again would give the same: its
+/// weighted SSE, the J of its luma syntax, the contexts after that syntax and its cbf_luma bits.
+/// Its samples and levels are in the kept copy of the node where `kept`, else still in place.
+struct Tried {
+    d: u64,
+    j: u64,
+    ctx: Contexts,
+    cbf: u32,
+    kept: bool,
+}
 
 /// The search scratch of a picture, of constant size (docs/encoder.md section 4): the record of
 /// the CTU being coded, the kept CU candidate of each quadtree depth and the kept unsplit
@@ -1050,9 +1082,13 @@ impl Coder<'_> {
         let [m0, ..] = cu.mode;
         self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
         let d_c = self.search_chroma(&mut cu)?;
-        let (mut j, mut ctx) = self.cu_cost(&cu, d_y.saturating_add(d_c), b.q8)?;
+        let d = d_y.saturating_add(d_c);
+        // The J and contexts of the chosen CU without the RDOQ-light pass, costed only where they
+        // are read: by the NxN comparison, or where that pass does not follow.
+        let mut costed = None;
         let [cbf_y, ..] = cu.cbf;
         if log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0) {
+            let (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
             self.keep(x0, y0, log2, depth, true)?;
             let mut nxn = Cu {
                 x0,
@@ -1064,23 +1100,29 @@ impl Coder<'_> {
             let d_y = self.search_nxn(&mut nxn)?;
             let d_c = self.search_chroma(&mut nxn)?;
             let (j_nxn, after) = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
-            if j_nxn < j {
-                (cu, j, ctx) = (nxn, j_nxn, after);
+            costed = if j_nxn < j {
+                cu = nxn;
+                Some((j_nxn, after))
             } else {
                 // NxN was the last candidate: the kept 2Nx2N CU comes back.
                 self.keep(x0, y0, log2, depth, false)?;
                 self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
-            }
+                Some((j, ctx))
+            };
         }
         let winner = matches!(rdoq_pass(self.speed), Some(gate::Rdoq::Winner));
-        if winner && cu.cbf.iter().any(|&m| m != 0) {
+        let (j, ctx) = if winner && cu.cbf.iter().any(|&m| m != 0) {
             // The chosen modes, transform tree and chroma mode again with RDOQ-light, transform
             // block by transform block in decoding order, from the contexts at the CU's start.
             // A CU without a coded level would come out the same.
             let (root, mut run) = (Node::root(&cu), self.ctx.clone());
             let d = self.rdoq_tt(&mut cu, root, &mut run)?;
-            (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
-        }
+            self.cu_cost(&cu, d, b.q8)?
+        } else if let Some(jc) = costed {
+            jc
+        } else {
+            self.cu_cost(&cu, d, b.q8)?
+        };
         self.ctx = ctx;
         *self.work.cus.get_mut(self.work.n).ok_or(BAD)? = cu;
         self.work.n += 1;
@@ -1110,23 +1152,35 @@ impl Coder<'_> {
         let min = u32::from(cu.log2 > LOG2_MAX_TB);
         let max = tt_depth(speed).max(min);
         let each = if speed == Speed::Slow { max } else { min };
-        let mut best: Option<(u64, u32, u64, u32, [u32; 3])> = None;
+        let mut best: Option<(u64, u32, u64, u32, [u32; 3], Tried)> = None;
         let mut last = None;
-        for &m in list.get(..len).ok_or(BAD)? {
+        let modes = list.get(..len).ok_or(BAD)?;
+        for (i, &m) in modes.iter().enumerate() {
             let mut cand = *cu;
             cand.mode = [m; 4];
-            let (d, j) = self.luma_mode(&mut cand, each)?;
-            if best.is_none_or(|(bj, bm, ..)| (j, m) < (bj, bm)) {
-                best = Some((j, m, d, cand.split, cand.cbf));
+            let (d, j, mut tried) = self.luma_mode(&mut cand, each, None)?;
+            if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
+                // Below `max` the tree is the unit at trafoDepth 0, which the tree search below
+                // starts from: kept unless it is the last one tried (then it stays in place).
+                tried.kept = each < max && i + 1 < modes.len();
+                if tried.kept {
+                    let at = kept_tu_at(cu.log2)?;
+                    self.copy_kept(at, 0..1, cu.x0, cu.y0, cu.log2, true)?;
+                }
+                best = Some((j, m, d, cand.split, cand.cbf, tried));
             }
             last = Some(m);
         }
-        let (_, mode, d, split, cbf) = best.ok_or(BAD)?;
+        let (_, mode, d, split, cbf, tried) = best.ok_or(BAD)?;
         cu.mode = [mode; 4];
-        if each < max || last != Some(mode) {
-            // The tree to `max` for the chosen mode; at `Slow` (not the last one tried) its
-            // blocks again, which gives the same tree and levels.
-            return Ok(self.luma_mode(cu, max)?.0);
+        if each < max {
+            // The tree to `max` for the chosen mode, from its unit at trafoDepth 0 tried above.
+            return Ok(self.luma_mode(cu, max, Some(tried))?.0);
+        }
+        if last != Some(mode) {
+            // At `Slow` (not the last one tried) its blocks again, which gives the same tree and
+            // levels.
+            return Ok(self.luma_mode(cu, max, None)?.0);
         }
         (cu.split, cu.cbf) = (split, cbf);
         Ok(d)
@@ -1135,9 +1189,16 @@ impl Coder<'_> {
     /// prev_intra_luma_pred_flag and mpm_idx or rem_intra_luma_pred_mode of the 2Nx2N `cu` (mode
     /// set), and its transform tree searched to trafoDepth `max`, from a copy of the contexts.
     /// The tree search tries chroma with the DM mode (intra_chroma_pred_mode 4); the chroma
-    /// cbfs are left 0 for [`Self::search_chroma`]. Returns the weighted SSE and the J of its
-    /// luma syntax.
-    fn luma_mode(&mut self, cu: &mut Cu, max: u32) -> Result<(u64, u64)> {
+    /// cbfs are left 0 for [`Self::search_chroma`]. `tried`: the unit at trafoDepth 0, tried
+    /// before for this mode. Returns the weighted SSE, the J of its luma syntax, and the tree as
+    /// a [`Tried`] (not kept), which is its unit at trafoDepth 0 where `max` is 0 and the split
+    /// is not inferred.
+    fn luma_mode(
+        &mut self,
+        cu: &mut Cu,
+        max: u32,
+        tried: Option<Tried>,
+    ) -> Result<(u64, u64, Tried)> {
         count_mode();
         let ([m, ..], [mpm, ..]) = (cu.mode, cu.mpm);
         let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
@@ -1147,10 +1208,17 @@ impl Coder<'_> {
         // written before it, has a context of its own.
         let mut cctx = self.ctx.clone();
         let root = Node::root(cu);
-        let (d, j) = self.luma_tt(cu, root, max, &mut ctx, &mut cctx)?;
-        let [_, cb, cr] = &mut cu.cbf;
+        let (d, j) = self.luma_tt(cu, root, max, &mut ctx, &mut cctx, tried)?;
+        let [cbf, cb, cr] = &mut cu.cbf;
         (*cb, *cr) = (0, 0);
-        Ok((d, rd_cost(0, self.lambda, b.q8).saturating_add(j)))
+        let tree = Tried {
+            d,
+            j,
+            ctx,
+            cbf: *cbf,
+            kept: false,
+        };
+        Ok((d, rd_cost(0, self.lambda, b.q8).saturating_add(j), tree))
     }
 
     /// The transform tree search of luma below node `t` of `cu` (modes set) to trafoDepth `max`:
@@ -1162,8 +1230,9 @@ impl Coder<'_> {
     /// Each transform unit is predicted from the reconstruction of the ones before it. Sets the
     /// split and cbf bits of the subtree, and leaves the winner's levels in the record, its
     /// reconstruction in the frame, `ctx` after its luma syntax and `cctx` after the chroma
-    /// syntax of the nodes where chroma was compared. Returns its weighted SSE and the J of its
-    /// luma syntax.
+    /// syntax of the nodes where chroma was compared. `tried`: the transform unit of `t`, tried
+    /// before, which is put back in place of trying it again. Returns its weighted SSE and the J
+    /// of its luma syntax.
     fn luma_tt(
         &mut self,
         cu: &mut Cu,
@@ -1171,6 +1240,7 @@ impl Coder<'_> {
         max: u32,
         ctx: &mut Contexts,
         cctx: &mut Contexts,
+        tried: Option<Tried>,
     ) -> Result<(u64, u64)> {
         let coded = split_coded(cu.nxn, t);
         let below = t.bit() | t.below();
@@ -1181,20 +1251,10 @@ impl Coder<'_> {
             for m in &mut cu.cbf {
                 *m &= !below;
             }
-            // `ctx` holds the luma residual contexts at this block.
-            let frozen = rdoq_in_search(self.speed).then_some(&*ctx);
-            let d = self.luma_leaf(cu, t, frozen)?;
-            let mut b = Cost::default();
-            write_tt(
-                &mut b,
-                ctx,
-                cu,
-                Part::Luma,
-                &self.work.levels,
-                &mut self.blk,
-                t,
-            )?;
-            let j = rd_cost(d, self.lambda, b.q8);
+            let (d, j) = match tried {
+                Some(u) => self.put_back(cu, t, ctx, u)?,
+                None => self.luma_tu(cu, t, ctx)?,
+            };
             let Some(start) = start else {
                 return Ok((d, j));
             };
@@ -1221,7 +1281,7 @@ impl Coder<'_> {
         *y &= !t.bit();
         let (mut d, mut j) = (0u64, rd_cost(0, self.lambda, b.q8));
         for blk in 0..4 {
-            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx)?;
+            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx, None)?;
             d = d.saturating_add(dc);
             j = j.saturating_add(jc);
         }
@@ -1249,6 +1309,60 @@ impl Coder<'_> {
             }
             _ => Ok((d, j)),
         }
+    }
+
+    /// The luma transform unit of node `t` of `cu` (not split), from the contexts `ctx` at it,
+    /// which advance over its luma syntax: as [`Self::luma_leaf`]. Returns its weighted SSE and
+    /// the J of its luma syntax.
+    fn luma_tu(&mut self, cu: &mut Cu, t: Node, ctx: &mut Contexts) -> Result<(u64, u64)> {
+        // `ctx` holds the luma residual contexts at this block.
+        let frozen = rdoq_in_search(self.speed).then_some(&*ctx);
+        let d = self.luma_leaf(cu, t, frozen)?;
+        let mut b = Cost::default();
+        write_tt(
+            &mut b,
+            ctx,
+            cu,
+            Part::Luma,
+            &self.work.levels,
+            &mut self.blk,
+            t,
+        )?;
+        Ok((d, rd_cost(d, self.lambda, b.q8)))
+    }
+
+    /// The transform unit `u` of node `t` of `cu` put back as [`Self::luma_tu`] would leave it:
+    /// its samples and levels (where kept), its cbf_luma and `ctx` after its syntax. In test
+    /// builds it is tried again and must come out the same.
+    fn put_back(
+        &mut self,
+        cu: &mut Cu,
+        t: Node,
+        ctx: &mut Contexts,
+        u: Tried,
+    ) -> Result<(u64, u64)> {
+        #[cfg(test)]
+        {
+            // Where not kept, the unit in place is saved to the node's copy, which nothing
+            // reads before the tree search below saves it again, and compared after the redo.
+            let at = kept_tu_at(t.log2)?;
+            if !u.kept {
+                self.copy_kept(at, 0..1, t.x, t.y, t.log2, true)?;
+            }
+            let mut c = ctx.clone();
+            let again = tally::quiet(|| self.luma_tu(cu, t, &mut c))?;
+            let [y, ..] = cu.cbf;
+            let f = y & t.bit();
+            assert_eq!((again, f, &c), ((u.d, u.j), u.cbf & t.bit(), &u.ctx));
+            assert!(self.is_kept(at, 0..1, t.x, t.y, t.log2, f != 0));
+        }
+        if u.kept {
+            self.copy_kept(kept_tu_at(t.log2)?, 0..1, t.x, t.y, t.log2, false)?;
+        }
+        let [y, ..] = &mut cu.cbf;
+        *y = (*y & !t.bit()) | (u.cbf & t.bit());
+        *ctx = u.ctx;
+        Ok((u.d, u.j))
     }
 
     /// The J of the Cb and Cr blocks of the transform tree below node `t` of `cu` (split and
@@ -1339,15 +1453,19 @@ impl Coder<'_> {
             })?;
             let mut best: Option<(u64, u32, u64, Cu, Contexts)> = None;
             let mut last = None;
-            for &m in list.get(..len).ok_or(BAD)? {
+            let modes = list.get(..len).ok_or(BAD)?;
+            for (i, &m) in modes.iter().enumerate() {
                 let mut cand = *cu;
                 *cand.mode.get_mut(k).ok_or(BAD)? = m;
                 let (mut c, mut b) = (ctx.clone(), Cost::default());
                 write_luma_mode(&mut b, &mut c, m, mpm);
                 // A 4x4 node does not split: no chroma is tried, `cctx` is not read.
-                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c, &mut ctx.clone())?;
+                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c, &mut ctx.clone(), None)?;
                 let j = rd_cost(0, self.lambda, b.q8).saturating_add(j);
                 if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
+                    if i + 1 < modes.len() {
+                        self.copy_kept(kept_tu_at(root.log2)?, 0..1, t.x, t.y, t.log2, true)?;
+                    }
                     best = Some((j, m, d, cand, c));
                 }
                 last = Some(m);
@@ -1355,11 +1473,19 @@ impl Coder<'_> {
             let (_, m, d, cand, c) = best.ok_or(BAD)?;
             *cu = cand;
             if last != Some(m) {
-                // Not the last one tried: its block again, which gives the same levels. RDOQ-light
-                // reads the residual contexts at the PB's start, which the mode bins leave as
-                // they are.
-                let frozen = rdoq_in_search(speed).then_some(&ctx);
-                self.luma_leaf(cu, t, frozen)?;
+                // Not the last one tried: its samples and levels come back. Tried again, its
+                // block would give the same: RDOQ-light reads the residual contexts at the PB's
+                // start, which the mode bins leave as they are.
+                #[cfg(test)]
+                {
+                    let frozen = rdoq_in_search(speed).then_some(&ctx);
+                    let again = tally::quiet(|| self.luma_leaf(cu, t, frozen))?;
+                    let ([y, ..], [f, ..]) = (cu.cbf, cand.cbf);
+                    assert_eq!((again, y), (d, f));
+                    let at = kept_tu_at(root.log2)?;
+                    assert!(self.is_kept(at, 0..1, t.x, t.y, t.log2, f & t.bit() != 0));
+                }
+                self.copy_kept(kept_tu_at(root.log2)?, 0..1, t.x, t.y, t.log2, false)?;
             }
             ctx = c;
             self.frame.fill_intra_mode(t.x, t.y, 4, 4, m as u8)?;
@@ -1397,6 +1523,7 @@ impl Coder<'_> {
             _ => &[0, 1, 2, 3, 4],
         };
         let slow = rdoq_in_search(self.speed);
+        let at = chroma_kept_at(cu.log2)?;
         let mut best: Option<(u64, u32, u64, [u32; 3])> = None;
         for &icpm in icpms {
             let mut cand = *cu;
@@ -1404,9 +1531,16 @@ impl Coder<'_> {
             cand.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
             let mut run = self.ctx.clone();
             let d = self.chroma_tt(&mut cand, root, slow.then_some(&mut run))?;
-            let r = self.rate(&cand, Part::Chroma)?;
-            let j = rd_cost(d, self.lambda, r);
+            // A single candidate wins without its J.
+            let j = if icpms.len() > 1 {
+                rd_cost(d, self.lambda, self.rate(&cand, Part::Chroma)?)
+            } else {
+                0
+            };
             if best.is_none_or(|(bj, bi, ..)| (j, icpm) < (bj, bi)) {
+                if icpm != 4 {
+                    self.copy_kept(at, 1..3, cu.x0, cu.y0, cu.log2, true)?;
+                }
                 best = Some((j, icpm, d, cand.cbf));
             }
         }
@@ -1415,9 +1549,18 @@ impl Coder<'_> {
         cu.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
         cu.cbf = cbf;
         if icpm != 4 {
-            // Not the last one tried: its blocks again, which gives the same levels.
-            let mut run = self.ctx.clone();
-            self.chroma_tt(cu, root, slow.then_some(&mut run))?;
+            // Not the last one tried: its samples and levels come back. Tried again from the same
+            // contexts, its blocks would give the same. The check of test builds compares the
+            // SSE, cbfs and samples; the levels are those of the kept copy in either build.
+            #[cfg(test)]
+            {
+                let (mut again, mut run) = (*cu, self.ctx.clone());
+                let r = slow.then_some(&mut run);
+                let d_again = tally::quiet(|| self.chroma_tt(&mut again, root, r))?;
+                assert_eq!((d_again, again.cbf), (d, cbf));
+                assert!(self.is_kept(at, 1..3, cu.x0, cu.y0, cu.log2, false));
+            }
+            self.copy_kept(at, 1..3, cu.x0, cu.y0, cu.log2, false)?;
         }
         Ok(d)
     }
@@ -1687,31 +1830,28 @@ impl Coder<'_> {
     /// and Cr of the block of `log2` at (x0, y0), and their levels in the record.
     fn keep(&mut self, x0: usize, y0: usize, log2: u32, depth: u32, save: bool) -> Result<()> {
         let at = *KEPT_AT.get(depth as usize).ok_or(BAD)?;
-        self.copy_kept(at, 3, x0, y0, log2, save)
+        self.copy_kept(at, 0..3, x0, y0, log2, save)
     }
 
     /// Saves (`save`) or restores the kept copy of transform tree node `t`: its samples and
     /// levels, of luma at 8x8 and of Y, Cb and Cr above (where the search tries chroma).
     fn keep_tu(&mut self, t: Node, save: bool) -> Result<()> {
-        let i = (t.log2 as usize).checked_sub(3).ok_or(BAD)?;
-        let at = *KEPT_TU_AT.get(i).ok_or(BAD)?;
         let planes = if t.log2 > 3 { 3 } else { 1 };
-        self.copy_kept(at, planes, t.x, t.y, t.log2, save)
+        self.copy_kept(kept_tu_at(t.log2)?, 0..planes, t.x, t.y, t.log2, save)
     }
 
-    /// Saves (`save`) or restores the kept values from `at` on: the samples of the first
-    /// `planes` of Y, Cb and Cr of the block of `log2` at (x0, y0), and their levels in the
-    /// record.
+    /// Saves (`save`) or restores the kept values from `at` on: the samples of `planes` (0 to 2
+    /// for Y, Cb and Cr) of the block of `log2` at (x0, y0), and their levels in the record.
     fn copy_kept(
         &mut self,
         mut at: usize,
-        planes: usize,
+        planes: Range<usize>,
         x0: usize,
         y0: usize,
         log2: u32,
         save: bool,
     ) -> Result<()> {
-        for c in 0..planes {
+        for c in planes {
             let (x, y, l) = component(c, x0, y0, log2);
             let n = 1usize << l;
             let len = n * n;
@@ -1735,6 +1875,38 @@ impl Coder<'_> {
             at += len;
         }
         Ok(())
+    }
+
+    /// Whether the samples of `planes` of the block of `log2` at (x0, y0), and with `levels`
+    /// their levels in the record, equal the kept values from `at` on (test builds).
+    #[cfg(test)]
+    fn is_kept(
+        &self,
+        mut at: usize,
+        planes: Range<usize>,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        levels: bool,
+    ) -> bool {
+        let work = &self.work;
+        for c in planes {
+            let (x, y, l) = component(c, x0, y0, log2);
+            let (n, stride) = (1usize << l, self.frame.stride[c]);
+            for j in 0..n {
+                let row = (y + j) * stride + x;
+                let kept = at + j * n;
+                if self.frame.planes[c][row..row + n] != work.kept_samples[kept..kept + n] {
+                    return false;
+                }
+            }
+            let (off, len) = (lv_off(c, x0, y0), n * n);
+            if levels && work.levels[off..off + len] != work.kept_levels[at..at + len] {
+                return false;
+            }
+            at += len;
+        }
+        true
     }
 
     /// Copies the levels of component `c`, a block of `l` (log2), into the record at the
@@ -2032,6 +2204,14 @@ mod tally {
         for blk in 0..4 {
             tt(cu, t.child(blk).unwrap());
         }
+    }
+
+    /// `f` without counting: a check of test builds that tries a unit again.
+    pub(super) fn quiet<T>(f: impl FnOnce() -> T) -> T {
+        let saved = COUNTS.with(Cell::get);
+        let r = f();
+        COUNTS.with(|t| t.set(saved));
+        r
     }
 
     pub(super) fn ctx(a: &Contexts, b: &Contexts) {
