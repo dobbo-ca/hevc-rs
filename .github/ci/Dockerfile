@@ -250,7 +250,8 @@ ENV CARGO_NET_OFFLINE=true
 # parameter sets and the first intra slices. hvcc: a split byte, a minimal hvcC record with one
 # SPS array, and one length-prefixed AUD sample. params: the SPS bytes with no start code or NAL
 # header. heic: the first 20 HEIC corpus files under 64 KiB, plus the `mini` box files (C71 and
-# both lightning_mini). Fuzz-grown files are added by fuzz.yml.
+# both lightning_mini). Fuzz-grown files are added by fuzz.yml. A corpus file missing from the
+# cache mount gives no seed rather than a failed build: the targets still run.
 FROM fuzz-tools AS fuzz
 COPY . .
 COPY --from=data /data.list /data.list
@@ -264,9 +265,9 @@ RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
     && printf '\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244' > tests/fuzz/seeds/params/sps.bin \
     && printf '\064\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\377\001\041\000\001\000\030\102\001\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244\000\000\000\003\106\001\120' > tests/fuzz/seeds/hvcc/hvcc.bin \
     && head -n 20 /data.list | while IFS= read -r f; do \
-         n=${f#./}; head -c 65536 "/data/x/$n" > "tests/fuzz/seeds/annexb/$(echo "$n" | tr / _)"; \
+         n=${f#./}; [ ! -f "/data/x/$n" ] || head -c 65536 "/data/x/$n" > "tests/fuzz/seeds/annexb/$(echo "$n" | tr / _)"; \
        done \
-    && (cd /heic/x && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname "*mini*" -o -name C71.heic \) | sort; }) | while IFS= read -r f; do \
+    && (cd /heic/x 2> /dev/null && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname "*mini*" -o -name C71.heic \) | sort; } || true) | while IFS= read -r f; do \
          n=${f#./}; cp "/heic/x/$n" "tests/fuzz/seeds/heic/$(echo "$n" | tr / _)"; \
        done \
     && cp tests/fuzz/seeds/annexb/* tests/fuzz/seeds/probe/ \
