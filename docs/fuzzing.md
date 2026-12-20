@@ -22,11 +22,21 @@ All targets run with `-rss_limit_mb=2048 -malloc_limit_mb=512`, so an allocation
 limits is a crash. The malloc limit needs the sanitizer's allocator hooks, which both the
 x86_64 jobs and the `fuzz-arm64` jobs have (default sanitizer).
 
-Seeds are made in the image build (`.github/ci/Dockerfile`, stage `fuzz`), one directory per
+Seeds are made in the image build (`.github/ci/Dockerfile`, stages `data`, `heic-data` and `fuzz`), one directory per
 target, and are not kept in git. `annexb`, `probe` and `decode` get a hand-written VPS, the start
-of an SPS and an AUD, plus the first 64 KiB of the first 20 conformance streams from the data
-cache. `heic` gets the first 20 files under 64 KiB of the HEIC corpus and its `mini` box files (C71 and both `lightning_mini.heif`). `hvcc` gets one minimal `hvcC` record with a sample, `params` the SPS bytes alone. The
+of an SPS and an AUD, plus the first 64 KiB of the first 20 conformance streams. `heic` gets the first 20 files under 64 KiB of the HEIC corpus and its `mini` box files (C71 and both `lightning_mini.heif`). `hvcc` gets one minimal `hvcC` record with a sample, `params` the SPS bytes alone. The
 `transform_tiers`, `intra_tiers`, `sao_tiers`, `deblock_tiers`, `fdct_tiers`, `satd_tiers` and `quant_tiers` have no seeds: their seed directories start empty. The workflow adds the files of `tests/data/fuzz-grown` and keeps each target's corpus between runs.
+
+The corpus seeds (20 per Annex B target; up to 20 small HEIC files plus the `mini` files for
+`heic`) are cut in the `data` and `heic-data` stages from the downloaded corpora and kept in those
+layers, so a job that restores the layers from the Actions cache gets the same seeds without
+downloading. A missing corpus file fails the build. The build log prints one line per target,
+`corpus seeds <target>: N`, for `annexb`, `probe`, `decode` and `heic`.
+
+A scheduled run with a failed or cancelled job opens the issue "Scheduled fuzz run failed"
+(label `scheduled-failure`) with the run link, the date and the failed jobs, or adds a comment to
+it while it is open (job `alert`). A green run does nothing. The dispatch input `alert` does the
+same for a manual run, to test it.
 
 `.github/workflows/fuzz.yml` runs weekly on Tuesday at 12:23 UTC (the slot is not shared with
 another crate) and on `workflow_dispatch`, never on push or pull request. The dispatch input

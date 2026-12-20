@@ -128,11 +128,13 @@ ENV CARGO_NET_OFFLINE=true
 
 # The public corpus (tests/parity/corpus.toml: sizes and SHA-256 are checked, "TODO" is printed
 # instead) in a cache mount, so a build downloads it once. sharing=locked: two builds never
-# download at once. Only a list of the bitstream files reaches the layer; the stages that read the
-# corpus mount the same cache and depend on this stage through that list.
+# download at once. A list of the bitstream files and the fuzz seeds (/seeds/annexb: the first
+# 64 KiB of the first 20 listed streams) reach the layer; the stages that read the corpus mount
+# the same cache and depend on this stage through that list.
 # A cache mount is not saved to the Actions cache, and each hosted job starts a new builder, so the
 # mount is empty there. CORPUS_RUN (the workflow run id) makes the fetch run again in each build,
 # so a fetch layer restored from the Actions cache never leaves the readers with an empty mount.
+# The fuzz stage reads only /seeds, which a restored layer carries, so fuzz.yml does not set it.
 FROM debian:bookworm-slim AS data
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates unzip \
     && rm -rf /var/lib/apt/lists/*
@@ -141,12 +143,17 @@ ARG CORPUS_RUN=0
 RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked \
     echo "corpus run $CORPUS_RUN" && sh /parity/fetch.sh /parity/corpus.toml /data \
     && (cd /data/x && find . -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort) > /data.list \
-    && wc -l /data.list
+    && wc -l /data.list \
+    && mkdir -p /seeds/annexb \
+    && head -n 20 /data.list | while IFS= read -r f; do \
+         n=${f#./}; head -c 65536 "/data/x/$n" > "/seeds/annexb/$(echo "$n" | tr / _)" || exit 1; \
+       done
 
 # The public HEIC/HEIF corpus (tests/parity/heic-corpus.toml: blobless sparse git checkouts at
 # pinned commits, only *.heic *.heif *.hif) in a second cache mount, so a build downloads it once.
-# sharing=locked: two builds never download at once. Only a list of the files reaches the layer;
-# the stage that reads the corpus mounts the same cache and depends on this stage through that
+# sharing=locked: two builds never download at once. A list of the files and the fuzz seeds
+# (/seeds/heic: the first 20 files under 64 KiB and the `mini` box files) reach the layer; the
+# stage that reads the corpus mounts the same cache and depends on this stage through that
 # list. git-lfs is for the LFS sources. CORPUS_RUN: as for `data` above.
 FROM debian:bookworm-slim AS heic-data
 RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs ca-certificates \
@@ -155,7 +162,11 @@ COPY tests/parity/heic-fetch.sh tests/parity/heic-corpus.toml /parity/
 ARG CORPUS_RUN=0
 RUN --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked \
     echo "corpus run $CORPUS_RUN" && sh /parity/heic-fetch.sh /parity/heic-corpus.toml /heic \
-    && (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list
+    && (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list \
+    && mkdir -p /seeds/heic \
+    && (cd /heic/x && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname '*mini*' -o -name C71.heic \) | sort; }) | while IFS= read -r f; do \
+         n=${f#./}; cp "/heic/x/$n" "/seeds/heic/$(echo "$n" | tr / _)" || exit 1; \
+       done
 
 # The photographs of the encoder bench (tests/parity/enc-photos.txt: CC0 or public domain, from
 # Wikimedia Commons), each converted by ffmpeg to one 1920x1080 8-bit 4:2:0 picture
@@ -246,32 +257,29 @@ ENV CARGO_NET_OFFLINE=true
 
 # Seeds, one directory per target (the formats differ). annexb, probe and decode: a few tiny
 # hand-written Annex B streams (a VPS, the start of an SPS, an AUD) and the first 64 KiB (the
-# fuzz -max_len) of the first 20 conformance streams from the data cache, which hold the
-# parameter sets and the first intra slices. hvcc: a split byte, a minimal hvcC record with one
-# SPS array, and one length-prefixed AUD sample. params: the SPS bytes with no start code or NAL
-# header. heic: the first 20 HEIC corpus files under 64 KiB, plus the `mini` box files (C71 and
-# both lightning_mini). Fuzz-grown files are added by fuzz.yml. A corpus file missing from the
-# cache mount gives no seed rather than a failed build: the targets still run.
+# fuzz -max_len) of the first 20 conformance streams, which hold the parameter sets and the first
+# intra slices. hvcc: a split byte, a minimal hvcC record with one SPS array, and one
+# length-prefixed AUD sample. params: the SPS bytes with no start code or NAL header. heic: the
+# first 20 HEIC corpus files under 64 KiB, plus the `mini` box files (C71 and both
+# lightning_mini). The corpus seeds are made in the `data` and `heic-data` layers, not read from
+# the cache mounts, so a layer restored from the Actions cache still has them; the build prints
+# their count per target (the hand-written seeds not counted). Fuzz-grown files are added by
+# fuzz.yml.
 FROM fuzz-tools AS fuzz
 COPY . .
-COPY --from=data /data.list /data.list
-COPY --from=heic-data /heic.list /heic.list
-RUN --mount=type=cache,id=hevc-rs-data,target=/data,sharing=locked,readonly \
-    --mount=type=cache,id=hevc-rs-heic-data,target=/heic,sharing=locked,readonly \
-    mkdir -p tests/fuzz/seeds/annexb tests/fuzz/seeds/probe tests/fuzz/seeds/decode tests/fuzz/seeds/hvcc tests/fuzz/seeds/params tests/fuzz/seeds/heic tests/fuzz/seeds/transform_tiers tests/fuzz/seeds/intra_tiers tests/fuzz/seeds/sao_tiers tests/fuzz/seeds/deblock_tiers tests/fuzz/seeds/fdct_tiers tests/fuzz/seeds/satd_tiers tests/fuzz/seeds/quant_tiers \
+COPY --from=data /seeds/ tests/fuzz/seeds/
+COPY --from=heic-data /seeds/ tests/fuzz/seeds/
+RUN mkdir -p tests/fuzz/seeds/annexb tests/fuzz/seeds/probe tests/fuzz/seeds/decode tests/fuzz/seeds/hvcc tests/fuzz/seeds/params tests/fuzz/seeds/heic tests/fuzz/seeds/transform_tiers tests/fuzz/seeds/intra_tiers tests/fuzz/seeds/sao_tiers tests/fuzz/seeds/deblock_tiers tests/fuzz/seeds/fdct_tiers tests/fuzz/seeds/satd_tiers tests/fuzz/seeds/quant_tiers \
     && printf '\000\000\000\001\100\001\014\001\377\377\001\140\000\000\003\000\220\000\000\003\000\000\003\000\135\254\131' > tests/fuzz/seeds/annexb/vps.bit \
     && printf '\000\000\000\001\102\001\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244' > tests/fuzz/seeds/annexb/sps.bit \
     && printf '\000\000\001\106\001\120' > tests/fuzz/seeds/annexb/aud.bit \
     && printf '\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244' > tests/fuzz/seeds/params/sps.bin \
     && printf '\064\001\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\377\001\041\000\001\000\030\102\001\001\001\140\000\000\000\220\000\000\000\000\000\135\240\002\200\200\055\026\131\131\244\000\000\000\003\106\001\120' > tests/fuzz/seeds/hvcc/hvcc.bin \
-    && head -n 20 /data.list | while IFS= read -r f; do \
-         n=${f#./}; [ ! -f "/data/x/$n" ] || head -c 65536 "/data/x/$n" > "tests/fuzz/seeds/annexb/$(echo "$n" | tr / _)"; \
-       done \
-    && (cd /heic/x 2> /dev/null && { find . -type f -size -64k | sort | head -n 20; find . -type f \( -iname "*mini*" -o -name C71.heic \) | sort; } || true) | while IFS= read -r f; do \
-         n=${f#./}; cp "/heic/x/$n" "tests/fuzz/seeds/heic/$(echo "$n" | tr / _)"; \
-       done \
     && cp tests/fuzz/seeds/annexb/* tests/fuzz/seeds/probe/ \
     && cp tests/fuzz/seeds/annexb/* tests/fuzz/seeds/decode/ \
+    && for t in annexb probe decode heic; do \
+         echo "corpus seeds $t: $(ls tests/fuzz/seeds/$t | grep -cvx -e vps.bit -e sps.bit -e aud.bit)"; \
+       done \
     && cargo +nightly fuzz build --fuzz-dir tests/fuzz
 
 # The tier targets built natively on an arm64 runner (default sanitizer), run by fuzz.yml
