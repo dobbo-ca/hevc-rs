@@ -27,7 +27,7 @@ use super::ps::{
     INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
 };
 use super::quant::quantize;
-use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, sqrt_lambda_q8};
+use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, satd_px, sqrt_lambda_q8};
 use super::rdoq::{Rd, rdoq};
 use super::residual::residual_coding;
 use super::sei::{Sei, prefix_sei, sei_bound};
@@ -1719,9 +1719,9 @@ impl Coder<'_> {
             for (j, row) in kept.chunks_exact_mut(n).enumerate() {
                 let samples = self.frame.row_mut(c, x, y + j, n)?;
                 if save {
-                    copy(row, samples);
+                    intra::copy_row(row, samples);
                 } else {
-                    copy(samples, row);
+                    intra::copy_row(samples, row);
                 }
             }
             let off = lv_off(c, x0, y0);
@@ -1809,12 +1809,15 @@ impl Coder<'_> {
         let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
         let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
         let stride = *self.frame.stride.get(c).ok_or(BAD)?;
-        for j in 0..n {
-            let row = (y + j) * stride + x;
-            for i in 0..n {
-                let s = get(orig, j * n + i)?;
-                let p = get(plane, row + i)?;
-                put(&mut self.blk, j * n + i, i32::from(s) - i32::from(p))?;
+        let orig = orig.get(..n * n).ok_or(BAD)?;
+        let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
+        let rows = orig.chunks_exact(n).zip(blk.chunks_exact_mut(n));
+        for (j, (o, b)) in rows.enumerate() {
+            let row = y.checked_add(j).and_then(|r| r.checked_mul(stride));
+            let row = row.and_then(|r| r.checked_add(x)).ok_or(BAD)?;
+            let p = plane.get(row..).and_then(|p| p.get(..n)).ok_or(BAD)?;
+            for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
+                *d = i32::from(s) - i32::from(q);
             }
         }
         Ok(())
@@ -1843,14 +1846,15 @@ impl Coder<'_> {
             return quantize(out, tu.qp, l, tu.bit_depth);
         };
         forward(&self.blk, l, tu.bit_depth, tu.dst, &mut self.coef)?;
-        copy(out, &self.coef);
+        copy(out.get_mut(..1 << (2 * l)).ok_or(BAD)?, &self.coef);
         if !quantize(out, tu.qp, l, tu.bit_depth)? {
             return Ok(false);
         }
         let w = *self.w.get(c).ok_or(BAD)?;
         let rd = Rd::new(self.lambda, w, tu.qp, tu.bit_depth, l)?;
         count_rdoq();
-        if rdoq(&self.coef, out, &res_params(c, l, mode), ctx, cbf, &rd)? {
+        let rp = res_params(c, l, mode);
+        if rdoq(&self.coef, out, &rp, ctx, cbf, &rd, &mut self.res)? {
             rdoq_changed();
         }
         let n = 1usize << (2 * l);
@@ -1866,8 +1870,19 @@ impl Coder<'_> {
         for &(x, y) in units {
             self.load_source(c, x, y, l)?;
             intra::predict::<true>(&mut self.pred, self.frame, self.act, c, x, y, l, mode)?;
-            self.diff(c, x, y, l)?;
-            sum = sum.saturating_add(satd(&self.blk, l)?);
+            let orig = self.orig.get(c).ok_or(BAD)?;
+            let plane = self.frame.planes.get(c).ok_or(BAD)?;
+            let stride = *self.frame.stride.get(c).ok_or(BAD)?;
+            let at = y.checked_mul(stride).and_then(|r| r.checked_add(x));
+            let px = at.and_then(|at| satd_px(orig, plane, at, stride, l));
+            let s = match px {
+                Some(s) => s,
+                None => {
+                    self.diff(c, x, y, l)?;
+                    satd(&self.blk, l)?
+                }
+            };
+            sum = sum.saturating_add(s);
         }
         Ok(sum)
     }

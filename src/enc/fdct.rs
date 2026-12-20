@@ -7,16 +7,23 @@
 //! from the DCT table; it gives the same integers as the plain matrix product, which the tests
 //! check against.
 //!
-//! Range: with `|r| <= 2^B - 1` (B = bit_depth, at most 10) and n = 32, every partial sum of a
+//! Range: with `|r| <= 2^B - 1` (B = bit_depth, at most 10), every row k of the n-point matrix
+//! has `sum_j |M(k, j)| <= 64 * n`, with equality for rows 0 and n / 2 (the other rows of the
+//! 32-point DCT sum to at most 1904, the rows of the DST to at most 242). Every partial sum of a
 //! stage is a sum of products `M * x` whose absolute values add up to at most
-//! `sum_j |M(k, j)| * max|x| <= 32 * 90 * max|x|`: each butterfly level doubles the bound on the
-//! inputs and halves the number of terms. Stage 1 sums stay below `32 * 90 * 1023 < 2^22`, its
-//! outputs (shift1 >= log2 + B - 9) below `90 * 2^9 + 1 = 46081 < 2^16`, and stage 2 sums below
-//! `32 * 90 * 46081 + 2^10 < 2^27`, all inside `i32`; smaller blocks and the DST (four products
-//! with |M| <= 84) have smaller bounds. Out-of-range residuals wrap (the arithmetic uses
-//! `wrapping_*`): the result is then unspecified, but nothing panics.
+//! `sum_j |M(k, j)| * max|x|`: each butterfly level doubles the bound on the inputs and halves
+//! the number of terms. Stage 1 sums stay at or below `64 * n * (2^B - 1) < 2^22`, its outputs
+//! (shift1 = log2 + B - 9) at or below `2^15 - 2^(15 - B)` (32736 at 10 bits), so they fit i16,
+//! which the SIMD kernels rely on, and stage 2 sums stay below `64 * 32 * 32736 + 2^10 < 2^27`,
+//! all inside `i32`. Out-of-range residuals wrap (the arithmetic uses `wrapping_*`): the result
+//! is then unspecified, differs between the SIMD tiers, but nothing panics.
+//!
+//! The SIMD tiers (`super::x86`, `super::arm`) compute the plain matrix product of both stages
+//! with i16 inputs and i32 sums; inside the range above that is the same integers as the
+//! butterflies (`tests::tiers_match_scalar`).
 
 use crate::error::{Error, Result};
+use crate::simd::{self, Tier};
 use crate::transform::{DCT, DST};
 
 const BAD: Error = Error::InvalidInput("forward transform");
@@ -109,6 +116,18 @@ pub(crate) fn forward(
     dst: bool,
     out: &mut [i32],
 ) -> Result<()> {
+    forward_in(simd::tier(), res, log2, bit_depth, dst, out)
+}
+
+/// [`forward`] on an explicit tier.
+fn forward_in(
+    tier: Tier,
+    res: &[i32],
+    log2: u32,
+    bit_depth: u32,
+    dst: bool,
+    out: &mut [i32],
+) -> Result<()> {
     if !(2..=5).contains(&log2) || !(8..=10).contains(&bit_depth) || (dst && log2 != 2) {
         return Err(BAD);
     }
@@ -117,6 +136,9 @@ pub(crate) fn forward(
         return Err(BAD);
     }
     let (shift1, shift2) = (log2 + bit_depth - 9, log2 + 6);
+    if forward_simd(tier, res, log2, dst, (shift1, shift2), out) {
+        return Ok(());
+    }
     match log2 {
         2 => forward_n::<4>(res, dst, shift1, shift2, out),
         3 => forward_n::<8>(res, dst, shift1, shift2, out),
@@ -124,6 +146,49 @@ pub(crate) fn forward(
         _ => forward_n::<32>(res, dst, shift1, shift2, out),
     }
     Ok(())
+}
+
+/// The transform of [`forward`] by the SIMD tier; false when `tier` has no kernel (scalar, or
+/// not detected here). The arguments are validated: `res` and `out` have at least n * n
+/// entries, `log2` is 2 to 5 and `dst` only with 2, `shifts` are (shift1, shift2).
+#[allow(unsafe_code)]
+fn forward_simd(
+    tier: Tier,
+    res: &[i32],
+    log2: u32,
+    dst: bool,
+    shifts: (u32, u32),
+    out: &mut [i32],
+) -> bool {
+    match tier {
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx512 if std::arch::is_x86_feature_detected!("avx2") => {
+            // SAFETY: the guard above found AVX2 on this CPU, the only feature the kernel
+            // enables (Avx512 implies it, see src/simd/mod.rs); the arguments are validated
+            // (forward_in).
+            unsafe { super::x86::forward(res, log2, dst, shifts, out) };
+            true
+        }
+        #[cfg(target_arch = "aarch64")]
+        Tier::Neon if std::arch::is_aarch64_feature_detected!("neon") => {
+            // SAFETY: the guard above found NEON on this CPU, the only feature the kernel
+            // enables; the arguments are validated (forward_in).
+            unsafe { super::arm::forward(res, log2, dst, shifts, out) };
+            true
+        }
+        _ => false,
+    }
+}
+
+/// M(k, j) of the n-point forward transform: `DST[k][j]`, or `DCT[k * 32 / n][j]`. For the
+/// tables of the SIMD kernels, evaluated at compile time.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[allow(clippy::indexing_slicing)]
+pub(super) const fn m(n: usize, dst: bool, k: usize, j: usize) -> i32 {
+    match dst {
+        true => DST[k][j],
+        false => DCT[k * (32 / n)][j],
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +398,75 @@ mod tests {
                         forward(res, log2, bit_depth, dst, &mut a).unwrap();
                         forward_matrix(res, log2, bit_depth, dst, &mut b).unwrap();
                         assert_eq!(a, b, "B {bit_depth} log2 {log2} dst {dst} res {res:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `forward_in` of every tier (`Tier::Scalar` runs the butterflies) against
+    /// `forward_matrix`, for every size and kind at 8, 9 and 10 bits, with buffers of 1024
+    /// entries as the encoder passes them (nothing past n * n may change): random residuals over
+    /// the full range, flat +max and -max, a checkerboard, alternating columns, the Hadamard
+    /// patterns `max * H(u, y) * H(v, x)`, and `max * sign M(k, y) * sign M(k, x)` for k = 0, 1,
+    /// n / 2 and n - 1, which reach the stage 1 bound (32736 at 10 bits).
+    #[test]
+    fn tiers_match_scalar() {
+        let avail = simd::available();
+        let mut s = 3u64;
+        let h = |u: usize, i: usize| {
+            if (u & i).count_ones().is_multiple_of(2) {
+                1
+            } else {
+                -1
+            }
+        };
+        for bit_depth in 8..=10u32 {
+            let max = (1i32 << bit_depth) - 1;
+            for log2 in 2..=5u32 {
+                let n = 1usize << log2;
+                let kinds: &[bool] = if log2 == 2 { &[false, true] } else { &[false] };
+                for &dst in kinds {
+                    let mut blocks: Vec<Vec<i32>> = Vec::new();
+                    for _ in 0..500 {
+                        blocks.push(
+                            (0..n * n)
+                                .map(|_| (lcg(&mut s) % (2 * max as u64 + 1)) as i32 - max)
+                                .collect(),
+                        );
+                    }
+                    blocks.push(vec![max; n * n]);
+                    blocks.push(vec![-max; n * n]);
+                    blocks.push(
+                        (0..n * n)
+                            .map(|i| [max, -max][(i / n + i % n) % 2])
+                            .collect(),
+                    );
+                    blocks.push((0..n * n).map(|i| [max, -max][i % 2]).collect());
+                    for (u, v) in [(1, 1), (n - 1, n / 2), (n / 2, 3)] {
+                        let b = (0..n * n).map(|i| max * h(u, i / n) * h(v, i % n));
+                        blocks.push(b.collect());
+                    }
+                    let sign = |k: usize, j: usize| {
+                        let m = if dst { DST[k][j] } else { DCT[k * 32 / n][j] };
+                        if m < 0 { -1 } else { 1 }
+                    };
+                    for k in [0, 1, n / 2, n - 1] {
+                        let b = (0..n * n).map(|i| max * sign(k, i / n) * sign(k, i % n));
+                        blocks.push(b.collect());
+                    }
+                    for res in &blocks {
+                        let mut want = vec![0; n * n];
+                        forward_matrix(res, log2, bit_depth, dst, &mut want).unwrap();
+                        let mut big = res.clone();
+                        big.resize(1024, 7);
+                        for &t in &avail {
+                            let mut got = vec![-1; 1024];
+                            forward_in(t, &big, log2, bit_depth, dst, &mut got).unwrap();
+                            let what = format!("{t:?} B {bit_depth} log2 {log2} dst {dst}");
+                            assert_eq!(got[..n * n], want, "{what} res {res:?}");
+                            assert!(got[n * n..].iter().all(|&v| v == -1), "{what}");
+                        }
                     }
                 }
             }

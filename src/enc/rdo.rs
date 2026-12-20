@@ -5,6 +5,7 @@
 //! Q8, so J = D + lambda * R / 256 is in Q8 of squared sample differences.
 
 use crate::error::{Error, Result};
+use crate::simd::{self, Tier};
 
 const BAD: Error = Error::InvalidInput("rdo");
 
@@ -151,6 +152,57 @@ pub(super) fn satd(diff: &[i32], log2: u32) -> Result<u64> {
     }
 }
 
+/// [`satd`] of `orig` (the `1 << log2` square block, raster) minus the block of `plane` at
+/// `at` (rows `stride` apart), straight from the samples (at most 10 bits) by the SIMD tier.
+/// None when the tier has no kernel or the block is not there: the caller then runs [`satd`]
+/// on the differences.
+pub(super) fn satd_px(
+    orig: &[u16],
+    plane: &[u16],
+    at: usize,
+    stride: usize,
+    log2: u32,
+) -> Option<u64> {
+    satd_px_in(simd::tier(), orig, plane, at, stride, log2)
+}
+
+/// [`satd_px`] on an explicit tier.
+#[allow(unsafe_code)]
+fn satd_px_in(
+    tier: Tier,
+    orig: &[u16],
+    plane: &[u16],
+    at: usize,
+    stride: usize,
+    log2: u32,
+) -> Option<u64> {
+    if !(2..=5).contains(&log2) {
+        return None;
+    }
+    let n = 1usize << log2;
+    if stride < n {
+        return None;
+    }
+    let orig = orig.get(..n * n)?;
+    let len = (n - 1).checked_mul(stride)?.checked_add(n)?;
+    let pred = plane.get(at..at.checked_add(len)?)?;
+    match tier {
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx512 if std::arch::is_x86_feature_detected!("avx2") => {
+            // SAFETY: the guard above found AVX2 on this CPU, the only feature the kernel
+            // enables (Avx512 implies it, see src/simd/mod.rs).
+            unsafe { super::x86::satd(orig, pred, stride, log2) }
+        }
+        #[cfg(target_arch = "aarch64")]
+        Tier::Neon if std::arch::is_aarch64_feature_detected!("neon") => {
+            // SAFETY: the guard above found NEON on this CPU, the only feature the kernel
+            // enables.
+            unsafe { super::arm::satd(orig, pred, stride, log2) }
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,6 +294,78 @@ mod tests {
             assert_eq!(satd(&[r; 16], 2).unwrap(), 8 * r.unsigned_abs() as u64);
         }
         assert!(satd(&[0; 63], 3).is_err() && satd(&[0; 4], 1).is_err());
+    }
+
+    /// `satd_px_in` of every tier against [`reference`]; `Tier::Scalar` has no kernel and runs
+    /// the fallback, `satd` of the differences. Random samples, max against 0 and 0 against
+    /// max, and differences of +-max times a 2-D Hadamard basis pattern (the largest
+    /// intermediates), with the prediction at an offset in a plane with a wider stride that
+    /// ends with the block.
+    #[test]
+    fn satd_tiers_match_scalar() {
+        let avail = simd::available();
+        let mut s = 5u64;
+        // `len` random samples of at most `max`.
+        let mut samples = |len: usize, max: u16| -> Vec<u16> {
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((s >> 33) % (u64::from(max) + 1)) as u16
+                })
+                .collect()
+        };
+        let h = |i: usize, j: usize| (i & j).count_ones().is_multiple_of(2);
+        for bd in [8u32, 10] {
+            let max = (1u16 << bd) - 1;
+            for log2 in 2..=5u32 {
+                let n = 1usize << log2;
+                let t = if log2 >= 3 { 8 } else { 4 };
+                let mut cases: Vec<(Vec<u16>, Vec<u16>)> = Vec::new();
+                for _ in 0..50 {
+                    cases.push((samples(n * n, max), samples(n * n, max)));
+                }
+                cases.push((vec![max; n * n], vec![0; n * n]));
+                cases.push((vec![0; n * n], vec![max; n * n]));
+                for (u, v) in [(0, 0), (1, 2), (t - 1, t - 1), (t / 2, 1), (3, t - 1)] {
+                    for sign in [true, false] {
+                        let block = (0..n * n).map(|k| {
+                            let (i, j) = (k / n % t, k % n % t);
+                            if (h(u, i) == h(v, j)) == sign {
+                                (max, 0)
+                            } else {
+                                (0, max)
+                            }
+                        });
+                        cases.push(block.unzip());
+                    }
+                }
+                let (stride, x0, y0) = (n + 7, 5, 3);
+                let at = y0 * stride + x0;
+                for (orig, pred) in &cases {
+                    let diff: Vec<i32> = orig
+                        .iter()
+                        .zip(pred)
+                        .map(|(&a, &b)| i32::from(a) - i32::from(b))
+                        .collect();
+                    let want = reference(&diff, log2);
+                    assert_eq!(satd(&diff, log2).unwrap(), want, "B {bd} log2 {log2}");
+                    let mut plane = samples(at + (n - 1) * stride + n, max);
+                    for (j, row) in pred.chunks_exact(n).enumerate() {
+                        let start = at + j * stride;
+                        plane[start..start + n].copy_from_slice(row);
+                    }
+                    let short = &plane[..plane.len() - 1];
+                    for &tier in &avail {
+                        let got = satd_px_in(tier, orig, &plane, at, stride, log2);
+                        let want = (tier != Tier::Scalar).then_some(want);
+                        assert_eq!(got, want, "{tier:?} B {bd} log2 {log2}");
+                        assert_eq!(satd_px_in(tier, orig, short, at, stride, log2), None);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

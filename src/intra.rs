@@ -149,12 +149,42 @@ fn predict_in<const ENC: bool>(
         strong,
         bit_depth,
     )?;
+    if ENC {
+        for (y, row) in s.out.iter().take(n).enumerate() {
+            let dst = frame.row_mut(c_idx, x0, y0 + y, n)?;
+            copy_row(dst, row.get(..n).ok_or_else(bad)?);
+        }
+        return Ok(());
+    }
     for (y, row) in s.out.iter().take(n).enumerate() {
         frame
             .row_mut(c_idx, x0, y0 + y, n)?
             .copy_from_slice(row.get(..n).ok_or_else(bad)?);
     }
     Ok(())
+}
+
+/// Copies `from` into `to`, as far as both reach. Rows of 4, 8, 16 or 32 samples are copied as
+/// one fixed-size array, which compiles to vector moves where a slice copy calls memcpy.
+pub(crate) fn copy_row(to: &mut [u16], from: &[u16]) {
+    match to.len().min(from.len()) {
+        4 => copy_n::<4>(to, from),
+        8 => copy_n::<8>(to, from),
+        16 => copy_n::<16>(to, from),
+        32 => copy_n::<32>(to, from),
+        _ => {
+            for (t, &f) in to.iter_mut().zip(from) {
+                *t = f;
+            }
+        }
+    }
+}
+
+/// The first `N` samples of `from` into `to`; both have at least `N`.
+fn copy_n<const N: usize>(to: &mut [u16], from: &[u16]) {
+    if let (Some(t), Some(f)) = (to.first_chunk_mut::<N>(), from.first_chunk::<N>()) {
+        *t = *f;
+    }
 }
 
 /// Everything after the reference gather: filtering (luma only, 8.4.4.2.3), the prediction
