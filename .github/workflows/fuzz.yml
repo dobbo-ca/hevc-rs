@@ -14,6 +14,10 @@ on:
         description: Fail an x86_64 job at once on a runner without AVX-512 F, BW, VL and VNNI, so the tier targets test the AVX-512 kernels (rerun the failed jobs)
         type: boolean
         default: false
+      alert:
+        description: Open the failure issue as a scheduled run does
+        type: boolean
+        default: false
 permissions:
   contents: read
 # A new run waits for the one before it; it does not cancel it.
@@ -88,7 +92,6 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: fuzz
-          build-args: CORPUS_RUN=${{ github.run_id }}-${{ github.run_attempt }}
           load: true
           push: false
           tags: hevc-fuzz:local
@@ -200,3 +203,26 @@ jobs:
         with:
           path: corpus
           key: fuzz-corpus-arm64-${{ matrix.target }}-${{ github.run_id }}
+
+  # A failed or cancelled scheduled run opens the issue "Scheduled fuzz run failed" (label
+  # scheduled-failure), or adds a comment to it while it is open. A green run does nothing.
+  alert:
+    needs: [plan, fuzz, fuzz-arm64]
+    if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && (github.event_name == 'schedule' || inputs.alert)
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+    steps:
+      - run: |
+          failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .name] | join(", ")')
+          body="$RUN_URL ($(date -u +%F)) failed: ${failed:-see the run}"
+          title='Scheduled fuzz run failed'
+          gh label create scheduled-failure --force --description 'A scheduled workflow run failed'
+          n=$(gh issue list --label scheduled-failure --state open --json number,title --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "$title" --label scheduled-failure --body "$body"; fi
