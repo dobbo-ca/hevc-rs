@@ -1,6 +1,7 @@
-//! NEON kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`) and the
-//! SATD of a prediction (`super::rdo`). Safe `#[target_feature]` fns; the arrays come from
-//! slices in safe code and the loads and stores go through `simd::arm`.
+//! NEON kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`), the
+//! SATD of a prediction (`super::rdo`) and the quantizer (`super::quant`). Safe
+//! `#[target_feature]` fns; the arrays come from slices in safe code and the loads and stores
+//! go through `simd::arm`.
 //!
 //! Forward transform: the plain matrix product of both stages with `vmlal_n_s16` (i16 vector
 //! times i16 scalar, added in i32). The residuals (at most 10 bits) and the stage 1 outputs (at
@@ -323,4 +324,35 @@ fn tile8(d: [int16x8_t; 8]) -> u32 {
         acc = vpadalq_s16(acc, vmaxq_s16(vabsq_s16(a), vabsq_s16(b)));
     }
     vaddvq_s32(acc).cast_unsigned()
+}
+
+/// The levels of `super::quant::quantize` in place and whether one is not zero: per
+/// coefficient `min((|c| * scale + offset) >> qbits, 32767 or 32768 when c < 0)` with the sign
+/// of c. The product, the offset and the shift are in unsigned 64-bit lanes (`vmlal_n_u32`,
+/// `|c| <= 2^31`, the sum below 2^47, see `super::quant`); the saturating narrow to u32 keeps
+/// every level above 32768 above it. `coeffs` has a multiple of 4 entries, `scale` < 2^15 and
+/// `qbits` < 64.
+#[target_feature(enable = "neon")]
+pub(super) fn quantize(coeffs: &mut [i32], scale: i64, qbits: u32, offset: i64) -> bool {
+    let scale = scale as u32;
+    let offset = vdupq_n_u64(offset as u64);
+    let sh = vdupq_n_s64(-i64::from(qbits));
+    let pos = vdupq_n_u32(32767);
+    let mut any = vdupq_n_u32(0);
+    for c4 in coeffs.as_chunks_mut::<4>().0 {
+        let c = ld_i32x4(c4);
+        // i32::MIN gives 0x80000000: 2^31 as u32.
+        let a = vreinterpretq_u32_s32(vabsq_s32(c));
+        let lo = vshlq_u64(vmlal_n_u32(offset, vget_low_u32(a), scale), sh);
+        let hi = vshlq_u64(vmlal_high_n_u32(offset, a, scale), sh);
+        let l = vcombine_u32(vqmovn_u64(lo), vqmovn_u64(hi));
+        // 32767, or 32768 where c < 0 (the mask is u32::MAX there).
+        let neg = vcltzq_s32(c);
+        let l = vminq_u32(l, vsubq_u32(pos, neg));
+        any = vorrq_u32(any, l);
+        // (l ^ m) - m: -l where c < 0 (m = -1), l elsewhere.
+        let (l, m) = (vreinterpretq_s32_u32(l), vreinterpretq_s32_u32(neg));
+        st_i32x4(c4, vsubq_s32(veorq_s32(l, m), m));
+    }
+    vmaxvq_u32(any) != 0
 }

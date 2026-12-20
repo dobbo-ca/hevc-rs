@@ -482,12 +482,14 @@ and by browsers. These hold from task E4 and are tested in this crate:
   encoder bench (the `photos` stage, checked in every build): the time of 1 picture of each, and
   one callgrind run over the three. The callgrind files are in the artifact.
 - **SIMD.** The forward transform (`fdct::forward`, AVX2 `madd_epi16` and NEON `vmlal_n_s16`
-  matrix products of both stages) and the SATD of the mode search (`rdo::satd_px`, Hadamard
+  matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
-  pass) have AVX2 and NEON kernels with the same output as the scalar code (docs/safety.md,
-  "SIMD: encoder"); Avx512 runs the AVX2 kernels. The differences of `trial` are taken row by
-  row, the rows of a prediction and of the kept samples are copied as fixed-size arrays, and
-  only the n x n coefficients and the RDOQ levels (in a reused scratch buffer) are copied.
+  pass) and the dead-zone quantizer (`quant::quantize`, the product and the shift in unsigned
+  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`) have AVX2 and NEON kernels with the
+  same output as the scalar code (docs/safety.md, "SIMD: encoder"); Avx512 runs the AVX2
+  kernels. The differences of `trial` are taken row by row, the rows of a prediction and of the
+  kept samples are copied as fixed-size arrays, and only the n x n coefficients and the RDOQ
+  levels (in a reused scratch buffer) are copied.
 - **No work done twice.** A winner is not tried again: the samples and levels of the chosen luma
   unit at trafoDepth 0 (`Default`, `Fast`), NxN PB and chroma mode come back from a kept copy,
   the rest from the result already computed; test builds try them again and compare. The CU's J
