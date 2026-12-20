@@ -2774,16 +2774,19 @@ mod tests {
     /// The trial counts of the search (1920x1080, 8 bit, 4:2:0, QP 26, one thread) at every
     /// speed, per picture and, where there are several, summed, as two markdown tables. The
     /// first: the CUs searched and written by size, each count of the search in total and (in
-    /// brackets) per CU searched, and the counts of the reference sample cache (`CACHE`). In
-    /// this test build every cached prediction checks its samples against a fresh gather, so a
-    /// stale sample fails the test. The second: the NxN searches and wins by the transform
-    /// split of the 2Nx2N CU at depth 0; the NxN searches, luma transform splits and CU splits
-    /// whose J so far has reached the J they compete with, after each PB, child or quadrant; the
-    /// 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0 and those of them with
-    /// cbf_luma 0; and the trials and wins of the MPMs appended to the shortlist. The pictures
-    /// are those of the raw file that the environment variable HEVC_TALLY_YUV names, else the 8
-    /// pictures of `encx bench` (pattern "mix"). Run by the profile job (docs/encoder.md
-    /// section 11); no check on the numbers.
+    /// brackets) per CU searched, the RDOQ-light runs that changed the levels (`RDOQ`, in
+    /// brackets their share of the runs; counted at the guard in the search, so at `Slow` over
+    /// every candidate, also those that lose, and at `Default` and `Fast` in the second coding of
+    /// the chosen CU, also of a CU that a split then beats), and the counts of the reference
+    /// sample cache (`CACHE`). In this test build every cached prediction checks its samples
+    /// against a fresh gather, so a stale sample fails the test. The second: the NxN searches
+    /// and wins by the transform split of the 2Nx2N CU at depth 0; the NxN searches, luma
+    /// transform splits and CU splits whose J so far has reached the J they compete with, after
+    /// each PB, child or quadrant; the 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0
+    /// and those of them with cbf_luma 0; and the trials and wins of the MPMs appended to the
+    /// shortlist. The pictures are those of the raw file that the environment variable
+    /// HEVC_TALLY_YUV names, else the 8 pictures of `encx bench` (pattern "mix"). Run by the
+    /// profile job (docs/encoder.md section 11); no check on the numbers.
     #[test]
     #[ignore]
     fn trial_counts() {
@@ -2843,13 +2846,17 @@ mod tests {
         println!();
         println!(
             "| picture | speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
-             | luma modes | NxN | luma trials | chroma trials | RDOQ runs | TUs reconstructed \
+             | luma modes | NxN | luma trials | chroma trials | RDOQ runs \
+             | RDOQ changed (% of runs) | TUs reconstructed \
              | ref cache hits/misses/uncached/checks |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (name, speed, t) in &rows {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
-            let per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
+            let mut per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
+            let share = 100.0 * t[RDOQ] as f64 / t[RDOQ_RUN] as f64;
+            // After the RDOQ runs (index 5 of `counts`).
+            per[6] = format!("{} ({share:.1}%) | {}", t[RDOQ], per[6]);
             println!(
                 "| {name} | {speed:?} | {} | {} | {} | {} |",
                 cells(t, SEARCH_CU, 4),
