@@ -673,8 +673,8 @@ Global rules for every task:
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
   - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
     from the record by the same generic writer with the CABAC encoder; each CTU's search starts
-    from the writer's contexts. CUs of 64x64 to 8x8 at `Slow`, 32x32 to 8x8 at `Default` and `Fast`
-    (`MAX_CU_LOG2_DEFAULT`, section 12), each with a
+    from the writer's contexts. CUs of 32x32 to 8x8 at every speed (the 64x64 CTB always splits;
+    `MAX_CU_LOG2_SLOW` and `MAX_CU_LOG2_DEFAULT`, section 12), each with a
     transform tree (below). A block that crosses the picture edge splits
     without a flag. The split (its CUs and split_cu_flag 1) is compared with the CU (with
     split_cu_flag 0 where coded); a tie keeps the CU.
@@ -698,7 +698,7 @@ Global rules for every task:
     speed. Each transform unit is predicted from the reconstruction of the ones before it.
     `Slow` searches to depth 2 for every mode on the shortlist; `Default` and `Fast` choose the
     mode at the CU's least depth (0, or 1 for a 64x64 CU), then search depth 1 for that mode
-    only (a 64x64 CU, at `Default` only when `MAX_CU_LOG2_DEFAULT` is 6, keeps its four 32x32
+    only (a 64x64 CU at `Default`, only when `MAX_CU_LOG2_DEFAULT` is 6, keeps its four 32x32
     units). The SPS keeps
     max_transform_hierarchy_depth_intra 2 at every speed. While the split is tried, the
     transform unit's samples, levels, cbfs and contexts are kept and come back when it wins: Y,
@@ -728,22 +728,33 @@ Global rules for every task:
     `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs, transform tree depth 1,
     no NxN. Shortlists are sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and
     `Default`, DM only at `Fast`. The parameter sets are the same at every speed.
-  - Two early exits of the split search (`gate` in `pic.rs`), both on at every speed: no split
-    search when the CU has no coded residual, or when its J is at most K * lambda * area
-    (K = K_Q8_* / 256 per luma sample, K = 1). Each was measured alone against the full search
-    (enc-bench, 8 synthetic 1080p pictures; the RD test's sums):
+  - Two early exits of the split search (`gate` in `pic.rs`): no split search when the CU has no
+    coded residual (on at every speed), or when its J is at most K * lambda * area (K = K_Q8_* /
+    256 per luma sample; off at every speed since 2026-12-19). Each was first measured alone
+    against the full search (enc-bench, 8 synthetic 1080p pictures; the RD test's sums):
     - no residual: time -0.5%, the same bytes and RD sums;
     - K = 1/4: time -4%, bytes +0.002%, the same RD sums;
     - K = 1: time -7%, bytes +0.37%, RD sums +0.03% (`Slow`), -0.01% (`Default`), +0.00%
       (`Fast`).
-    The rule was to keep an exit if it keeps the bytes within +1% and the RD test passes.
+    The rule then was to keep an exit if it keeps the bytes within +1% and the RD test passes,
+    so K = 1 was kept. That rule saw only the bytes at QP 26 on synthetic pictures. Measured
+    2026-12-19 on BD-rate (mix and 3 photos, 4 QPs; x86-64 / arm64), against K = 1:
+    - J bound off: time 1.22 / 1.22, BD-rate -3.66% / -3.74% (one photo -8.5%) at `Default`;
+      1.19 / 1.19 and -3.58% / -3.53% at `Fast`;
+    - K = 1/4: 1.16 / 1.16, -3.64% / -3.63% at `Default`; 1.14 / 1.14, -3.48% / -3.47% at
+      `Fast`: against off, under 5% less time per +0.1% BD-rate on one architecture or both.
+    The J bound fires more easily on a large CU, whose bits are spread over more samples: with
+    it, a 64x64 CU at `Default` lost up to 10% BD-rate on a photo against the split. No K passes
+    the lever rule, so the bound is off. The cbf-0 exit is harmless: with the J bound off at
+    64x64, turning it off there too changes BD-rate by under 0.01%.
   - Levers of the search, each a switch in `gate` so that it can be measured on its own against
     the speed targets of section 11. The value in brackets is the earlier behaviour; any one
     switch may be changed alone and gives a valid stream (not every combination does: a
-    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_DEFAULT`
+    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_*`
     below 3 has no CU size):
     - `K_Q8_SLOW`, `K_Q8_DEFAULT`, `K_Q8_FAST` (256 each): K of the J bound above per speed.
-    - `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Default`; 5 starts at 32x32 as `Fast`
+    - `MAX_CU_LOG2_SLOW`, `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Slow` and at `Default`;
+      5 starts at 32x32 as `Fast`
       does (no 64x64 CU, a CTB always splits).
     - `NXN_NEEDS_CBF` (false): true searches NxN at `Slow` and `Default` only where the 2Nx2N
       CU has a luma cbf 1.
@@ -773,6 +784,8 @@ Global rules for every task:
     | switch | speed | time | bytes (QP 26) | RD sum | BD-rate | on |
     |---|---|---|---|---|---|---|
     | `MAX_CU_LOG2_DEFAULT` 5 | Default | 0.845 / 0.837 | -0.43% / -0.46% | +0.003% | -3.79% / -3.76% | yes |
+    | `MAX_CU_LOG2_SLOW` 5 (J bound off) | Slow | 0.839 / 0.826 | +0.03% / +0.01% | | +0.17% / +0.05% | yes |
+    | `MAX_CU_LOG2_DEFAULT` 6 (J bound off) | Default | 1.217 / 1.217 | -0.05% / -0.02% | | -0.12% / -0.19% | no |
     | `NXN_NEEDS_CBF` true | Slow, Default | 0.987 / 0.992 | -0.02% / 0.00% | 0 | -0.01% / -0.01% | yes |
     | `LUMA_LIST_DEFAULT` 2 | Default | 0.937 / 0.942 | -0.08% / -0.04% | +0.06% | +0.04% / +0.15% | no |
     | `RDOQ_DEFAULT` `Final` | Default | 0.880 / 0.885 | +0.08% / +0.04% | +0.21% | +0.51% / +0.53% | no |
@@ -789,7 +802,8 @@ Global rules for every task:
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
-    `Default`, transform splits into depth 2 at `Slow`) and that the search's contexts equal the
+    `Default`, transform splits into depth 2 at `Slow` only while it searches 64x64 CUs: in smaller
+    CUs the CU split wins on its inputs) and that the search's contexts equal the
     writer's after every CTU.
   - The same tally counts the trials of the search: CUs searched by size, SATD mode costs, 2Nx2N
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,

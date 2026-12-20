@@ -616,8 +616,9 @@ mod gate {
 
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
     pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
-    /// Do not search the split of a block whose 2Nx2N J is at most [`bound`].
-    pub(super) const SKIP_SPLIT_J_BOUND: bool = true;
+    /// Do not search the split of a block whose 2Nx2N J is at most [`bound`]. Off: on BD-rate
+    /// it costs more than it saves at every K measured (docs/encoder.md section 12).
+    pub(super) const SKIP_SPLIT_J_BOUND: bool = false;
     /// K of [`bound`] in Q8 at `Slow`: the bound is K_Q8 / 256 times lambda per luma sample.
     pub(super) const K_Q8_SLOW: u64 = 256;
     /// K of [`bound`] in Q8 at `Default`; 256 keeps the earlier behaviour.
@@ -627,6 +628,8 @@ mod gate {
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
     pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
+    /// As [`MAX_CU_LOG2_DEFAULT`], at `Slow` (6 is the earlier behaviour).
+    pub(super) const MAX_CU_LOG2_SLOW: u32 = 5;
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
     pub(super) const NXN_NEEDS_CBF: bool = true;
@@ -940,7 +943,7 @@ impl Coder<'_> {
             None
         };
         let max_log2 = match self.speed {
-            Speed::Slow => LOG2_CTB,
+            Speed::Slow => gate::MAX_CU_LOG2_SLOW,
             Speed::Default => gate::MAX_CU_LOG2_DEFAULT,
             Speed::Fast => 5,
         };
@@ -2329,13 +2332,15 @@ mod tests {
             }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
-            if speed == Speed::Slow {
-                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
-            } else {
+            // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
+            // smaller CU the split into four CUs wins instead.
+            if speed != Speed::Slow {
                 assert_eq!(t[TU_SPLIT + 1], 0, "{what}: split at depth 1");
+            } else if gate::MAX_CU_LOG2_SLOW == LOG2_CTB {
+                assert!(t[TU_SPLIT + 1] > 0, "{what}: split at depth 1");
             }
             let cu64 = match speed {
-                Speed::Slow => true,
+                Speed::Slow => gate::MAX_CU_LOG2_SLOW == LOG2_CTB,
                 Speed::Default => gate::MAX_CU_LOG2_DEFAULT == LOG2_CTB,
                 Speed::Fast => false,
             };
