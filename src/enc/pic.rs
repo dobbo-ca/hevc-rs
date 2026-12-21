@@ -2079,7 +2079,11 @@ impl Coder<'_> {
             let mut want = [0i16; 1024];
             pix::narrow_scalar(from, want.get_mut(..n).ok_or(BAD)?)?;
             let what = format!("c {c} at ({x}, {y}) log2 {l}");
-            assert_eq!(to[..], want[..n], "levels of the block {what} in the record");
+            assert_eq!(
+                to[..],
+                want[..n],
+                "levels of the block {what} in the record"
+            );
         }
         Ok(())
     }
@@ -2153,7 +2157,11 @@ impl Coder<'_> {
             pix::diff_scalar(orig, plane, at, stride, l, &mut want)?;
             let n = 1usize << l;
             let what = format!("c {c} at ({x}, {y}) log2 {l}");
-            assert_eq!(self.blk[..n * n], want[..n * n], "residual of the block {what}");
+            assert_eq!(
+                self.blk[..n * n],
+                want[..n * n],
+                "residual of the block {what}"
+            );
         }
         Ok(())
     }
@@ -2171,7 +2179,11 @@ impl Coder<'_> {
             pix::diff_scalar(orig, pred, 0, 32, l, &mut want)?;
             let n = 1usize << l;
             let what = format!("c {c} log2 {l}");
-            assert_eq!(self.blk[..n * n], want[..n * n], "residual of the prediction {what}");
+            assert_eq!(
+                self.blk[..n * n],
+                want[..n * n],
+                "residual of the prediction {what}"
+            );
         }
         Ok(())
     }
@@ -2433,7 +2445,11 @@ impl Coder<'_> {
             let mut want = [0i32; 1024];
             let want_ext = pix::copy_extent_scalar(lv, &mut want, l)?;
             let what = format!("c {c} at ({x}, {y}) log2 {l}");
-            assert_eq!(self.blk[..n * n], want[..n * n], "levels of the block {what}");
+            assert_eq!(
+                self.blk[..n * n],
+                want[..n * n],
+                "levels of the block {what}"
+            );
             assert_eq!(ext, want_ext, "extent of the block {what}");
         }
         let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;

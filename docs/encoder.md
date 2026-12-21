@@ -552,7 +552,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   instructions (time save = k x instruction save, k judged at 0.3-0.8); k is not estimated
   further but measured by the A/B of change A.
 - **Pixel loops, change A measured and change B built (2026-12-22).** Change A merged with the
-  time ratios (new / old) of its A/B: `Default` 0.964 / 0.959 on x86_64 and 0.971 / 0.971 on
+  time ratios (new / old, row `all`, at 1 / 4 threads) of its A/B: `Default` 0.964 / 0.959 on x86_64 and 0.971 / 0.971 on
   arm64, `Fast` 0.955 / 0.957 on x86_64 and 0.965 / 0.965 on arm64. The time gain is below the
   central factor 0.6: about 3.6-4.1% at `Default` on x86_64 against A's estimate of 8.1% of the
   instructions, k of about 0.45-0.5 (inferred). Change B (`pix::diff`, `pix::narrow`,

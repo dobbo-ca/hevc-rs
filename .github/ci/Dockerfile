@@ -74,9 +74,9 @@ COPY . .
 FROM native-arm64 AS arm64
 RUN --mount=type=cache,id=hevc-rs-target-arm64,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
-    && cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ \
+    && cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ _matches_scalar \
     && cargo test --locked --target aarch64-unknown-linux-gnu --lib -- --nocapture tier_is_detected_or_forced \
-    && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ \
+    && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --lib -- tiers_ frames_match_scalar simd::tests fuzz_ _matches_scalar \
     && cargo test --locked --target aarch64-unknown-linux-gnu --features fuzzing --test encode \
     && HEVC_SIMD=scalar cargo test --locked --target aarch64-unknown-linux-gnu --features fuzzing --test encode
 

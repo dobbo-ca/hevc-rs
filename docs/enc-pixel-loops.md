@@ -416,7 +416,8 @@ No decoder file changes:
   of n x n, larger, and smaller than the block, strides of the width to the width + 7, every
   position inside and across the edges, random and max samples, nothing past n x n written) and
   `pix::tests::fuzz_tiers_random_bytes`.
-- **Done.** Merged as c205889. The A/B time ratios (new / old): `Default` 0.964 / 0.959 on
+- **Done.** Merged as c205889. The A/B time ratios (new / old, row `all`, at 1 / 4 threads):
+  `Default` 0.964 / 0.959 on
   x86_64 and 0.971 / 0.971 on arm64; `Fast` 0.955 / 0.957 on x86_64 and 0.965 / 0.965 on arm64.
   The time gain is below the central factor of section 7: at `Default` on x86_64, 3.6-4.1%
   against the 8.1% instruction estimate of A, k of about 0.45-0.5 (*inferred*: the instruction
