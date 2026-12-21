@@ -2265,7 +2265,8 @@ impl Coder<'_> {
                     return Ok(true);
                 }
                 // The prediction into the frame, as `trial` leaves it.
-                for (j, row) in self.pred.out_flat().chunks_exact(32).take(n).enumerate() {
+                let rows = self.pred.out_flat().as_chunks::<32>().0;
+                for (j, row) in rows.iter().take(n).enumerate() {
                     let to = self.frame.row_mut(c, x, y + j, n)?;
                     intra::copy_row(to, row.get(..n).ok_or(BAD)?);
                 }
@@ -2310,7 +2311,7 @@ impl Coder<'_> {
         };
         let before = block(&*self);
         let pred: Vec<u16> = if f {
-            let rows = self.pred.out_flat().chunks_exact(32).take(n);
+            let rows = self.pred.out_flat().as_chunks::<32>().0.iter().take(n);
             rows.flat_map(|r| r[..n].to_vec()).collect()
         } else {
             before.clone()
