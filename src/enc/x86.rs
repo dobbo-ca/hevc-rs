@@ -395,3 +395,37 @@ fn level(a: __m256i, scale: __m256i, offset: __m256i, cnt: __m128i, cap: __m256i
     let v = _mm256_srl_epi64(v, cnt);
     _mm256_blendv_epi8(v, cap, _mm256_cmpgt_epi64(v, cap))
 }
+
+/// The sum of squared differences of `super::pix::sse`: `orig` (n * n, raster) minus the block
+/// of `pred` (rows `stride` apart) in i16 (`sub_epi16`, |d| <= 1023 at 10 bits), squared and
+/// added in pairs into i32 lanes (`madd_epi16`); the whole block is at most 1024 * 1023^2 <
+/// 2^31, so no lane wraps. None when a row is not in the slices.
+#[target_feature(enable = "avx2")]
+pub(super) fn sse(orig: &[u16], pred: &[u16], stride: usize, log2: u32) -> Option<u64> {
+    let n = 1usize << log2;
+    let mut acc = _mm_setzero_si128();
+    let mut wide = _mm256_setzero_si256();
+    for (j, o) in orig.chunks_exact(n).enumerate() {
+        let p = pred.get(j.checked_mul(stride)?..)?;
+        match n {
+            4 => {
+                let d = _mm_sub_epi16(ld_u16x4(o.first_chunk()?), ld_u16x4(p.first_chunk()?));
+                acc = _mm_add_epi32(acc, _mm_madd_epi16(d, d));
+            }
+            8 => {
+                let d = _mm_sub_epi16(ld_u16x8(o.first_chunk()?), ld_u16x8(p.first_chunk()?));
+                acc = _mm_add_epi32(acc, _mm_madd_epi16(d, d));
+            }
+            _ => {
+                for (k, o) in o.as_chunks::<16>().0.iter().enumerate() {
+                    let p = p.get(16 * k..)?.first_chunk()?;
+                    let d = _mm256_sub_epi16(ld_u16x16(o), ld_u16x16(p));
+                    wide = _mm256_add_epi32(wide, _mm256_madd_epi16(d, d));
+                }
+            }
+        }
+    }
+    let lo = _mm256_castsi256_si128(wide);
+    let hi = _mm256_extracti128_si256::<1>(wide);
+    Some(hsum(_mm_add_epi32(acc, _mm_add_epi32(lo, hi))))
+}

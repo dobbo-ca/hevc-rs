@@ -356,3 +356,28 @@ pub(super) fn quantize(coeffs: &mut [i32], scale: i64, qbits: u32, offset: i64) 
     }
     vmaxvq_u32(any) != 0
 }
+
+/// The sum of squared differences of `super::pix::sse`: `orig` (n * n, raster) minus the block
+/// of `pred` (rows `stride` apart) as |d| (`vabdq_u16`), squared and added into u32 lanes
+/// (`vmlal_u16`); a lane gets at most 256 squares of at most 1023^2 (10 bits), below 2^32.
+/// None when a row is not in the slices.
+#[target_feature(enable = "neon")]
+pub(super) fn sse(orig: &[u16], pred: &[u16], stride: usize, log2: u32) -> Option<u64> {
+    let n = 1usize << log2;
+    let mut acc = vdupq_n_u32(0);
+    for (j, o) in orig.chunks_exact(n).enumerate() {
+        let p = pred.get(j.checked_mul(stride)?..)?;
+        if n == 4 {
+            let d = vabd_u16(ld_u16x4(o.first_chunk()?), ld_u16x4(p.first_chunk()?));
+            acc = vmlal_u16(acc, d, d);
+            continue;
+        }
+        for (k, o) in o.as_chunks::<8>().0.iter().enumerate() {
+            let p = p.get(8 * k..)?.first_chunk()?;
+            let d = vabdq_u16(ld_u16x8(o), ld_u16x8(p));
+            acc = vmlal_u16(acc, vget_low_u16(d), vget_low_u16(d));
+            acc = vmlal_high_u16(acc, d, d);
+        }
+    }
+    Some(vaddlvq_u32(acc))
+}
