@@ -517,6 +517,13 @@ fn count_recon() {
     tally::add(tally::TU_TRY);
 }
 
+/// The trial counts of the search (test builds): a block of the `Winner` pass, `_k` from
+/// `tally::REUSE` on (cbf 0 reused, cbf 1 reused, coded in full after a change, every block).
+fn count_reuse(_k: usize) {
+    #[cfg(test)]
+    tally::add(tally::REUSE + _k);
+}
+
 /// Sets cbf_cb and cbf_cr of node `t` of `cu` from the nodes below it: 1 where one below is.
 fn chroma_up(cu: &mut Cu, t: Node) {
     for m in cu.cbf.iter_mut().skip(1) {
@@ -577,6 +584,15 @@ struct Tried {
     ctx: Contexts,
     cbf: u32,
     kept: bool,
+}
+
+/// The search's result of the CU that the `Winner` pass codes again ([`Coder::rdoq_tt`],
+/// docs/enc-rdoq-reuse.md): its cbfs after the search, and per component (Y, Cb, Cr) whether
+/// the pass has changed the levels of a block of it, after which the blocks of that component
+/// are coded in full.
+struct Reuse {
+    searched: [u32; 3],
+    dirty: [bool; 3],
 }
 
 /// The search scratch of a picture, of constant size (docs/encoder.md section 4): the record of
@@ -1175,9 +1191,14 @@ impl Coder<'_> {
         let (j, ctx) = if winner && cu.cbf.iter().any(|&m| m != 0) {
             // The chosen modes, transform tree and chroma mode again with RDOQ-light, transform
             // block by transform block in decoding order, from the contexts at the CU's start.
-            // A CU without a coded level would come out the same.
+            // A CU without a coded level would come out the same. Nothing has changed since the
+            // search of the CU, so its blocks reuse the search's result until one changes.
             let (root, mut run) = (Node::root(&cu), self.ctx.clone());
-            let d = self.rdoq_tt(&mut cu, root, &mut run)?;
+            let mut reuse = Reuse {
+                searched: cu.cbf,
+                dirty: [false; 3],
+            };
+            let d = self.rdoq_tt(&mut cu, root, &mut run, Some(&mut reuse))?;
             self.cu_cost(&cu, d, b.q8)?
         } else if let Some(jc) = costed {
             jc
@@ -1410,7 +1431,7 @@ impl Coder<'_> {
     fn luma_tu(&mut self, cu: &mut Cu, t: Node, ctx: &mut Contexts) -> Result<(u64, u64)> {
         // `ctx` holds the luma residual contexts at this block.
         let frozen = rdoq_in_search(self.speed).then_some(&*ctx);
-        let d = self.luma_leaf(cu, t, frozen)?;
+        let d = self.luma_leaf(cu, t, frozen, None)?;
         let mut b = Cost::default();
         write_tt(
             &mut b,
@@ -1495,8 +1516,15 @@ impl Coder<'_> {
 
     /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
     /// node `t` of `cu`: its levels go to the record, its cbf_luma to `cu`. With `frozen`, the
-    /// contexts at the block, the levels are those of RDOQ-light. Returns the weighted SSE.
-    fn luma_leaf(&mut self, cu: &mut Cu, t: Node, frozen: Option<&Contexts>) -> Result<u64> {
+    /// contexts at the block, the levels are those of RDOQ-light; `reuse` as in
+    /// [`Self::code_block`]. Returns the weighted SSE.
+    fn luma_leaf(
+        &mut self,
+        cu: &mut Cu,
+        t: Node,
+        frozen: Option<&Contexts>,
+        reuse: Option<&mut Reuse>,
+    ) -> Result<u64> {
         let mode = cu.mode_at(t.x, t.y)?;
         self.load_source(0, t.x, t.y, t.log2)?;
         let rd = match frozen {
@@ -1506,11 +1534,7 @@ impl Coder<'_> {
             }
             None => None,
         };
-        let f = self.trial(0, t.x, t.y, t.log2, mode, rd)?;
-        if f {
-            self.stash(0, t.x, t.y, t.log2)?;
-            self.recon(0, t.x, t.y, t.log2)?;
-        }
+        let f = self.code_block(0, t, mode, rd, reuse)?;
         let [y, ..] = &mut cu.cbf;
         *y = (*y & !t.bit()) | (u32::from(f) << t.id);
         let [w, ..] = self.w;
@@ -1597,7 +1621,7 @@ impl Coder<'_> {
                 #[cfg(test)]
                 {
                     let frozen = rdoq_in_search(speed).then_some(&ctx);
-                    let again = tally::quiet(|| self.luma_leaf(cu, t, frozen))?;
+                    let again = tally::quiet(|| self.luma_leaf(cu, t, frozen, None))?;
                     let ([y, ..], [f, ..]) = (cu.cbf, cand.cbf);
                     assert_eq!((again, y), (d, f));
                     let at = kept_tu_at(root.log2)?;
@@ -1701,30 +1725,34 @@ impl Coder<'_> {
             chroma_up(cu, t);
             return Ok(d);
         }
-        self.chroma_tu(cu, t, run)
+        self.chroma_tu(cu, t, run, None)
     }
 
     /// The Cb and Cr blocks of node `t` of `cu` (a leaf above 4x4, or an 8x8 node that splits)
-    /// as [`Self::chroma_tt`] codes them, Cb then Cr. Returns the weighted SSE.
-    fn chroma_tu(&mut self, cu: &mut Cu, t: Node, mut run: Option<&mut Contexts>) -> Result<u64> {
+    /// as [`Self::chroma_tt`] codes them, Cb then Cr; `reuse` as in [`Self::code_block`].
+    /// Returns the weighted SSE.
+    fn chroma_tu(
+        &mut self,
+        cu: &mut Cu,
+        t: Node,
+        mut run: Option<&mut Contexts>,
+        mut reuse: Option<&mut Reuse>,
+    ) -> Result<u64> {
         let mut d = 0u64;
         for c in 1..3 {
             let (x, y, l) = component(c, t.x, t.y, t.log2);
             self.load_source(c, x, y, l)?;
-            let f = match run.as_deref() {
+            let rd = match run.as_deref() {
                 Some(k) => {
                     // cbf_cb and cbf_cr of this node: ctxInc is its trafoDepth.
                     let cbf = *k.cbf_cb_cr.get(t.depth as usize).ok_or(BAD)?;
-                    self.trial(c, x, y, l, cu.chroma_mode, Some((k, cbf)))?
+                    Some((k, cbf))
                 }
-                None => self.trial(c, x, y, l, cu.chroma_mode, None)?,
+                None => None,
             };
+            let f = self.code_block(c, t, cu.chroma_mode, rd, reuse.as_deref_mut())?;
             if let Some(k) = run.as_deref_mut() {
                 self.advance(k, c, l, cu.chroma_mode, t.depth)?;
-            }
-            if f {
-                self.stash(c, t.x, t.y, l)?;
-                self.recon(c, x, y, l)?;
             }
             let m = cu.cbf.get_mut(c).ok_or(BAD)?;
             *m = (*m & !t.bit()) | (u32::from(f) << t.id);
@@ -1763,24 +1791,31 @@ impl Coder<'_> {
     /// block is predicted from the new reconstruction of the ones before it, transformed,
     /// quantized and reconstructed; `run` holds the contexts at the block ([`Self::advance`]).
     /// Sets cbf_luma of the leaves and cbf_cb and cbf_cr of every node from the new levels.
-    /// Returns the weighted SSE.
-    fn rdoq_tt(&mut self, cu: &mut Cu, t: Node, run: &mut Contexts) -> Result<u64> {
+    /// `reuse` (the `Winner` pass) as in [`Self::code_block`]. Returns the weighted SSE.
+    fn rdoq_tt(
+        &mut self,
+        cu: &mut Cu,
+        t: Node,
+        run: &mut Contexts,
+        mut reuse: Option<&mut Reuse>,
+    ) -> Result<u64> {
         if cu.split & t.bit() != 0 {
             let mut d = 0u64;
             for blk in 0..4 {
-                d = d.saturating_add(self.rdoq_tt(cu, t.child(blk)?, run)?);
+                let dc = self.rdoq_tt(cu, t.child(blk)?, run, reuse.as_deref_mut())?;
+                d = d.saturating_add(dc);
             }
             if t.log2 == 3 {
-                d = d.saturating_add(self.chroma_tu(cu, t, Some(run))?);
+                d = d.saturating_add(self.chroma_tu(cu, t, Some(run), reuse)?);
             } else {
                 chroma_up(cu, t);
             }
             return Ok(d);
         }
-        let mut d = self.luma_leaf(cu, t, Some(&*run))?;
+        let mut d = self.luma_leaf(cu, t, Some(&*run), reuse.as_deref_mut())?;
         self.advance(run, 0, t.log2, cu.mode_at(t.x, t.y)?, t.depth)?;
         if t.log2 > 2 {
-            d = d.saturating_add(self.chroma_tu(cu, t, Some(run))?);
+            d = d.saturating_add(self.chroma_tu(cu, t, Some(run), reuse)?);
         }
         Ok(d)
     }
@@ -1878,7 +1913,8 @@ impl Coder<'_> {
         if !split {
             let mut run = self.ctx.clone();
             let root = Node::root(&cu);
-            self.rdoq_tt(&mut cu, root, &mut run)?;
+            // The CUs before it were coded again: no reuse.
+            self.rdoq_tt(&mut cu, root, &mut run, None)?;
             write_cu(
                 &mut b,
                 &mut self.ctx,
@@ -2114,6 +2150,21 @@ impl Coder<'_> {
         Ok(())
     }
 
+    /// `blk` = `orig[c]` minus the prediction in the scratch (rows 32 samples apart), a block of
+    /// `l` (log2).
+    fn diff_pred(&mut self, c: usize, l: u32) -> Result<()> {
+        let n = 1usize << l;
+        let orig = self.orig.get(c).ok_or(BAD)?;
+        let pred = self.pred.out_flat();
+        let blk = self.blk.chunks_exact_mut(n).take(n);
+        for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.as_chunks::<32>().0) {
+            for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
+                *d = i32::from(s) - i32::from(q);
+            }
+        }
+        Ok(())
+    }
+
     /// Predicts component `c` over the block of `l` (log2) at (x, y) with `mode` and leaves the
     /// quantized residual of the source in `levels[c]`. True when a level is not zero (the cbf).
     /// With `rd`, the residual contexts at the block and the context of its cbf, the dead-zone
@@ -2130,26 +2181,166 @@ impl Coder<'_> {
         count_trial(c);
         self.predict(c, x, y, l, mode, true)?;
         self.diff(c, x, y, l)?;
-        let tu = self.tu_params(c, l);
-        let out = self.levels.get_mut(c).ok_or(BAD)?;
         let Some((ctx, cbf)) = rd else {
+            let tu = self.tu_params(c, l);
+            let out = self.levels.get_mut(c).ok_or(BAD)?;
             forward(&self.blk, l, tu.bit_depth, tu.dst, out)?;
             return quantize(out, tu.qp, l, tu.bit_depth);
         };
+        Ok(self.rd_levels(c, l, mode, ctx, cbf)?.0)
+    }
+
+    /// The levels of the residual in `blk`, a block of component `c` of `l` (log2) predicted
+    /// with `mode`, in `levels[c]`: the dead-zone levels through RDOQ-light with the residual
+    /// contexts `ctx` at the block and the context `cbf` of its cbf. Returns whether a level is
+    /// not zero (the cbf) and whether RDOQ-light changed them.
+    fn rd_levels(
+        &mut self,
+        c: usize,
+        l: u32,
+        mode: u32,
+        ctx: &Contexts,
+        cbf: Ctx,
+    ) -> Result<(bool, bool)> {
+        let tu = self.tu_params(c, l);
+        let out = self.levels.get_mut(c).ok_or(BAD)?;
         forward(&self.blk, l, tu.bit_depth, tu.dst, &mut self.coef)?;
         copy(out.get_mut(..1 << (2 * l)).ok_or(BAD)?, &self.coef);
         if !quantize(out, tu.qp, l, tu.bit_depth)? {
-            return Ok(false);
+            return Ok((false, false));
         }
         let w = *self.w.get(c).ok_or(BAD)?;
         let rd = Rd::new(self.lambda, w, tu.qp, tu.bit_depth, l)?;
         count_rdoq();
         let rp = res_params(c, l, mode);
-        if rdoq(&self.coef, out, &rp, ctx, cbf, &rd, &mut self.res)? {
+        let changed = rdoq(&self.coef, out, &rp, ctx, cbf, &rd, &mut self.res)?;
+        if changed {
             rdoq_changed();
         }
         let n = 1usize << (2 * l);
-        Ok(out.get(..n).ok_or(BAD)?.iter().any(|&v| v != 0))
+        Ok((out.get(..n).ok_or(BAD)?.iter().any(|&v| v != 0), changed))
+    }
+
+    /// Component `c` of the transform unit at node `t` predicted with `mode`, as
+    /// [`Self::trial`] with `rd`, then its levels stashed and its reconstruction in the frame
+    /// where a level is not zero. True when one is (the cbf).
+    ///
+    /// With `reuse` (the `Winner` pass, `rd` set) and no block of `c` changed before it in the
+    /// CU, the frame and the record hold what the search left, which coding it again would give
+    /// up to RDOQ-light (docs/enc-rdoq-reuse.md): a block of search cbf 0 has dead-zone levels
+    /// all zero again and is not tried; a block of search cbf 1 is predicted into the scratch
+    /// only and its levels are taken again, and where RDOQ-light keeps them, its levels and
+    /// samples stay as they are. Where it changes them, the block is stored as [`Self::trial`]
+    /// would leave it and its component is coded in full from then on. Test builds code each
+    /// reused block again and compare.
+    fn code_block(
+        &mut self,
+        c: usize,
+        t: Node,
+        mode: u32,
+        rd: Option<(&Contexts, Ctx)>,
+        reuse: Option<&mut Reuse>,
+    ) -> Result<bool> {
+        let (x, y, l) = component(c, t.x, t.y, t.log2);
+        if let (Some((ctx, cbf)), Some(r)) = (rd, reuse) {
+            count_reuse(3);
+            if !*r.dirty.get(c).ok_or(BAD)? {
+                let n = 1usize << l;
+                if *r.searched.get(c).ok_or(BAD)? & t.bit() == 0 {
+                    let lv = self.levels.get_mut(c).and_then(|v| v.get_mut(..n * n));
+                    lv.ok_or(BAD)?.fill(0);
+                    count_reuse(0);
+                    #[cfg(test)]
+                    self.check_reuse(c, t, mode, (ctx, cbf), false)?;
+                    return Ok(false);
+                }
+                count_trial(c);
+                self.predict(c, x, y, l, mode, false)?;
+                self.diff_pred(c, l)?;
+                let (f, changed) = self.rd_levels(c, l, mode, ctx, cbf)?;
+                if f && !changed {
+                    count_reuse(1);
+                    #[cfg(test)]
+                    self.check_reuse(c, t, mode, (ctx, cbf), true)?;
+                    return Ok(true);
+                }
+                // The prediction into the frame, as `trial` leaves it.
+                let rows = self.pred.out_flat().as_chunks::<32>().0;
+                for (j, row) in rows.iter().take(n).enumerate() {
+                    let to = self.frame.row_mut(c, x, y + j, n)?;
+                    intra::copy_row(to, row.get(..n).ok_or(BAD)?);
+                }
+                if f {
+                    self.stash(c, t.x, t.y, l)?;
+                    self.recon(c, x, y, l)?;
+                }
+                *r.dirty.get_mut(c).ok_or(BAD)? = true;
+                return Ok(f);
+            }
+            count_reuse(2);
+        }
+        let f = self.trial(c, x, y, l, mode, rd)?;
+        if f {
+            self.stash(c, t.x, t.y, l)?;
+            self.recon(c, x, y, l)?;
+        }
+        Ok(f)
+    }
+
+    /// Test builds: the block of component `c` of node `t` that [`Self::code_block`] reused
+    /// (`f`: its cbf; its prediction in the scratch where 1, in the frame where 0) coded again
+    /// as [`Self::trial`] with `rd`, then stashed and reconstructed, without counting. Its
+    /// prediction, levels, cbf and samples must come out the same, and where its cbf is 1 its
+    /// levels must equal the record.
+    #[cfg(test)]
+    fn check_reuse(
+        &mut self,
+        c: usize,
+        t: Node,
+        mode: u32,
+        rd: (&Contexts, Ctx),
+        f: bool,
+    ) -> Result<()> {
+        let (x, y, l) = component(c, t.x, t.y, t.log2);
+        let n = 1usize << l;
+        let block = |s: &Self| -> Vec<u16> {
+            let stride = s.frame.stride[c];
+            let rows = (0..n).map(|j| (y + j) * stride + x);
+            rows.flat_map(|r| s.frame.planes[c][r..r + n].to_vec())
+                .collect()
+        };
+        let before = block(&*self);
+        let pred: Vec<u16> = if f {
+            let rows = self.pred.out_flat().as_chunks::<32>().0.iter().take(n);
+            rows.flat_map(|r| r[..n].to_vec()).collect()
+        } else {
+            before.clone()
+        };
+        let levels = self.levels[c][..n * n].to_vec();
+        let off = lv_off(c, t.x, t.y);
+        let record = self.work.levels[off..off + n * n].to_vec();
+        let what = format!("reused block c {c} at ({x}, {y}) log2 {l}");
+        let again = tally::quiet(|| -> Result<bool> {
+            let again = self.trial(c, x, y, l, mode, Some(rd))?;
+            assert_eq!(block(&*self), pred, "prediction of the {what}");
+            if again {
+                self.stash(c, t.x, t.y, l)?;
+                self.recon(c, x, y, l)?;
+            }
+            Ok(again)
+        })?;
+        assert_eq!(again, f, "cbf of the {what}");
+        assert_eq!(
+            self.levels[c][..n * n].to_vec(),
+            levels,
+            "levels of the {what}"
+        );
+        if f {
+            let wide: Vec<i32> = record.iter().map(|&v| i32::from(v)).collect();
+            assert_eq!(levels, wide, "levels of the {what} against the record");
+        }
+        assert_eq!(block(&*self), before, "samples of the {what}");
+        Ok(())
     }
 
     /// `intra::predict_cached` of component `c` over the block of `l` (log2) at (x, y) with
@@ -2181,14 +2372,7 @@ impl Coder<'_> {
             if let Some(s) = satd_px(orig, pred, 0, 32, l) {
                 return Ok(s);
             }
-            // `orig` minus the prediction, whose rows are 32 samples apart.
-            let n = 1usize << l;
-            let blk = self.blk.chunks_exact_mut(n).take(n);
-            for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.as_chunks::<32>().0) {
-                for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
-                    *d = i32::from(s) - i32::from(q);
-                }
-            }
+            self.diff_pred(c, l)?;
             return satd(&self.blk, l);
         }
         let mut sum = 0u64;
@@ -2331,7 +2515,12 @@ mod tally {
     /// from the kept reference samples of an armed block, predictions that kept them, of a
     /// block not armed, and kept samples checked against a fresh gather.
     pub(super) const CACHE: usize = 55;
-    pub(super) const N: usize = 59;
+    /// Plus 0 to 3, the blocks of the `Winner` pass (`Default`, `Fast`): those that reuse the
+    /// search's result with cbf 0 (not tried) and with cbf 1 (levels kept, not reconstructed),
+    /// those coded in full because a block of their component changed before them in the CU,
+    /// and all of them.
+    pub(super) const REUSE: usize = 59;
+    pub(super) const N: usize = 63;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -2738,6 +2927,10 @@ mod tests {
             if !matches!(rdoq_pass(speed), Some(gate::Rdoq::Off)) {
                 assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
             }
+            // The reuse check of the RDOQ pass must not pass for want of reused blocks.
+            if matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner)) {
+                assert!(t[REUSE] > 0 && t[REUSE + 1] > 0, "{what}: RDOQ pass reuse");
+            }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
@@ -2777,9 +2970,12 @@ mod tests {
     /// brackets) per CU searched, the RDOQ-light runs that changed the levels (`RDOQ`, in
     /// brackets their share of the runs; counted at the guard in the search, so at `Slow` over
     /// every candidate, also those that lose, and at `Default` and `Fast` in the second coding of
-    /// the chosen CU, also of a CU that a split then beats), and the counts of the reference
-    /// sample cache (`CACHE`). In this test build every cached prediction checks its samples
-    /// against a fresh gather, so a stale sample fails the test. The second: the NxN searches
+    /// the chosen CU, also of a CU that a split then beats), the blocks of that second coding
+    /// that reuse the search's result and those coded in full after a change (`REUSE`, in
+    /// brackets the share of the latter; each reused block is coded again and compared in this
+    /// test build, so a wrong reuse fails the test), and the counts of the reference sample
+    /// cache (`CACHE`). In this test build every cached prediction checks its samples against a
+    /// fresh gather, so a stale sample fails the test. The second: the NxN searches
     /// and wins by the transform split of the 2Nx2N CU at depth 0; the NxN searches, luma
     /// transform splits and CU splits whose J so far has reached the J they compete with, after
     /// each PB, child or quadrant; the 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0
@@ -2847,16 +3043,27 @@ mod tests {
         println!(
             "| picture | speed | CUs searched 64/32/16/8 | CUs written 64/32/16/8 | SATD \
              | luma modes | NxN | luma trials | chroma trials | RDOQ runs \
-             | RDOQ changed (% of runs) | TUs reconstructed \
-             | ref cache hits/misses/uncached/checks |"
+             | RDOQ changed (% of runs) \
+             | RDOQ pass blocks reused cbf 0/reused cbf 1/dirty/all (dirty % of all) \
+             | TUs reconstructed | ref cache hits/misses/uncached/checks |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (name, speed, t) in &rows {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
             let mut per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
             let share = 100.0 * t[RDOQ] as f64 / t[RDOQ_RUN] as f64;
+            // `Slow` has no RDOQ pass.
+            let dirty = match t[REUSE + 3] {
+                0 => "-".to_string(),
+                all => format!("{:.1}%", 100.0 * t[REUSE + 2] as f64 / all as f64),
+            };
             // After the RDOQ runs (index 5 of `counts`).
-            per[6] = format!("{} ({share:.1}%) | {}", t[RDOQ], per[6]);
+            per[6] = format!(
+                "{} ({share:.1}%) | {} ({dirty}) | {}",
+                t[RDOQ],
+                cells(t, REUSE, 4),
+                per[6]
+            );
             println!(
                 "| {name} | {speed:?} | {} | {} | {} | {} |",
                 cells(t, SEARCH_CU, 4),
