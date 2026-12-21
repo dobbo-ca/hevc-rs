@@ -2305,7 +2305,8 @@ impl Coder<'_> {
         let block = |s: &Self| -> Vec<u16> {
             let stride = s.frame.stride[c];
             let rows = (0..n).map(|j| (y + j) * stride + x);
-            rows.flat_map(|r| s.frame.planes[c][r..r + n].to_vec()).collect()
+            rows.flat_map(|r| s.frame.planes[c][r..r + n].to_vec())
+                .collect()
         };
         let before = block(&*self);
         let pred: Vec<u16> = if f {
@@ -2328,7 +2329,11 @@ impl Coder<'_> {
             Ok(again)
         })?;
         assert_eq!(again, f, "cbf of the {what}");
-        assert_eq!(self.levels[c][..n * n].to_vec(), levels, "levels of the {what}");
+        assert_eq!(
+            self.levels[c][..n * n].to_vec(),
+            levels,
+            "levels of the {what}"
+        );
         if f {
             let wide: Vec<i32> = record.iter().map(|&v| i32::from(v)).collect();
             assert_eq!(levels, wide, "levels of the {what} against the record");
