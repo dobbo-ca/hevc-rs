@@ -8,7 +8,8 @@
 # pictures is the sum of the runs of each), with the same 40 functions. Then the trial counts of
 # the search at every speed, on the 8 synthetic pictures of the bench and on the photographs
 # (HEVC_TALLY_YUV): the ignored unit test `trial_counts` of the release test binary
-# hevc-lib-tests; a failed test-build check (the cached intra reference samples) sets the status.
+# hevc-lib-tests; a failed test-build check (the cached intra reference samples, the reused
+# blocks of the RDOQ pass) sets the status.
 # Writes <report-dir>/summary.md and <report-dir>/status and exits 0. The numbers are
 # information only; the status is 0 unless a step fails; a failed step does not stop the ones
 # after it, and a status other than 0 fails the job (enc-profile.yml).

@@ -348,7 +348,7 @@ reuse tally. At `Default` it would not clear 1% on its own.
      nonzero) inside `tally::quiet`.
    - It asserts that the prediction, the cbf and the levels come out the same, that the levels of
      a reused nonzero block equal the record, and that the samples are unchanged.
-   - Every encoder test at `Default` and `Fast` runs it (`grids_equal_the_decoder` covers 8 and
+   - Every encoder unit test at `Default` and `Fast` runs it (`grids_equal_the_decoder` covers 8 and
      10 bit, the picture-edge sizes and 4 QPs), and so does the ignored `trial_counts` test that
      the profile job runs on the synthetic pictures and the photographs on x86_64 and arm64. A
      failed assert fails that test, which sets the status of `tests/parity/enc-profile.sh` and

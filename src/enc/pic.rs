@@ -2921,6 +2921,10 @@ mod tests {
             if !matches!(rdoq_pass(speed), Some(gate::Rdoq::Off)) {
                 assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
             }
+            // The reuse check of the RDOQ pass must not pass for want of reused blocks.
+            if matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner)) {
+                assert!(t[REUSE] > 0 && t[REUSE + 1] > 0, "{what}: RDOQ pass reuse");
+            }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
@@ -3042,10 +3046,14 @@ mod tests {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
             let mut per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
             let share = 100.0 * t[RDOQ] as f64 / t[RDOQ_RUN] as f64;
-            let dirty = 100.0 * t[REUSE + 2] as f64 / t[REUSE + 3] as f64;
+            // `Slow` has no RDOQ pass.
+            let dirty = match t[REUSE + 3] {
+                0 => "-".to_string(),
+                all => format!("{:.1}%", 100.0 * t[REUSE + 2] as f64 / all as f64),
+            };
             // After the RDOQ runs (index 5 of `counts`).
             per[6] = format!(
-                "{} ({share:.1}%) | {} ({dirty:.1}%) | {}",
+                "{} ({share:.1}%) | {} ({dirty}) | {}",
                 t[RDOQ],
                 cells(t, REUSE, 4),
                 per[6]
