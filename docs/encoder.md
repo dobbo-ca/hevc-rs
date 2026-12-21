@@ -428,7 +428,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   at 1 thread (E4); cancel per CTU returns `Cancelled`.
 - **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
   (round trip and no panic); one differential target per new SIMD kernel (tier against scalar):
-  `fdct_tiers`, `satd_tiers` and `quant_tiers`.
+  `fdct_tiers`, `satd_tiers`, `quant_tiers` and `pix_tiers`.
 
 ## 10. Quality gate
 
@@ -505,8 +505,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **SIMD.** The forward transform (`fdct::forward`, AVX2 `madd_epi16` and NEON `vmlal_n_s16`
   matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
-  pass) and the dead-zone quantizer (`quant::quantize`, the product and the shift in unsigned
-  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`) have AVX2 and NEON kernels with the
+  pass), the dead-zone quantizer (`quant::quantize`, the product and the shift in unsigned
+  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`) and the SSE of a trial (`pix::sse`, AVX2
+  `madd_epi16`, NEON `vabdq_u16` and `vmlal_u16`) have AVX2 and NEON kernels with the
   same output as the scalar code (docs/safety.md, "SIMD: encoder"); Avx512 runs the AVX2
   kernels. The differences of `trial` are taken row by row, the rows of a prediction and of the
   kept samples are copied as fixed-size arrays, and only the n x n coefficients and the RDOQ
@@ -529,6 +530,20 @@ and by browsers. These hold from task E4 and are tested in this crate:
   no effect at `Slow`, which has no such pass. Reusing the forward transform coefficients of the
   search as well is deferred as a separate later item, sized against this item's measured result
   (estimated +0.5-0.7% more at `Default`).
+- **Pixel loops.** The distortion of every trial (`pix::sse`, luma and chroma) has AVX2 and
+  NEON kernels; the source copy (`pix::load`, luma, chroma and the copy in `pred_satd`) copies
+  whole rows with `intra::copy_row` where the block lies inside the plane and runs the clamped
+  loop where it crosses the right or bottom edge. The scalar loops stay as the `Scalar` tier and
+  the reference; test builds run them on every call and compare. The residual, the narrowing of
+  the levels into the record and the level copy and extent of `recon` follow in a second change.
+  Design, measured costs and estimate: [enc-pixel-loops.md](enc-pixel-loops.md).
+- **Pixel loops (accepted 2026-12-21).** Bit-identical output, in two changes: A (`sse` and the
+  source copy) first, because it is the larger and the simpler one, then B (residual, narrowing,
+  level copy and extent). Estimated instruction save on x86_64, both together: `Default`
+  9.2-14.5% (central 13.2%) and `Fast` 11.3-15.6% (central 14.6%) on the photographs; A alone
+  about 8.1% and B about 5.1% at `Default`, each above the 1% bar. Time gains less than
+  instructions (time save = k x instruction save, k judged at 0.3-0.8); k is not estimated
+  further but measured by the A/B of change A.
 - **Reference samples.** Those of a CU's luma, Cb and Cr blocks (CUs up to 32x32) and of an NxN
   PB are gathered once per search of the CU or PB, which writes samples only inside the CU or
   PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and

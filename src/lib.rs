@@ -459,6 +459,18 @@ pub mod __fuzz_quant {
     }
 }
 
+/// Cross-tier fuzz entry for the encoder's SSE and source copy. Not public API.
+#[doc(hidden)]
+pub mod __fuzz_pix {
+    /// Builds one SSE case (an original block and a plane, 4x4 to 32x32, bit depth 8 to 10) or
+    /// one source copy (a block inside or across the edges of a plane) from `data` and returns
+    /// whether every SIMD tier of this CPU gives the scalar SSE, and the row copy the scalar
+    /// clamped copy.
+    pub fn tiers(data: &[u8]) -> bool {
+        crate::enc::pix::fuzz_tiers(data)
+    }
+}
+
 /// Test access to the encoder's reconstruction; not part of the API.
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

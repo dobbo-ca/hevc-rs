@@ -106,3 +106,10 @@ path = "fuzz_targets/quant_tiers.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "pix_tiers"
+path = "fuzz_targets/pix_tiers.rs"
+test = false
+doc = false
+bench = false

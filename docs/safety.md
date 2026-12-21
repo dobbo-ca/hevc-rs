@@ -187,9 +187,9 @@ kernel; a partial one (the right or bottom end of a plane) and everything on `Ti
 - Tests: `deblock::tests::tiers_match_scalar` (whole pictures: random bS, QpY, two slices with
   random beta/tC offsets, PCM/bypass cells, bit depths 8, 9, 10 and 12, sizes with partial
   batches) and `fuzz_tiers_random_bytes`. Fuzz target `deblock_tiers` (`__fuzz_deblock::tiers`).
-## SIMD: encoder (`src/enc/fdct.rs`, `src/enc/rdo.rs`, `src/enc/quant.rs`, `src/enc/{x86,arm}.rs`)
+## SIMD: encoder (`src/enc/fdct.rs`, `src/enc/rdo.rs`, `src/enc/quant.rs`, `src/enc/pix.rs`, `src/enc/{x86,arm}.rs`)
 
-Three kernel families of the encoder. Scalar is the oracle and the `Scalar` tier; `HEVC_SIMD=scalar`
+Four kernel families of the encoder. Scalar is the oracle and the `Scalar` tier; `HEVC_SIMD=scalar`
 runs it. Avx512 runs the AVX2 kernels.
 
 | Kernel | Does | Exactness |
@@ -197,16 +197,20 @@ runs it. Avx512 runs the AVX2 kernels.
 | `forward` | the forward transform of `fdct::forward` (DCT 4 to 32, DST 4): both stages as the plain matrix product, AVX2 `madd_epi16` on pairs of inputs, NEON `vmlal_n_s16` | the residuals (at most 10 bits) and the stage 1 outputs (at most `2^15 - 2^(15 - B)`, 32736 at 10 bits, `fdct.rs` module docs) fit i16, the sums fit i32, and the rounding is the same add and arithmetic shift; within that range the matrix product is the butterflies' integers |
 | `satd` | the SATD of `rdo::satd` straight from the source and the predicted samples (`rdo::satd_px`): Hadamard 8x8 tiles (two per 256-bit vector on AVX2) or the 4x4 tile | the samples are at most 10 bits, so every Hadamard level but the last stays at or below 32 * 1023 = 32736 in i16; the last is summed as `|a + b| + |a - b| = 2 * max(|a|, |b|)`, and the order of the levels does not change the sum |
 | `quantize` | the dead-zone levels and the coded block flag of `quant::quantize`: `(abs(c) * scale + offset) >> qbits` in unsigned 64-bit lanes (AVX2 `mul_epu32` on the even then the odd coefficients, NEON `vmlal_n_u32` / `vmlal_high_n_u32`), the cap to 32767 / 32768 and the sign in 32-bit lanes | `abs(c) <= 2^31` (i32::MIN included), scale < 2^15 and qbits 14 to 35, so the sum stays below 2^47 and is not negative: the logical shift is the scalar arithmetic one; the level is cut to 32768 in 64 bits (AVX2 `cmpgt_epi64`, NEON saturating narrow) before it is narrowed, then to 32767 where c >= 0; the sign is restored by `sign_epi32` / `(l ^ m) - m`, and c = 0 has level 0 |
+| `sse` | the sum of squared differences of `pix::sse` between the source block and the block of the frame (the distortion of every trial): AVX2 `sub_epi16` and `madd_epi16(d, d)` into i32 lanes, NEON `vabdq_u16` and `vmlal_u16` / `vmlal_high_u16` into u32 lanes, summed to u64 at the end | the dispatch declines above 10 bits; at 10 bits a difference is at most 1023 in magnitude and fits i16 and the whole 32x32 block is at most 1024 * 1023^2 = 1,071,645,696 < 2^31, so no lane wraps (a NEON lane holds at most 256 squares, below 2^32); integer addition is associative and the scalar `saturating_add` cannot saturate below 2^64, so the u64 is the scalar one |
 
-`unsafe` blocks: six, the calls of the kernels in `fdct::forward_simd`, `rdo::satd_px_in` and
-`quant::quantize_simd` (`#[allow(unsafe_code)]` on those three fns). Invariant: the CPU has
+`unsafe` blocks: eight, the calls of the kernels in `fdct::forward_simd`, `rdo::satd_px_in`,
+`quant::quantize_simd` and `pix::sse_simd` (`#[allow(unsafe_code)]` on those four fns). Invariant: the CPU has
 AVX2 / NEON; checked by `is_x86_feature_detected!("avx2")` / `is_aarch64_feature_detected!("neon")`
 in the match guard right before the call, so a tier the CPU lacks falls back to scalar. The
 kernels contain no `unsafe`: arrays come from slices with `as_chunks` and `first_chunk`, loads and
 stores are the shared helpers of `src/simd/{x86,arm}.rs`. `forward_in` validates the size, the
 bit depth and the buffer lengths before the call, `quantize_in` the qP, the size, the bit depth
 and the buffer length; `satd_px_in` cuts the block out of the plane with checked arithmetic and
-returns None (the caller runs `diff` and `satd`) when it is not there.
+returns None (the caller runs `diff` and `satd`) when it is not there; `sse_simd` does the
+same, and also returns None above 10 bits (the caller runs `sse_scalar`). The source copy
+(`pix::load`) has no kernel: rows of a block inside the plane are copied with `intra::copy_row`
+(fixed-size arrays, safe), the others by the clamped scalar loop.
 
 Tests: `fdct::tests::tiers_match_scalar` (every tier against the matrix product: all sizes and
 the DST, bit depths 8, 9 and 10, random residuals, flat +-max, checkerboard, alternating columns,
@@ -219,7 +223,16 @@ coefficients within +-2^16 and over all of i32; 1024-entry buffers) and
 `rdo::tests::satd_tiers_match_scalar` (every tier against the Hadamard matrix reference: all
 sizes, bit depths 8 and 10, random samples, max against 0 and 0 against max, +-max Hadamard basis
 patterns, the block at an offset in a plane with a wider stride that ends with the block, and a
-plane one sample short). The stream hash of
+plane one sample short), `pix::tests::tiers_match_scalar` (every tier against `sse_scalar`: all
+sizes, bit depths 8 to 10 and 11, 12 where the kernels decline, strides n to n + 7, offsets 0 to
+15, random samples, max against 0 and 0 against max (1023 at every position at 10 bits, the sum
+checked against n * n * max^2), checkerboards; a plane one sample short) and
+`pix::tests::load_matches_scalar` (the row copy against the clamped loop: all sizes, bit depths 8
+and 10, planes larger and smaller than the block, strides of the width to the width + 7, every
+position inside and across the edges; nothing past n * n written). In test builds the encoder
+also runs `sse_scalar` and `load_scalar` on every call and asserts the same result on real
+encoder data. The stream hash of
 `tests/encode.rs` runs on the default tier and with `HEVC_SIMD=scalar`. Each module also has
 `fuzz_tiers_random_bytes`. Fuzz targets `fdct_tiers` (`__fuzz_fdct::tiers`), `satd_tiers`
-(`__fuzz_satd::tiers`) and `quant_tiers` (`__fuzz_quant::tiers`).
+(`__fuzz_satd::tiers`), `quant_tiers` (`__fuzz_quant::tiers`) and `pix_tiers`
+(`__fuzz_pix::tiers`).

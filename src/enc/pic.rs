@@ -23,6 +23,7 @@ use super::intra::{
     write_prev_flag,
 };
 use super::nal::{IDR_N_LP, access_unit, access_unit_len, nal_bound};
+use super::pix;
 use super::ps::{
     INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
 };
@@ -43,7 +44,7 @@ use crate::ledger::{Ledger, filled};
 use crate::limits::Limits;
 use crate::nal::{header, unescape};
 use crate::ps::{Active, activate, parse_pps, parse_sps};
-use crate::residual::{ResidualParams, get, put, scan_idx};
+use crate::residual::{ResidualParams, scan_idx};
 use crate::sao;
 use crate::transform::{TuParams, extent, reconstruct};
 use std::ops::Range;
@@ -2112,19 +2113,20 @@ impl Coder<'_> {
         if self.loaded.get(c) == Some(&key) {
             return Ok(());
         }
-        let n = 1usize << l;
         let (w, h) = (self.src.width as usize, self.src.height as usize);
         let (pw, ph) = plane_size(c, w, h);
         let src = *self.src.planes.get(c).ok_or(BAD)?;
         let src_stride = *self.src.strides.get(c).ok_or(BAD)?;
         let orig = self.orig.get_mut(c).ok_or(BAD)?.as_mut_slice();
-        for j in 0..n {
-            let src_row = (y + j).min(ph.saturating_sub(1)).checked_mul(src_stride);
-            let src_row = src_row.ok_or(BAD)?;
-            for i in 0..n {
-                let s = get(src, src_row + (x + i).min(pw.saturating_sub(1)))?;
-                put(orig, j * n + i, s)?;
-            }
+        pix::load(src, src_stride, (pw, ph), (x, y), l, orig)?;
+        #[cfg(test)]
+        {
+            // The row copy against the clamped scalar copy, on every block of every test.
+            let mut want = [0u16; 1024];
+            pix::load_scalar(src, src_stride, (pw, ph), (x, y), l, &mut want)?;
+            let n = 1usize << l;
+            let what = format!("c {c} at ({x}, {y}) log2 {l}");
+            assert_eq!(orig[..n * n], want[..n * n], "source of the block {what}");
         }
         *self.loaded.get_mut(c).ok_or(BAD)? = key;
         Ok(())
@@ -2426,19 +2428,25 @@ impl Coder<'_> {
     /// The sum of squared differences between the frame and `orig[c]` over the whole block of
     /// `l` (log2) at (x, y), including any part past the edge of the picture.
     fn sse(&self, c: usize, x: usize, y: usize, l: u32) -> Result<u64> {
-        let n = 1usize << l;
         let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
         let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
         let stride = *self.frame.stride.get(c).ok_or(BAD)?;
-        let mut sum = 0u64;
-        for j in 0..n {
-            let row = (y + j) * stride + x;
-            for i in 0..n {
-                let d = i32::from(get(plane, row + i)?) - i32::from(get(orig, j * n + i)?);
-                let d = u64::from(d.unsigned_abs());
-                sum = sum.saturating_add(d * d);
-            }
-        }
+        let at = y.checked_mul(stride).and_then(|r| r.checked_add(x));
+        let at = at.ok_or(BAD)?;
+        let s = &self.act.sps;
+        let bit_depth = if c == 0 {
+            s.bit_depth_luma
+        } else {
+            s.bit_depth_chroma
+        };
+        let sum = pix::sse(orig, plane, at, stride, l, bit_depth)?;
+        // The kernel of the tier against the scalar loop, on every block of every test.
+        #[cfg(test)]
+        assert_eq!(
+            sum,
+            pix::sse_scalar(orig, plane, at, stride, l)?,
+            "sse of the block c {c} at ({x}, {y}) log2 {l}"
+        );
         Ok(sum)
     }
 }

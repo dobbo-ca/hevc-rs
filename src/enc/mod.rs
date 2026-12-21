@@ -15,6 +15,7 @@ mod intra;
 mod level;
 mod nal;
 mod pic;
+pub(crate) mod pix;
 mod ps;
 pub(crate) mod quant;
 pub(crate) mod rdo;
@@ -23,7 +24,7 @@ mod residual;
 mod sei;
 mod slice;
 
-// SIMD kernels of the forward transform, the SATD and the quantizer (docs/safety.md).
+// SIMD kernels of the forward transform, the SATD, the quantizer and the SSE (docs/safety.md).
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "x86_64")]
