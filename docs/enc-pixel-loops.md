@@ -8,6 +8,8 @@ pattern of the existing encoder kernels. For `load_source` it uses a safe fixed-
 which needs no kernel. The scalar code stays as the `Scalar` tier and the reference. The output
 bytes do not change. docs/encoder.md section 11 has the summary and the decision.
 
+Status: change A is done, with its measured A/B (section 12); change B is built (section 13).
+
 Baseline: `main` 6d99c50 = ae1add8 (RDOQ pass reuse included), enc-profile run 50892261529.
 The x86_64 callgrind runs used the **AVX2 tier** ("SIMD tier of the callgrind runs: avx2",
 S:3). So the measured costs already include the AVX2 forward transform, SATD and quantizer.
@@ -414,3 +416,45 @@ No decoder file changes:
   of n x n, larger, and smaller than the block, strides of the width to the width + 7, every
   position inside and across the edges, random and max samples, nothing past n x n written) and
   `pix::tests::fuzz_tiers_random_bytes`.
+- **Done.** Merged as c205889. The A/B time ratios (new / old): `Default` 0.964 / 0.959 on
+  x86_64 and 0.971 / 0.971 on arm64; `Fast` 0.955 / 0.957 on x86_64 and 0.965 / 0.965 on arm64.
+  The time gain is below the central factor of section 7: at `Default` on x86_64, 3.6-4.1%
+  against the 8.1% instruction estimate of A, k of about 0.45-0.5 (*inferred*: the instruction
+  save is the estimate, not a measured count). Above 1% on x86_64 and faster on arm64, so it
+  met the merge rule.
+
+## 13. Change B as built
+
+- `src/enc/pix.rs`: `diff` (dispatch `diff_simd`, reference `diff_scalar`), `narrow` (dispatch
+  `narrow_simd`, reference `narrow_scalar`) and `copy_extent` (dispatch `copy_extent_simd`,
+  reference `copy_extent_scalar`, which copies and then calls `transform::extent`).
+  `Coder::diff`, `Coder::diff_pred` (the scratch prediction at offset 0, stride 32),
+  `Coder::stash` and `Coder::recon` in `src/enc/pic.rs` call them; in test builds each call
+  also runs the reference and asserts the same result (message: c, x, y and log2; c and log2
+  for `diff_pred`, which has no position). `src/transform.rs` is untouched; `recon` passes the
+  returned extent to `reconstruct::<true>` as before.
+- Kernels:
+  - `x86::diff`: n = 4 as one `cvtepu16_epi32` of 4 samples per operand and `sub_epi32`, larger
+    rows 8 at a time with `_mm256_cvtepu16_epi32`. `arm::diff`: 4 at a time with `vsubl_u16`.
+  - `x86::narrow`: 8 levels per step, `packs_epi32` of the two 128-bit halves (the order is
+    kept, so no `permute4x64` is needed), and `cmpgt_epi32` against 32767 and -32768 into one
+    mask tested at the end. `arm::narrow`: 4 per step, `vqmovn_s32`, `vcgtq_s32` / `vcltq_s32`
+    and `vmaxvq_u32` at the end. The dispatch takes two slices of the same length, a multiple
+    of 8.
+  - `x86::copy_extent`: per row, `cmpeq_epi32` with 0 and `movemask_ps` give a mask of the
+    zero levels (4 or 8 bits per step), inverted and joined into one 32-bit row mask; its
+    highest set bit plus one is the last non-zero column. `arm::copy_extent`: `vtstq_s32` masks
+    the column numbers 1 to n, `vmaxvq_u32` of their maximum is the last non-zero column plus
+    one (0 for an empty row).
+  - The existing load and store helpers of `src/simd/{x86,arm}.rs` suffice; none were added.
+- Tests: `pix::tests::tiers_match_scalar` also checks `diff` on all its cases (every bit depth
+  8 to 12, the kernels have no limit; 1024-entry buffers; -max or max at every position where
+  max is against 0; a plane one sample short), `pix::tests::narrow_matches_scalar` (all sizes:
+  random levels in range, all 0, all 32767, all -32768, and one of 32768, -32769, i32::MAX or
+  i32::MIN at the first, a middle or the last position, where every tier fails as the scalar
+  loop does) and `pix::tests::copy_extent_matches_scalar` (all sizes: all zero, one non-zero
+  level of 1, -1, 32767 or -32768 at every position, random dense and sparse levels; nothing
+  past n x n written). The `pix_tiers` fuzz target selects one of the five loops with the top
+  3 bits of the first byte; `diff` uses the SSE case, `narrow` and `copy_extent` a block of
+  levels from 2 bytes each (i16), or with the extremes flag from one byte each (0, +-1, 32767,
+  -32768, one past those, the i32 ends).

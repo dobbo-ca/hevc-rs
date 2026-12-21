@@ -24,7 +24,8 @@ mod residual;
 mod sei;
 mod slice;
 
-// SIMD kernels of the forward transform, the SATD, the quantizer and the SSE (docs/safety.md).
+// SIMD kernels of the forward transform, the SATD, the quantizer and the pixel loops (SSE,
+// residual, level narrowing, level copy and extent) (docs/safety.md).
 #[cfg(target_arch = "aarch64")]
 mod arm;
 #[cfg(target_arch = "x86_64")]

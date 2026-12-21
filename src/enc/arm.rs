@@ -381,3 +381,76 @@ pub(super) fn sse(orig: &[u16], pred: &[u16], stride: usize, log2: u32) -> Optio
     }
     Some(vaddlvq_u32(acc))
 }
+
+/// The residual of `super::pix::diff`: `out` = `orig` (n * n, raster) minus the block of `pred`
+/// (rows `stride` apart), 4 at a time with the widening `vsubl_u16`, whose u32 lanes read as
+/// i32 are the scalar difference for any u16. None when a row is not in the slices.
+#[target_feature(enable = "neon")]
+pub(super) fn diff(
+    orig: &[u16],
+    pred: &[u16],
+    stride: usize,
+    log2: u32,
+    out: &mut [i32],
+) -> Option<()> {
+    let n = 1usize << log2;
+    let rows = orig.chunks_exact(n).zip(out.chunks_exact_mut(n));
+    for (j, (o, d)) in rows.enumerate() {
+        let p = pred.get(j.checked_mul(stride)?..)?;
+        let (o4, d4) = (o.as_chunks::<4>().0, d.as_chunks_mut::<4>().0);
+        for (k, (o, d)) in o4.iter().zip(d4).enumerate() {
+            let p = p.get(4 * k..)?.first_chunk()?;
+            let v = vsubl_u16(ld_u16x4(o), ld_u16x4(p));
+            st_i32x4(d, vreinterpretq_s32_u32(v));
+        }
+    }
+    Some(())
+}
+
+/// The narrowing of `super::pix::narrow`: `to` = `from` as i16, 4 at a time (`vqmovn_s32`).
+/// True when every value is in -32768..=32767, where the saturating narrow is the exact value;
+/// on false `to` holds saturated values. `from` and `to` have the same length, a multiple of 4.
+#[target_feature(enable = "neon")]
+pub(super) fn narrow(from: &[i32], to: &mut [i16]) -> bool {
+    let (top, bottom) = (vdupq_n_s32(32767), vdupq_n_s32(-32768));
+    let mut out = vdupq_n_u32(0);
+    let (f4, t4) = (from.as_chunks::<4>().0, to.as_chunks_mut::<4>().0);
+    for (f, t) in f4.iter().zip(t4) {
+        let v = ld_i32x4(f);
+        let over = vorrq_u32(vcgtq_s32(v, top), vcltq_s32(v, bottom));
+        out = vorrq_u32(out, over);
+        st_i16x4(t, vqmovn_s32(v));
+    }
+    vmaxvq_u32(out) == 0
+}
+
+/// The level copy and extent of `super::pix::copy_extent`: copies `levels` (n * n, raster) into
+/// `blk` and returns (rows, cols) of `transform::extent`: per row the largest column number
+/// (1 to n) of a non-zero entry (`vtstq_s32` masks the column numbers, `vmaxvq_u32`), 0 when
+/// there is none. None when a row is not in the slices.
+#[target_feature(enable = "neon")]
+pub(super) fn copy_extent(levels: &[i32], blk: &mut [i32], log2: u32) -> Option<(usize, usize)> {
+    let n = 1usize << log2;
+    let (mut rows, mut cols) = (0, 0);
+    // Column numbers 1 to 4 of the first 4 entries of a row.
+    let lo = vcreate_u32(0x0000_0002_0000_0001);
+    let first = vcombine_u32(lo, vcreate_u32(0x0000_0004_0000_0003));
+    let step = vdupq_n_u32(4);
+    let pairs = levels.chunks_exact(n).zip(blk.chunks_exact_mut(n));
+    for (j, (l, b)) in pairs.enumerate() {
+        let (mut col, mut last) = (first, vdupq_n_u32(0));
+        let (l4, b4) = (l.as_chunks::<4>().0, b.as_chunks_mut::<4>().0);
+        for (l, b) in l4.iter().zip(b4) {
+            let v = ld_i32x4(l);
+            st_i32x4(b, v);
+            last = vmaxq_u32(last, vandq_u32(vtstq_s32(v, v), col));
+            col = vaddq_u32(col, step);
+        }
+        let c = usize::try_from(vmaxvq_u32(last)).ok()?;
+        if c != 0 {
+            rows = j + 1;
+            cols = cols.max(c);
+        }
+    }
+    Some((rows, cols))
+}

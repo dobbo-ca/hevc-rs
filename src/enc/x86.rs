@@ -429,3 +429,91 @@ pub(super) fn sse(orig: &[u16], pred: &[u16], stride: usize, log2: u32) -> Optio
     let hi = _mm256_extracti128_si256::<1>(wide);
     Some(hsum(_mm_add_epi32(acc, _mm_add_epi32(lo, hi))))
 }
+
+/// The residual of `super::pix::diff`: `out` = `orig` (n * n, raster) minus the block of `pred`
+/// (rows `stride` apart), both widened to i32 (`cvtepu16_epi32`) before `sub_epi32`, so each
+/// entry is the scalar difference for any u16. None when a row is not in the slices.
+#[target_feature(enable = "avx2")]
+pub(super) fn diff(
+    orig: &[u16],
+    pred: &[u16],
+    stride: usize,
+    log2: u32,
+    out: &mut [i32],
+) -> Option<()> {
+    let n = 1usize << log2;
+    let rows = orig.chunks_exact(n).zip(out.chunks_exact_mut(n));
+    for (j, (o, d)) in rows.enumerate() {
+        let p = pred.get(j.checked_mul(stride)?..)?;
+        if n == 4 {
+            let s = _mm_cvtepu16_epi32(ld_u16x4(o.first_chunk()?));
+            let q = _mm_cvtepu16_epi32(ld_u16x4(p.first_chunk()?));
+            st_i32x4(d.first_chunk_mut()?, _mm_sub_epi32(s, q));
+            continue;
+        }
+        let (o8, d8) = (o.as_chunks::<8>().0, d.as_chunks_mut::<8>().0);
+        for (k, (o, d)) in o8.iter().zip(d8).enumerate() {
+            let p = p.get(8 * k..)?.first_chunk()?;
+            let s = _mm256_cvtepu16_epi32(ld_u16x8(o));
+            let q = _mm256_cvtepu16_epi32(ld_u16x8(p));
+            st_i32x8(d, _mm256_sub_epi32(s, q));
+        }
+    }
+    Some(())
+}
+
+/// The narrowing of `super::pix::narrow`: `to` = `from` as i16, 8 at a time (`packs_epi32` of
+/// the two 128-bit halves, which keeps the order). True when every value is in -32768..=32767,
+/// where the saturating pack is the exact value; on false `to` holds saturated values. `from`
+/// and `to` have the same length, a multiple of 8.
+#[target_feature(enable = "avx2")]
+pub(super) fn narrow(from: &[i32], to: &mut [i16]) -> bool {
+    let (top, bottom) = (_mm256_set1_epi32(32767), _mm256_set1_epi32(-32768));
+    let mut out = _mm256_setzero_si256();
+    let (f8, t8) = (from.as_chunks::<8>().0, to.as_chunks_mut::<8>().0);
+    for (f, t) in f8.iter().zip(t8) {
+        let v = ld_i32x8(f);
+        let big = _mm256_cmpgt_epi32(v, top);
+        let small = _mm256_cmpgt_epi32(bottom, v);
+        out = _mm256_or_si256(out, _mm256_or_si256(big, small));
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256::<1>(v);
+        st_i16x8(t, _mm_packs_epi32(lo, hi));
+    }
+    _mm256_testz_si256(out, out) == 1
+}
+
+/// The level copy and extent of `super::pix::copy_extent`: copies `levels` (n * n, raster) into
+/// `blk` and returns (rows, cols) of `transform::extent`: per row a bit mask of the non-zero
+/// entries (`cmpeq_epi32` with 0, `movemask_ps`), whose highest set bit is the last non-zero
+/// column. None when a row is not in the slices.
+#[target_feature(enable = "avx2")]
+pub(super) fn copy_extent(levels: &[i32], blk: &mut [i32], log2: u32) -> Option<(usize, usize)> {
+    let n = 1usize << log2;
+    let (mut rows, mut cols) = (0, 0);
+    let pairs = levels.chunks_exact(n).zip(blk.chunks_exact_mut(n));
+    for (j, (l, b)) in pairs.enumerate() {
+        let mut nz = 0u32;
+        if n == 4 {
+            let v = ld_i32x4(l.first_chunk()?);
+            st_i32x4(b.first_chunk_mut()?, v);
+            let z = _mm_cmpeq_epi32(v, _mm_setzero_si128());
+            let z = _mm_movemask_ps(_mm_castsi128_ps(z));
+            nz = !z.cast_unsigned() & 0xf;
+        } else {
+            let (l8, b8) = (l.as_chunks::<8>().0, b.as_chunks_mut::<8>().0);
+            for (k, (l, b)) in l8.iter().zip(b8).enumerate() {
+                let v = ld_i32x8(l);
+                st_i32x8(b, v);
+                let z = _mm256_cmpeq_epi32(v, _mm256_setzero_si256());
+                let z = _mm256_movemask_ps(_mm256_castsi256_ps(z));
+                nz |= (!z.cast_unsigned() & 0xff) << (8 * k);
+            }
+        }
+        if nz != 0 {
+            rows = j + 1;
+            cols = cols.max(32 - nz.leading_zeros() as usize);
+        }
+    }
+    Some((rows, cols))
+}

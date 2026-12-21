@@ -46,7 +46,7 @@ use crate::nal::{header, unescape};
 use crate::ps::{Active, activate, parse_pps, parse_sps};
 use crate::residual::{ResidualParams, scan_idx};
 use crate::sao;
-use crate::transform::{TuParams, extent, reconstruct};
+use crate::transform::{TuParams, reconstruct};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2072,8 +2072,14 @@ impl Coder<'_> {
         let off = lv_off(c, x, y);
         let from = self.levels.get(c).and_then(|v| v.get(..n)).ok_or(BAD)?;
         let to = self.work.levels.get_mut(off..off + n).ok_or(BAD)?;
-        for (t, &f) in to.iter_mut().zip(from) {
-            *t = i16::try_from(f).map_err(|_| BAD)?;
+        pix::narrow(from, to)?;
+        #[cfg(test)]
+        {
+            // The kernel of the tier against the scalar loop, on every block of every test.
+            let mut want = [0i16; 1024];
+            pix::narrow_scalar(from, want.get_mut(..n).ok_or(BAD)?)?;
+            let what = format!("c {c} at ({x}, {y}) log2 {l}");
+            assert_eq!(to[..], want[..n], "levels of the block {what} in the record");
         }
         Ok(())
     }
@@ -2134,20 +2140,20 @@ impl Coder<'_> {
 
     /// `blk` = `orig[c]` minus the frame over the block of `l` (log2) at (x, y).
     fn diff(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
-        let n = 1usize << l;
         let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
         let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
         let stride = *self.frame.stride.get(c).ok_or(BAD)?;
-        let orig = orig.get(..n * n).ok_or(BAD)?;
-        let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
-        let rows = orig.chunks_exact(n).zip(blk.chunks_exact_mut(n));
-        for (j, (o, b)) in rows.enumerate() {
-            let row = y.checked_add(j).and_then(|r| r.checked_mul(stride));
-            let row = row.and_then(|r| r.checked_add(x)).ok_or(BAD)?;
-            let p = plane.get(row..).and_then(|p| p.get(..n)).ok_or(BAD)?;
-            for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
-                *d = i32::from(s) - i32::from(q);
-            }
+        let at = y.checked_mul(stride).and_then(|r| r.checked_add(x));
+        let at = at.ok_or(BAD)?;
+        pix::diff(orig, plane, at, stride, l, &mut self.blk)?;
+        #[cfg(test)]
+        {
+            // The kernel of the tier against the scalar loop, on every block of every test.
+            let mut want = [0i32; 1024];
+            pix::diff_scalar(orig, plane, at, stride, l, &mut want)?;
+            let n = 1usize << l;
+            let what = format!("c {c} at ({x}, {y}) log2 {l}");
+            assert_eq!(self.blk[..n * n], want[..n * n], "residual of the block {what}");
         }
         Ok(())
     }
@@ -2155,14 +2161,17 @@ impl Coder<'_> {
     /// `blk` = `orig[c]` minus the prediction in the scratch (rows 32 samples apart), a block of
     /// `l` (log2).
     fn diff_pred(&mut self, c: usize, l: u32) -> Result<()> {
-        let n = 1usize << l;
-        let orig = self.orig.get(c).ok_or(BAD)?;
+        let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
         let pred = self.pred.out_flat();
-        let blk = self.blk.chunks_exact_mut(n).take(n);
-        for ((b, o), p) in blk.zip(orig.chunks_exact(n)).zip(pred.as_chunks::<32>().0) {
-            for ((d, &s), &q) in b.iter_mut().zip(o).zip(p) {
-                *d = i32::from(s) - i32::from(q);
-            }
+        pix::diff(orig, pred, 0, 32, l, &mut self.blk)?;
+        #[cfg(test)]
+        {
+            // The kernel of the tier against the scalar loop, on every block of every test.
+            let mut want = [0i32; 1024];
+            pix::diff_scalar(orig, pred, 0, 32, l, &mut want)?;
+            let n = 1usize << l;
+            let what = format!("c {c} log2 {l}");
+            assert_eq!(self.blk[..n * n], want[..n * n], "residual of the prediction {what}");
         }
         Ok(())
     }
@@ -2415,12 +2424,19 @@ impl Coder<'_> {
         count_recon();
         let n = 1usize << l;
         let tu = self.tu_params(c, l);
-        let lv = self.levels.get(c).and_then(|v| v.get(..n * n)).ok_or(BAD)?;
-        let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
-        for (b, &v) in blk.iter_mut().zip(lv) {
-            *b = v;
+        let lv = self.levels.get(c).ok_or(BAD)?.as_slice();
+        let ext = pix::copy_extent(lv, &mut self.blk, l)?;
+        #[cfg(test)]
+        {
+            // The kernel of the tier against the scalar copy and `transform::extent`, on every
+            // block of every test.
+            let mut want = [0i32; 1024];
+            let want_ext = pix::copy_extent_scalar(lv, &mut want, l)?;
+            let what = format!("c {c} at ({x}, {y}) log2 {l}");
+            assert_eq!(self.blk[..n * n], want[..n * n], "levels of the block {what}");
+            assert_eq!(ext, want_ext, "extent of the block {what}");
         }
-        let ext = extent(blk, n);
+        let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
         let (frame, act, res) = (&mut *self.frame, self.act, &mut self.res);
         reconstruct::<true>(frame, act, c, x, y, blk, ext, res, &tu)
     }

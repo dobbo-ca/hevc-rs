@@ -506,10 +506,14 @@ and by browsers. These hold from task E4 and are tested in this crate:
   matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
   pass), the dead-zone quantizer (`quant::quantize`, the product and the shift in unsigned
-  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`) and the SSE of a trial (`pix::sse`, AVX2
-  `madd_epi16`, NEON `vabdq_u16` and `vmlal_u16`) have AVX2 and NEON kernels with the
+  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`), the SSE of a trial (`pix::sse`, AVX2
+  `madd_epi16`, NEON `vabdq_u16` and `vmlal_u16`), the residual of a trial (`pix::diff`, AVX2
+  `cvtepu16_epi32` and `sub_epi32`, NEON `vsubl_u16`), the narrowing of the levels into the
+  record (`pix::narrow`, AVX2 `packs_epi32`, NEON `vqmovn_s32`, with a range check) and the
+  level copy and extent of `recon` (`pix::copy_extent`, AVX2 `movemask_ps`, NEON `vtstq_s32`
+  and `vmaxvq_u32`) have AVX2 and NEON kernels with the
   same output as the scalar code (docs/safety.md, "SIMD: encoder"); Avx512 runs the AVX2
-  kernels. The differences of `trial` are taken row by row, the rows of a prediction and of the
+  kernels. The rows of a prediction and of the
   kept samples are copied as fixed-size arrays, and only the n x n coefficients and the RDOQ
   levels (in a reused scratch buffer) are copied.
 - **No work done twice.** A winner is not tried again: the samples and levels of the chosen luma
@@ -534,8 +538,11 @@ and by browsers. These hold from task E4 and are tested in this crate:
   NEON kernels; the source copy (`pix::load`, luma, chroma and the copy in `pred_satd`) copies
   whole rows with `intra::copy_row` where the block lies inside the plane and runs the clamped
   loop where it crosses the right or bottom edge. The scalar loops stay as the `Scalar` tier and
-  the reference; test builds run them on every call and compare. The residual, the narrowing of
-  the levels into the record and the level copy and extent of `recon` follow in a second change.
+  the reference; test builds run them on every call and compare. The residual (`pix::diff`,
+  `trial`, `diff_pred` and the SATD fallback), the narrowing of the levels into the record
+  (`pix::narrow`, `stash`) and the level copy and extent of `recon` (`pix::copy_extent`) have
+  AVX2 and NEON kernels too, with their scalar loops as the reference in the same way;
+  `transform::extent` (decoder code) is unchanged and is called by that reference.
   Design, measured costs and estimate: [enc-pixel-loops.md](enc-pixel-loops.md).
 - **Pixel loops (accepted 2026-12-21).** Bit-identical output, in two changes: A (`sse` and the
   source copy) first, because it is the larger and the simpler one, then B (residual, narrowing,
@@ -544,6 +551,13 @@ and by browsers. These hold from task E4 and are tested in this crate:
   about 8.1% and B about 5.1% at `Default`, each above the 1% bar. Time gains less than
   instructions (time save = k x instruction save, k judged at 0.3-0.8); k is not estimated
   further but measured by the A/B of change A.
+- **Pixel loops, change A measured and change B built (2026-12-22).** Change A merged with the
+  time ratios (new / old) of its A/B: `Default` 0.964 / 0.959 on x86_64 and 0.971 / 0.971 on
+  arm64, `Fast` 0.955 / 0.957 on x86_64 and 0.965 / 0.965 on arm64. The time gain is below the
+  central factor 0.6: about 3.6-4.1% at `Default` on x86_64 against A's estimate of 8.1% of the
+  instructions, k of about 0.45-0.5 (inferred). Change B (`pix::diff`, `pix::narrow`,
+  `pix::copy_extent`) adds AVX2 and NEON kernels with the same output; its A/B and callgrind
+  run decide it under the merge rule.
 - **Reference samples.** Those of a CU's luma, Cb and Cr blocks (CUs up to 32x32) and of an NxN
   PB are gathered once per search of the CU or PB, which writes samples only inside the CU or
   PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and

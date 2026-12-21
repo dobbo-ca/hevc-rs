@@ -198,9 +198,13 @@ runs it. Avx512 runs the AVX2 kernels.
 | `satd` | the SATD of `rdo::satd` straight from the source and the predicted samples (`rdo::satd_px`): Hadamard 8x8 tiles (two per 256-bit vector on AVX2) or the 4x4 tile | the samples are at most 10 bits, so every Hadamard level but the last stays at or below 32 * 1023 = 32736 in i16; the last is summed as `|a + b| + |a - b| = 2 * max(|a|, |b|)`, and the order of the levels does not change the sum |
 | `quantize` | the dead-zone levels and the coded block flag of `quant::quantize`: `(abs(c) * scale + offset) >> qbits` in unsigned 64-bit lanes (AVX2 `mul_epu32` on the even then the odd coefficients, NEON `vmlal_n_u32` / `vmlal_high_n_u32`), the cap to 32767 / 32768 and the sign in 32-bit lanes | `abs(c) <= 2^31` (i32::MIN included), scale < 2^15 and qbits 14 to 35, so the sum stays below 2^47 and is not negative: the logical shift is the scalar arithmetic one; the level is cut to 32768 in 64 bits (AVX2 `cmpgt_epi64`, NEON saturating narrow) before it is narrowed, then to 32767 where c >= 0; the sign is restored by `sign_epi32` / `(l ^ m) - m`, and c = 0 has level 0 |
 | `sse` | the sum of squared differences of `pix::sse` between the source block and the block of the frame (the distortion of every trial): AVX2 `sub_epi16` and `madd_epi16(d, d)` into i32 lanes, NEON `vabdq_u16` and `vmlal_u16` / `vmlal_high_u16` into u32 lanes, summed to u64 at the end | the dispatch declines above 10 bits; at 10 bits a difference is at most 1023 in magnitude and fits i16 and the whole 32x32 block is at most 1024 * 1023^2 = 1,071,645,696 < 2^31, so no lane wraps (a NEON lane holds at most 256 squares, below 2^32); integer addition is associative and the scalar `saturating_add` cannot saturate below 2^64, so the u64 is the scalar one |
+| `diff` | the residual of `pix::diff` (`orig` minus the frame or the predicted samples, the input of the forward transform of every trial): AVX2 `cvtepu16_epi32` of both operands and `sub_epi32` (4 or 8 per step), NEON `vsubl_u16` (4 per step) | both samples are widened before the subtraction, so each entry is `i32::from(s) - i32::from(q)` for any u16 (the NEON u32 lane read as i32 is the same value modulo 2^32); no bit-depth limit |
+| `narrow` | the levels of a block narrowed into the record (`pix::narrow`, the stash of `code_block`): AVX2 `packs_epi32` of the two 128-bit halves of 8 levels, NEON `vqmovn_s32` on 4, and a range check (`cmpgt_epi32` / `vcgtq_s32`, `vcltq_s32` against 32767 and -32768) | the saturating narrow is the value itself in -32768..=32767; the kernel returns false when any level is outside, and the scalar `i16::try_from` loop then fails as before (the quantizer caps the levels to that range and RDOQ only lowers them, so it is not reached) |
+| `copy_extent` | the level copy of `recon` and the extent of the copy (`pix::copy_extent`): each row copied and compared with 0 (AVX2 `cmpeq_epi32` and `movemask_ps`, the highest set bit of the row's mask; NEON `vtstq_s32` masking the column numbers 1 to n and `vmaxvq_u32`) | the copy is unchanged; (rows, cols) is the last row with a non-zero level plus one and the largest last non-zero column plus one, which is `transform::extent` (decoder code, unchanged, called by the scalar reference) of the copy |
 
-`unsafe` blocks: eight, the calls of the kernels in `fdct::forward_simd`, `rdo::satd_px_in`,
-`quant::quantize_simd` and `pix::sse_simd` (`#[allow(unsafe_code)]` on those four fns). Invariant: the CPU has
+`unsafe` blocks: fourteen, the calls of the kernels in `fdct::forward_simd`, `rdo::satd_px_in`,
+`quant::quantize_simd`, `pix::sse_simd`, `pix::diff_simd`, `pix::narrow_simd` and
+`pix::copy_extent_simd` (`#[allow(unsafe_code)]` on those seven fns). Invariant: the CPU has
 AVX2 / NEON; checked by `is_x86_feature_detected!("avx2")` / `is_aarch64_feature_detected!("neon")`
 in the match guard right before the call, so a tier the CPU lacks falls back to scalar. The
 kernels contain no `unsafe`: arrays come from slices with `as_chunks` and `first_chunk`, loads and
@@ -208,7 +212,10 @@ stores are the shared helpers of `src/simd/{x86,arm}.rs`. `forward_in` validates
 bit depth and the buffer lengths before the call, `quantize_in` the qP, the size, the bit depth
 and the buffer length; `satd_px_in` cuts the block out of the plane with checked arithmetic and
 returns None (the caller runs `diff` and `satd`) when it is not there; `sse_simd` does the
-same, and also returns None above 10 bits (the caller runs `sse_scalar`). The source copy
+same, and also returns None above 10 bits (the caller runs `sse_scalar`); `diff_simd` cuts the
+block the same way, `copy_extent_simd` checks the size and cuts the n * n levels and output,
+and `narrow_simd` requires two slices of the same length, a multiple of 8 (otherwise the
+scalar reference runs). The source copy
 (`pix::load`) has no kernel: rows of a block inside the plane are copied with `intra::copy_row`
 (fixed-size arrays, safe), the others by the clamped scalar loop.
 
@@ -226,12 +233,19 @@ patterns, the block at an offset in a plane with a wider stride that ends with t
 plane one sample short), `pix::tests::tiers_match_scalar` (every tier against `sse_scalar`: all
 sizes, bit depths 8 to 10 and 11, 12 where the kernels decline, strides n to n + 7, offsets 0 to
 15, random samples, max against 0 and 0 against max (1023 at every position at 10 bits, the sum
-checked against n * n * max^2), checkerboards; a plane one sample short) and
-`pix::tests::load_matches_scalar` (the row copy against the clamped loop: all sizes, bit depths 8
-and 10, planes larger and smaller than the block, strides of the width to the width + 7, every
-position inside and across the edges; nothing past n * n written). In test builds the encoder
-also runs `sse_scalar` and `load_scalar` on every call and asserts the same result on real
-encoder data. The stream hash of
+checked against n * n * max^2), checkerboards; a plane one sample short; and on the same cases
+every tier against `diff_scalar` at every bit depth, -max or max at every position, into
+1024-entry buffers), `pix::tests::load_matches_scalar` (the row copy against the clamped loop:
+all sizes, bit depths 8 and 10, planes larger and smaller than the block, strides of the width
+to the width + 7, every position inside and across the edges; nothing past n * n written),
+`pix::tests::narrow_matches_scalar` (all sizes: random levels in i16 range, all 0, all 32767,
+all -32768, and one of 32768, -32769, i32::MAX or i32::MIN at the first, a middle or the last
+position, where every tier fails like the scalar loop) and
+`pix::tests::copy_extent_matches_scalar` (all sizes: all zero, one non-zero level of 1, -1,
+32767 or -32768 at every position, random dense and sparse levels; 1024-entry buffers, nothing
+past n * n written). In test builds the encoder also runs `sse_scalar`, `load_scalar`,
+`diff_scalar`, `narrow_scalar` and `copy_extent_scalar` on every call and asserts the same
+result on real encoder data. The stream hash of
 `tests/encode.rs` runs on the default tier and with `HEVC_SIMD=scalar`. Each module also has
 `fuzz_tiers_random_bytes`. Fuzz targets `fdct_tiers` (`__fuzz_fdct::tiers`), `satd_tiers`
 (`__fuzz_satd::tiers`), `quant_tiers` (`__fuzz_quant::tiers`) and `pix_tiers`
