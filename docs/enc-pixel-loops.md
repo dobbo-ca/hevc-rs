@@ -27,9 +27,6 @@ Sources and abbreviations:
   in its callgrind block. Line sums inside a block were added by hand. They reconcile with the
   self cost to 0.2% (D `luma_leaf`: 3,443.6M by lines against 3,449.8M by subtraction; Fa:
   2,344.1M against 2,347.4M).
-- Every cited number was recomputed independently before acceptance. Totals, self costs, line
-  sums, call counts and the identical-output argument held; the values it corrected are the
-  ones given here (mainly the cost per call of a kernel dispatch, section 5).
 
 ## 1. Verdict
 
@@ -46,7 +43,7 @@ The synthetic picture (1 picture, Default and Fast) is about 1-2 points lower on
 than the photographs' first estimate (7.1-11.1% and 7.5-10.8% with the first cost model); it was
 not recomputed with the corrected cost per call.
 
-- **Against the 1% bar (D3):** the instruction floor is above 9% on the photographs. Time gains
+- **Against the 1% bar for identical-output items:** the instruction floor is above 9% on the photographs. Time gains
   less than instructions (section 7). At the most pessimistic conversion considered (0.3), the
   time floor is still 2.8% at Default and 3.4% at Fast.
 - **Why it is far above an older estimate** (about 4% at Default, 5% at Fast). That estimate
@@ -293,7 +290,7 @@ no instruction claim for arm64: its callgrind inclusive and edge data are unreli
 - The same scalar loops run there, and `sse` and `stash` cannot be vectorized by LLVM on any
   target, because of the `?` in the loop.
 - NEON has half the AVX2 width. Each kernel still does strictly less work than the loop it
-  replaces, so no slowdown is expected, but D3 needs the measured A/B.
+  replaces, so no slowdown is expected, but the measured A/B decides.
 - LLVM may already vectorize part of `diff` or the level copy on aarch64. If so, the arm64 gain
   of change B is smaller.
 
@@ -350,7 +347,7 @@ No decoder file changes:
    - `code_block` self from 3.98G to about 1.2G; `recon` self from 2.30G to about 1.4G.
    - Total from 61.86G to about 53.7G at Default, and from 33.65G to about 28.7G at Fast.
    - "TUs reconstructed", trial and SATD counts in the `trial_counts` table do not change.
-6. **A/B (D3):** `enc-bench.yml` on x86_64 and arm64, 1 and 4 threads, photos and `mix`. Accept
+6. **A/B:** `enc-bench.yml` on x86_64 and arm64, 1 and 4 threads, photos and `mix`. Accept
    at more than 1% faster on x86_64 and not slower on arm64. The x86_64 ratio also gives the
    measured k of section 7.
 7. **Docs:**

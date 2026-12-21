@@ -23,10 +23,10 @@ use super::intra::{
     write_prev_flag,
 };
 use super::nal::{IDR_N_LP, access_unit, access_unit_len, nal_bound};
+use super::pix;
 use super::ps::{
     INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
 };
-use super::pix;
 use super::quant::quantize;
 use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, satd_px, sqrt_lambda_q8};
 use super::rdoq::{Rd, rdoq};
