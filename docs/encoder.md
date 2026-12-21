@@ -515,6 +515,20 @@ and by browsers. These hold from task E4 and are tested in this crate:
   unit at trafoDepth 0 (`Default`, `Fast`), NxN PB and chroma mode come back from a kept copy,
   the rest from the result already computed; test builds try them again and compare. The CU's J
   before the `Winner` pass and the chroma J of a single candidate are computed only where read.
+- **RDOQ pass reuse.** The `Winner` pass (`Default`, `Fast`) codes the chosen CU again right
+  after its search, so until RDOQ-light changes the levels of a block, the frame and the record
+  hold what coding the next block again would give. Per component (Y, Cb, Cr), until such a
+  change in the CU: a block of search cbf 0 is not tried (its levels are zero again); a block of
+  search cbf 1 is predicted into the scratch only, its levels are taken again, and where
+  RDOQ-light keeps them it is neither stashed nor reconstructed. After a change, the later
+  blocks of that component take the full path; the `Final` pass never reuses. Test builds code
+  every reused block again and compare; the `trial_counts` table counts the reused, dirty and
+  total blocks. Design, measured costs and estimate: [enc-rdoq-reuse.md](enc-rdoq-reuse.md).
+- **RDOQ pass reuse (accepted 2026-12-21).** Bit-identical output; estimated save on x86_64 at
+  `Default` 1.8-3.1% (central 2.4%) on the photographs and at `Fast` 2.5-4.7% (central 3.6%);
+  no effect at `Slow`, which has no such pass. Reusing the forward transform coefficients of the
+  search as well is deferred as a separate later item, sized against this item's measured result
+  (estimated +0.5-0.7% more at `Default`).
 - **Reference samples.** Those of a CU's luma, Cb and Cr blocks (CUs up to 32x32) and of an NxN
   PB are gathered once per search of the CU or PB, which writes samples only inside the CU or
   PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and
@@ -864,8 +878,10 @@ Global rules for every task:
     1920x1080 file that `HEVC_TALLY_YUV` names, and their sum (the profile job, section 11). In
     the first table: the RDOQ-light runs that changed the levels and their share of the runs
     (counted in the search: at `Slow` over every candidate, also those that lose; at `Default`
-    and `Fast` in the second coding of the chosen CU, which a CU split can still beat), and the
-    predictions from cached reference samples, and their checks.
+    and `Fast` in the second coding of the chosen CU, which a CU split can still beat), the
+    blocks of that second coding that reuse the search's result (cbf 0 and cbf 1), those coded
+    in full after a change, and all of them (section 11, RDOQ pass reuse), and the predictions
+    from cached reference samples, and their checks.
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at
