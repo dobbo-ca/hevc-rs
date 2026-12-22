@@ -453,7 +453,8 @@ pub mod __fuzz_satd {
 #[doc(hidden)]
 pub mod __fuzz_quant {
     /// Builds one coefficient block (4x4 to 32x32, bit depth 8 to 10, qP 0 to 99) from `data`,
-    /// runs every SIMD tier of this CPU and returns whether all give the scalar levels and flag.
+    /// runs every SIMD tier of this CPU and returns whether all give the scalar levels and flag,
+    /// and the scalar distortion of the levels.
     pub fn tiers(data: &[u8]) -> bool {
         crate::enc::quant::fuzz_tiers(data)
     }

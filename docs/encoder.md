@@ -506,7 +506,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
   matrix products of both stages), the SATD of the mode search (`rdo::satd_px`, Hadamard
   tiles in i16 straight from the source and the predicted samples, without the difference
   pass), the dead-zone quantizer (`quant::quantize`, the product and the shift in unsigned
-  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`) and the SSE of a trial (`pix::sse`, AVX2
+  64-bit lanes: AVX2 `mul_epu32`, NEON `vmlal_n_u32`), the distortion of a trial on its
+  coefficients (`quant::dist_coef`, the squares in 64-bit lanes: AVX2 `mul_epi32`, NEON
+  `vmlal_s32`) and the SSE of a block (`pix::sse`, AVX2
   `madd_epi16`, NEON `vabdq_u16` and `vmlal_u16`) have AVX2 and NEON kernels with the
   same output as the scalar code (docs/safety.md, "SIMD: encoder"); Avx512 runs the AVX2
   kernels. The differences of `trial` are taken row by row, the rows of a prediction and of the
@@ -521,10 +523,23 @@ and by browsers. These hold from task E4 and are tested in this crate:
   hold what coding the next block again would give. Per component (Y, Cb, Cr), until such a
   change in the CU: a block of search cbf 0 is not tried (its levels are zero again); a block of
   search cbf 1 is predicted into the scratch only, its levels are taken again, and where
-  RDOQ-light keeps them it is neither stashed nor reconstructed. After a change, the later
+  RDOQ-light keeps them it is not stashed, and reconstructed only where the search did not do
+  it (next item). After a change, the later
   blocks of that component take the full path; the `Final` pass never reuses. Test builds code
   every reused block again and compare; the `trial_counts` table counts the reused, dirty and
   total blocks. Design, measured costs and estimate: [enc-rdoq-reuse.md](enc-rdoq-reuse.md).
+- **Trials without reconstruction.** At `Default` and `Fast` the distortion of a trial is
+  measured on its coefficients (`TRIAL_DIST_COEF_*`, section 12), so nothing reads the samples
+  of a candidate that loses. A trial leaves a block of cbf 1 as its prediction in the frame and
+  its levels in the record; the kept copies move the two together. The residual is added at
+  three places in the search, where later blocks of the CU are predicted from the block
+  (children 0 to 2 of a luma and of a chroma transform split, the chosen NxN PBs 0 to 2), and
+  for the rest of the chosen CU in the `Winner` pass, before anything outside the CU reads it.
+  The output is byte for byte that of the same search with every trial reconstructed. From the
+  trial counts of the search on the three photographs, 77% of the reconstructions at `Default` and
+  39% at `Fast` go (time about 0.91 and 0.95 of the parent). Test builds track every sample
+  whose residual is not added yet and fail where one is read. Design:
+  [enc-recon-skip.md](enc-recon-skip.md).
 - **RDOQ pass reuse (accepted 2026-12-21).** Bit-identical output; estimated save on x86_64 at
   `Default` 1.8-3.1% (central 2.4%) on the photographs and at `Fast` 2.5-4.7% (central 3.6%);
   no effect at `Slow`, which has no such pass. Reusing the forward transform coefficients of the
@@ -766,7 +781,8 @@ Global rules for every task:
     - modes coded with prev_intra_luma_pred_flag, mpm_idx or rem_intra_luma_pred_mode.
   - Chroma: full RD on the 5 intra_chroma_pred_mode values after luma.
   - Distortion is the SSE of the reconstruction before the in-loop filters, against the source
-    extended past its edge, over the whole block. Ties go to the lower mode index.
+    extended past its edge, over the whole block (later, in the trials at `Default` and `Fast`,
+    the same measured on the coefficients, `TRIAL_DIST_COEF_*`). Ties go to the lower mode index.
   - `ctu::cand_mode`, `mpm_list` and `chroma_pred_mode` got the `ENC` parameter of section 11.
   - CU quadtree: each CTU is searched into a record of its CUs and their levels, then written
     from the record by the same generic writer with the CABAC encoder; each CTU's search starts
@@ -881,6 +897,12 @@ Global rules for every task:
       `IfCbf` searches it only where the unsplit unit has cbf_luma 1. Where the split is not
       searched, chroma is not compared at the root and DM is coded in the chroma search. The
       inferred split of a 64x64 CU is unchanged. `Slow` keeps `All`.
+    - `TRIAL_DIST_COEF_DEFAULT`, `TRIAL_DIST_COEF_FAST` (false; both true): the distortion of
+      every trial of the search is the squared error of its scaled coefficients
+      (`quant::dist_coef`), in the unit of the SSE, and with the `Winner` RDOQ pass a trial is
+      not reconstructed where nothing reads its samples (section 11, trials without
+      reconstruction). The RDOQ pass, and so the J of the split comparison, keeps the SSE.
+      `Slow` keeps the SSE.
     Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
     3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
     on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,
@@ -929,6 +951,13 @@ Global rules for every task:
     test rises by 0.05% (4,910,040,624 to 4,912,445,792), each input stays at or below E5, and
     the bound of that test (`PREV_DEFAULT_SUM`) moves to the new sum: the lever rule decides on
     BD-rate, and the J at QP 26 is a diagnostic.
+    `TRIAL_DIST_COEF_DEFAULT` and `TRIAL_DIST_COEF_FAST` true: BD-rate +0.07% at `Default` and
+    -0.05% at `Fast`, bytes -0.10% and -0.02%. The `Default` sum of the RD test rises by 0.19%
+    (to 4,921,907,280), and `PREV_DEFAULT_SUM` moves with it, for the same reason. The switches
+    alone, with a scalar `dist_coef` and every trial still reconstructed, took 3-5% more time.
+    With the kernels and the trials without reconstruction, the time against the same search
+    with the switches off is 0.914 / 0.900 at `Default` and 0.946 / 0.946 at `Fast` (x86_64 /
+    arm64, 1 thread; 4 threads within 0.005), with the same bytes as the switches alone.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform

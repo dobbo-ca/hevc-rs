@@ -1,5 +1,6 @@
 //! AVX2 kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`), the
-//! SATD of a prediction (`super::rdo`) and the quantizer (`super::quant`). Safe
+//! SATD of a prediction (`super::rdo`), the quantizer and the distortion of its levels
+//! (`super::quant`), and the SSE (`super::pix`). Safe
 //! `#[target_feature]` fns; the arrays come from slices in safe code and the loads and stores
 //! go through `simd::x86`.
 //!
@@ -394,6 +395,36 @@ fn level(a: __m256i, scale: __m256i, offset: __m256i, cnt: __m128i, cap: __m256i
     let v = _mm256_add_epi64(_mm256_mul_epu32(a, scale), offset);
     let v = _mm256_srl_epi64(v, cnt);
     _mm256_blendv_epi8(v, cap, _mm256_cmpgt_epi64(v, cap))
+}
+
+/// The sum of `super::quant::dist_coef` before its shift: per coefficient `(c - dq)^2` with
+/// `dq = clamp((level * scale + (1 << (shift - 1))) >> shift, -32768, 32767)`. The product and
+/// the difference are in i32 lanes (`|level * scale| < 2^27` and `|c - dq| < 2^17` for the
+/// levels of `super::quant::quantize`, see `super::quant::dist_coef`), the squares and the sum in
+/// 64-bit lanes (`mul_epi32`), even coefficients first, then odd ones. Both slices have the same
+/// length, a multiple of 8, and `shift` is 5 to 10.
+#[target_feature(enable = "avx2")]
+pub(super) fn dist_coef(coef: &[i32], levels: &[i32], scale: i64, shift: u32) -> u64 {
+    let scale = _mm256_set1_epi32(scale as i32);
+    let round = _mm256_set1_epi32(1 << (shift - 1));
+    let cnt = _mm_cvtsi32_si128(shift as i32);
+    let (min, max) = (_mm256_set1_epi32(-32768), _mm256_set1_epi32(32767));
+    let mut acc = _mm256_setzero_si256();
+    let levels = levels.as_chunks::<8>().0;
+    for (c, l) in coef.as_chunks::<8>().0.iter().zip(levels) {
+        let v = _mm256_add_epi32(_mm256_mullo_epi32(ld_i32x8(l), scale), round);
+        let v = _mm256_sra_epi32(v, cnt);
+        let v = _mm256_min_epi32(_mm256_max_epi32(v, min), max);
+        let e = _mm256_sub_epi32(ld_i32x8(c), v);
+        let o = _mm256_srli_epi64::<32>(e);
+        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(e, e));
+        acc = _mm256_add_epi64(acc, _mm256_mul_epi32(o, o));
+    }
+    let lo = _mm256_castsi256_si128(acc);
+    let hi = _mm256_extracti128_si256::<1>(acc);
+    let v = _mm_add_epi64(lo, hi);
+    let v = _mm_add_epi64(v, _mm_unpackhi_epi64(v, v));
+    _mm_cvtsi128_si64(v).cast_unsigned()
 }
 
 /// The sum of squared differences of `super::pix::sse`: `orig` (n * n, raster) minus the block

@@ -93,8 +93,13 @@ impl Rd {
         ((level * 16 * self.scale + round) >> self.bd_shift).clamp(-32768, 32767)
     }
 
+    /// The factor (m * levelScale << (qP / 6)) and the right shift (bdShift) of [`Self::deq`].
+    pub(super) fn deq_terms(&self) -> (i64, u32) {
+        (16 * self.scale, self.bd_shift)
+    }
+
     /// The squared error of coefficient `c` coded as `level`.
-    fn d(&self, c: i32, level: i64) -> u64 {
+    pub(super) fn d(&self, c: i32, level: i64) -> u64 {
         let e = (i64::from(c) - self.deq(level)).unsigned_abs();
         e.saturating_mul(e)
     }
