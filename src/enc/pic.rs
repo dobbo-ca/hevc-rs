@@ -822,7 +822,7 @@ mod gate {
     /// The transform split search at `Default`.
     pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
     /// The transform split search at `Fast`.
-    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::Cu8Only;
+    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::IfCbf;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
