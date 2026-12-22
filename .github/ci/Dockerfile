@@ -355,6 +355,7 @@ ARG BENCH_RUN=0
 RUN echo "run $BENCH_RUN" && sh tests/parity/enc-photos.sh check tests/parity/enc-photos.txt /photos
 ARG BENCH_THREADS=1
 ARG BENCH_SPEED=default
+ARG BENCH_DEPTH=8
 RUN echo "run $BENCH_RUN" && mkdir -p /report && { sh tests/parity/bench.sh enc /report; echo $? > /report/status; }
 
 FROM scratch AS enc-bench-report

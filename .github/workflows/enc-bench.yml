@@ -24,6 +24,11 @@ on:
         type: choice
         options: [slow, default, fast]
         default: default
+      depth:
+        description: Bit depth of every input (encx --depth; 10 expands the 8-bit pictures)
+        type: choice
+        options: ['8', '10']
+        default: '8'
 permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement).
@@ -85,6 +90,7 @@ jobs:
             BENCH_RUN=${{ github.run_id }}-${{ github.run_attempt }}
             BENCH_THREADS=${{ matrix.threads }}
             BENCH_SPEED=${{ inputs.speed || 'default' }}
+            BENCH_DEPTH=${{ inputs.depth || '8' }}
           cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
           cache-to: type=gha,mode=max,scope=hevc-rs-enc-bench${{ matrix.scope }}
           secrets: |

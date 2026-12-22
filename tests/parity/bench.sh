@@ -25,15 +25,16 @@ export LC_ALL=C
 # J = SSE * 256 + lambda_q8 * 8 * bytes (SSE of Y, Cb and Cr). BD-rate (Bjontegaard, A/B mode):
 # bytes of this vs base at equal PSNR-YUV, from hevc-encx rd at QP 22, 27, 32 and 37 (cubic fit of
 # log10 bytes over PSNR-YUV, integrated over the PSNR range of both builds). Row "all": per run
-# the sum over the inputs; for BD-rate the mean of the per-input values. No gate.
+# the sum over the inputs; for BD-rate the mean of the per-input values. No gate. With
+# BENCH_DEPTH=10 (default 8) encx expands the 8-bit inputs to 10 bit and encodes Main 10.
 if [ "${1:-}" = enc ]; then
   REP=$2 reps=${REPS:-3} TH=${BENCH_THREADS:-1} SP=${BENCH_SPEED:-default} T=/tmp/enc.tsv R=/tmp/enc-rd.tsv
-  Q=/tmp/enc-qp.tsv bad=0 AB=0 ins=
+  Q=/tmp/enc-qp.tsv D=${BENCH_DEPTH:-8} bad=0 AB=0 ins=
   command -v hevc-encx-base > /dev/null 2>&1 && AB=1
   mkdir -p "$REP"; : > $T; : > $R; : > $Q
   for f in mix /photos/yuv/*.yuv; do
     [ "$f" = mix ] || [ -f "$f" ] || continue
-    n=$(basename "$f" .yuv) y=; [ "$f" = mix ] || y="--yuv $f"
+    n=$(basename "$f" .yuv) y="--depth $D"; [ "$f" = mix ] || y="$y --yuv $f"
     ins="$ins $n" i=1
     while [ $i -le "$reps" ]; do
       o="this base"; [ $((i & 1)) = 0 ] && o="base this"; [ $AB = 1 ] || o=this
@@ -60,7 +61,7 @@ if [ "${1:-}" = enc ]; then
     [ -f "$f" ] || continue
     for s in slow default fast; do
       rm -f /tmp/rd.265
-      ENCX_OUT=/tmp/rd.265 hevc-encx rd --threads "$TH" --speed $s --yuv "$f" > /dev/null \
+      ENCX_OUT=/tmp/rd.265 hevc-encx rd --threads "$TH" --speed $s --depth "$D" --yuv "$f" > /dev/null \
         && echo "$(basename "$f" .yuv) $s t$TH $(sha256sum < /tmp/rd.265 | cut -d" " -f1)" >> "$REP/streams.sha256" \
         || bad=1
     done
@@ -118,7 +119,7 @@ if [ "${1:-}" = enc ]; then
     echo "## hevc-rs encoder: seconds per 1080p picture (lower is better), bytes and PSNR"; echo
     cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
     echo "CPU: ${cpu:-unknown}."; echo
-    echo "$(nproc) CPUs, $TH thread(s), speed $SP, QP 26. s/picture: 8 8-bit 1920x1080 pictures per input, median of $reps runs; ratio this / base: median of the per-run ratios. Bytes and PSNR (dB, YUV weighted 6:1:1): picture 0, \`encx rd\`. J change: this vs base at QP 26, J = SSE * 256 + lambda_q8 * 8 * bytes (SSE of Y, Cb and Cr). BD-rate: bytes of this vs base at equal PSNR-YUV over QP 22, 27, 32 and 37 (Bjontegaard, cubic fit). Row all: sum over the inputs; BD-rate: mean over the inputs. No gate."; echo
+    echo "$(nproc) CPUs, $TH thread(s), speed $SP, QP 26. s/picture: 8 $D-bit 1920x1080 pictures per input, median of $reps runs; ratio this / base: median of the per-run ratios. Bytes and PSNR (dB, YUV weighted 6:1:1): picture 0, \`encx rd\`. J change: this vs base at QP 26, J = SSE * 256 + lambda_q8 * 8 * bytes (SSE of Y, Cb and Cr). BD-rate: bytes of this vs base at equal PSNR-YUV over QP 22, 27, 32 and 37 (Bjontegaard, cubic fit). Row all: sum over the inputs; BD-rate: mean over the inputs. No gate."; echo
     echo "| input | s/picture base | s/picture this | ratio | bytes base | bytes this | bytes change | PSNR-Y base | PSNR-Y this | PSNR-YUV base | PSNR-YUV this | J change | BD-rate |"
     echo "|---|---|---|---|---|---|---|---|---|---|---|---|---|"
     for n in $ins all; do
