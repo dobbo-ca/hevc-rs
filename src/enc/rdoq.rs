@@ -94,7 +94,7 @@ impl Rd {
     }
 
     /// The squared error of coefficient `c` coded as `level`.
-    fn d(&self, c: i32, level: i64) -> u64 {
+    pub(super) fn d(&self, c: i32, level: i64) -> u64 {
         let e = (i64::from(c) - self.deq(level)).unsigned_abs();
         e.saturating_mul(e)
     }

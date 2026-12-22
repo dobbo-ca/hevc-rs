@@ -27,7 +27,7 @@ use super::pix;
 use super::ps::{
     INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
 };
-use super::quant::quantize;
+use super::quant::{dist_coef, quantize};
 use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, satd_px, sqrt_lambda_q8};
 use super::rdoq::{Rd, rdoq};
 use super::residual::residual_coding;
@@ -458,6 +458,16 @@ fn tu_split(speed: Speed) -> gate::TuSplit {
     }
 }
 
+/// The trials of the search at `speed` measure their distortion on the coefficients
+/// (`gate::TRIAL_DIST_COEF_DEFAULT`); never at `Slow`.
+fn dist_coef_in_search(speed: Speed) -> bool {
+    match speed {
+        Speed::Slow => false,
+        Speed::Default => gate::TRIAL_DIST_COEF_DEFAULT,
+        Speed::Fast => gate::TRIAL_DIST_COEF_FAST,
+    }
+}
+
 /// The RDOQ-light pass at `speed` (`gate::Rdoq`); none at `Slow`, where the search uses it.
 fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     match speed {
@@ -839,6 +849,13 @@ mod gate {
     pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
     /// The transform split search at `Fast`.
     pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::All;
+    /// At `Default`, the distortion of every RD trial of the search (the luma modes, the
+    /// transform split and the chroma modes) is measured on the coefficients
+    /// (`quant::dist_coef`) instead of as the SSE of the reconstruction; the reconstruction is
+    /// made either way. false is the earlier behaviour. The RDOQ-light pass keeps the SSE.
+    pub(super) const TRIAL_DIST_COEF_DEFAULT: bool = true;
+    /// As [`TRIAL_DIST_COEF_DEFAULT`], at `Fast`.
+    pub(super) const TRIAL_DIST_COEF_FAST: bool = true;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
@@ -1659,7 +1676,8 @@ impl Coder<'_> {
     /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
     /// node `t` of `cu`: its levels go to the record, its cbf_luma to `cu`. With `frozen`, the
     /// contexts at the block, the levels are those of RDOQ-light; `reuse` as in
-    /// [`Self::code_block`]. Returns the weighted SSE.
+    /// [`Self::code_block`]. Returns the weighted distortion ([`Self::dist`]; without `frozen`
+    /// on the coefficients where [`dist_coef_in_search`]).
     fn luma_leaf(
         &mut self,
         cu: &mut Cu,
@@ -1667,6 +1685,7 @@ impl Coder<'_> {
         frozen: Option<&Contexts>,
         reuse: Option<&mut Reuse>,
     ) -> Result<u64> {
+        let coef = frozen.is_none() && dist_coef_in_search(self.speed);
         let mode = cu.mode_at(t.x, t.y)?;
         self.load_source(0, t.x, t.y, t.log2)?;
         let rd = match frozen {
@@ -1680,7 +1699,7 @@ impl Coder<'_> {
         let [y, ..] = &mut cu.cbf;
         *y = (*y & !t.bit()) | (u32::from(f) << t.id);
         let [w, ..] = self.w;
-        Ok(self.sse(0, t.x, t.y, t.log2)?.saturating_mul(w))
+        Ok(self.dist(0, t.x, t.y, t.log2, coef)?.saturating_mul(w))
     }
 
     /// The four 4x4 luma PBs of the NxN `cu` in z-order, each with the mode of the lowest RD
@@ -2091,7 +2110,8 @@ impl Coder<'_> {
 
     /// The Cb and Cr blocks of node `t` of `cu` (a leaf above 4x4, or an 8x8 node that splits)
     /// as [`Self::chroma_tt`] codes them, Cb then Cr; `reuse` as in [`Self::code_block`].
-    /// Returns the weighted SSE.
+    /// Returns the weighted distortion ([`Self::dist`]; without `run` on the coefficients where
+    /// [`dist_coef_in_search`]).
     fn chroma_tu(
         &mut self,
         cu: &mut Cu,
@@ -2099,6 +2119,7 @@ impl Coder<'_> {
         mut run: Option<&mut Contexts>,
         mut reuse: Option<&mut Reuse>,
     ) -> Result<u64> {
+        let coef = run.is_none() && dist_coef_in_search(self.speed);
         let mut d = 0u64;
         for c in 1..3 {
             let (x, y, l) = component(c, t.x, t.y, t.log2);
@@ -2118,7 +2139,7 @@ impl Coder<'_> {
             let m = cu.cbf.get_mut(c).ok_or(BAD)?;
             *m = (*m & !t.bit()) | (u32::from(f) << t.id);
             let w = *self.w.get(c).ok_or(BAD)?;
-            d = d.saturating_add(self.sse(c, x, y, l)?.saturating_mul(w));
+            d = d.saturating_add(self.dist(c, x, y, l, coef)?.saturating_mul(w));
         }
         Ok(d)
     }
@@ -2532,7 +2553,7 @@ impl Coder<'_> {
     /// Predicts component `c` over the block of `l` (log2) at (x, y) with `mode` and leaves the
     /// quantized residual of the source in `levels[c]`. True when a level is not zero (the cbf).
     /// With `rd`, the residual contexts at the block and the context of its cbf, the dead-zone
-    /// levels go through RDOQ-light.
+    /// levels go through RDOQ-light. The coefficients stay in `coef`.
     fn trial(
         &mut self,
         c: usize,
@@ -2548,7 +2569,8 @@ impl Coder<'_> {
         let Some((ctx, cbf)) = rd else {
             let tu = self.tu_params(c, l);
             let out = self.levels.get_mut(c).ok_or(BAD)?;
-            forward(&self.blk, l, tu.bit_depth, tu.dst, out)?;
+            forward(&self.blk, l, tu.bit_depth, tu.dst, &mut self.coef)?;
+            copy(out.get_mut(..1 << (2 * l)).ok_or(BAD)?, &self.coef);
             return quantize(out, tu.qp, l, tu.bit_depth);
         };
         Ok(self.rd_levels(c, l, mode, ctx, cbf)?.0)
@@ -2810,6 +2832,18 @@ impl Coder<'_> {
             "sse of the block c {c} at ({x}, {y}) log2 {l}"
         );
         Ok(sum)
+    }
+
+    /// The distortion of component `c` over the block of `l` (log2) at (x, y), just coded by
+    /// [`Self::trial`]: where `coef`, on the coefficients of the trial (`coef`) against its
+    /// levels (`levels[c]`), in the unit of the SSE ([`dist_coef`]); else [`Self::sse`].
+    fn dist(&self, c: usize, x: usize, y: usize, l: u32, coef: bool) -> Result<u64> {
+        if !coef {
+            return self.sse(c, x, y, l);
+        }
+        let tu = self.tu_params(c, l);
+        let lv = self.levels.get(c).ok_or(BAD)?;
+        dist_coef(&self.coef, lv, tu.qp, l, tu.bit_depth)
     }
 }
 
