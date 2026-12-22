@@ -868,6 +868,12 @@ Global rules for every task:
       CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
+    - `CU32_ACTIVITY_Q8_DEFAULT`, `CU32_ACTIVITY_Q8_FAST` (`None`): a 32x32 block inside the
+      picture whose luma source activity is above the value is only split, its unsplit CU not
+      tried. The activity is the mean absolute deviation of each 16x16 quadrant from its own
+      mean, averaged over the four, in Q8 of 8-bit samples (a 10-bit sample counts a quarter);
+      `Some(2048)` is a deviation of 8. Blocks at the right and bottom edge split anyway, and
+      `Slow` tries every 32x32 CU.
     Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
     3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
     on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,
@@ -910,8 +916,9 @@ Global rules for every task:
     decision: NxN searches and wins by whether the 2Nx2N CU split its transform tree at depth 0;
     the NxN searches, luma transform splits and CU splits whose J so far has already reached the
     J they compete with, after each PB, child or quadrant (the reach of a branch and bound); the
-    2Nx2N CUs whose mode, chosen at trafoDepth 0, has cbf_luma 0 there; and the trials and wins of
-    the MPMs appended to the luma shortlist. The ignored unit test `trial_counts` prints them per
+    2Nx2N CUs whose mode, chosen at trafoDepth 0, has cbf_luma 0 there; the trials and wins of
+    the MPMs appended to the luma shortlist; and the 32x32 blocks whose unsplit CU the activity
+    switch skipped, of those considered. The ignored unit test `trial_counts` prints them per
     speed as two tables, for each of the 8 pictures of `encx bench` or of the raw 8-bit 4:2:0
     1920x1080 file that `HEVC_TALLY_YUV` names, and their sum (the profile job, section 11). In
     the first table: the RDOQ-light runs that changed the levels and their share of the runs

@@ -796,6 +796,12 @@ mod gate {
     pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
     /// The RDOQ-light pass at `Fast`.
     pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
+    /// At `Default`, a 32x32 block that fits in the picture and whose source activity
+    /// (`Coder::activity32`, in Q8 of 8-bit samples) is above this value is not tried as one CU,
+    /// only split; `None` (the earlier behaviour) tries every 32x32 CU.
+    pub(super) const CU32_ACTIVITY_Q8_DEFAULT: Option<u64> = Some(2048);
+    /// As [`CU32_ACTIVITY_Q8_DEFAULT`], at `Fast`.
+    pub(super) const CU32_ACTIVITY_Q8_FAST: Option<u64> = Some(2048);
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
@@ -1087,7 +1093,20 @@ impl Coder<'_> {
         let max_log2 = self.cu_log2_cap.unwrap_or(max_log2);
         let first = self.work.n;
         let mut unsplit = None;
-        if fits && log2 <= max_log2 {
+        let busy = match self.speed {
+            Speed::Slow => None,
+            Speed::Default => gate::CU32_ACTIVITY_Q8_DEFAULT,
+            Speed::Fast => gate::CU32_ACTIVITY_Q8_FAST,
+        };
+        let busy = match busy {
+            Some(t) if fits && log2 == 5 && log2 <= max_log2 => self.activity32(x0, y0)? > t,
+            _ => false,
+        };
+        #[cfg(test)]
+        if busy {
+            tally::add(tally::CU32_SKIP);
+        }
+        if fits && log2 <= max_log2 && !busy {
             if log2 <= 3 {
                 return Ok(self.search_cu(x0, y0, log2, depth, flag)?.0);
             }
@@ -2442,6 +2461,29 @@ impl Coder<'_> {
         Ok(())
     }
 
+    /// The activity of the luma source of the 32x32 block at (x0, y0): the mean absolute
+    /// deviation of each 16x16 quadrant from its own mean, averaged over the quadrants, in Q8 of
+    /// 8-bit samples (10-bit samples count a quarter).
+    fn activity32(&mut self, x0: usize, y0: usize) -> Result<u64> {
+        self.load_source(0, x0, y0, 5)?;
+        let (rows, _) = self.orig.first().ok_or(BAD)?.as_chunks::<16>();
+        let mut dev = 0u64;
+        for q in 0..4 {
+            // The 16 rows of quadrant q, each half a row of the block.
+            let start = (q >> 1) * 32 + (q & 1);
+            let quad = rows.iter().skip(start).step_by(2).take(16);
+            // The sum of its 256 samples is their mean in Q8.
+            let mean: u64 = quad.clone().flatten().map(|&s| u64::from(s)).sum();
+            dev += quad
+                .flatten()
+                .map(|&s| (u64::from(s) << 8).abs_diff(mean))
+                .sum::<u64>();
+        }
+        // Over the 1024 samples, then to the scale of 8-bit samples.
+        let shift = 10 + self.act.sps.bit_depth_luma.saturating_sub(8);
+        Ok(dev >> shift)
+    }
+
     /// `blk` = `orig[c]` minus the frame over the block of `l` (log2) at (x, y).
     fn diff(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
         let n = 1usize << l;
@@ -2842,7 +2884,10 @@ mod tally {
     /// of an NxN CU taken from the 2Nx2N search of the same 8x8 CU, the DM ones taken from the
     /// transform tree search of a 16x16 or 32x32 CU, and those coded.
     pub(super) const CHROMA: usize = 63;
-    pub(super) const N: usize = 66;
+    /// 32x32 blocks whose unsplit CU is not tried for their source activity
+    /// (`gate::CU32_ACTIVITY_Q8_DEFAULT`, `gate::CU32_ACTIVITY_Q8_FAST`).
+    pub(super) const CU32_SKIP: usize = 66;
+    pub(super) const N: usize = 67;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -3332,10 +3377,11 @@ mod tests {
     /// and wins by the transform split of the 2Nx2N CU at depth 0; the NxN searches, luma
     /// transform splits and CU splits whose J so far has reached the J they compete with, after
     /// each PB, child or quadrant; the 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0
-    /// and those of them with cbf_luma 0; and the trials and wins of the MPMs appended to the
-    /// shortlist. The pictures are those of the raw file that the environment variable
-    /// HEVC_TALLY_YUV names, else the 8 pictures of `encx bench` (pattern "mix"). Run by the
-    /// profile job (docs/encoder.md section 11); no check on the numbers.
+    /// and those of them with cbf_luma 0; the trials and wins of the MPMs appended to the
+    /// shortlist; and the 32x32 blocks not tried as one CU for their source activity, of those
+    /// that fit (`CU32_SKIP`). The pictures are those of the raw file that the environment
+    /// variable HEVC_TALLY_YUV names, else the 8 pictures of `encx bench` (pattern "mix"). Run by
+    /// the profile job (docs/encoder.md section 11); no check on the numbers.
     #[test]
     #[ignore]
     fn trial_counts() {
@@ -3434,9 +3480,10 @@ mod tests {
              | luma TU splits searched | of them split luma J >= unsplit J after child 0/1/2/3 \
              | CU splits searched | of them split J >= CU J after quadrant 0/1/2/3 \
              | 2Nx2N modes chosen at trafoDepth 0 | of them cbf_luma 0 \
-             | appended MPMs 2Nx2N tried/won | appended MPMs NxN PB tried/won |"
+             | appended MPMs 2Nx2N tried/won | appended MPMs NxN PB tried/won \
+             | 32x32 CUs skipped for activity/considered |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (name, speed, t) in &rows {
             let row = [
                 t[NXN_TRY].to_string(),
@@ -3451,6 +3498,7 @@ mod tests {
                 t[D0_CBF0].to_string(),
                 format!("{}/{}", t[MPM_TRY], t[MPM_WIN]),
                 format!("{}/{}", t[MPM_TRY + 1], t[MPM_WIN + 1]),
+                format!("{}/{}", t[CU32_SKIP], t[CU32_SKIP] + t[SEARCH_CU + 1]),
             ];
             println!("| {name} | {speed:?} | {} |", row.join(" | "));
         }
