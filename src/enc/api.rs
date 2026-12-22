@@ -879,7 +879,12 @@ mod tests {
         let mut enc = encoder(64, 64);
         let left = enc.ledger.left();
         for n in 0..13 {
+            let before = enc.ledger.left();
             push(&mut enc, "noise", n, false, &mut no_sink).unwrap();
+            if n % 4 != 0 {
+                // The frame waits: its planes are booked, 3/2 samples of 2 bytes per pixel.
+                assert_eq!(before - enc.ledger.left(), 64 * 64 * 3, "{n}");
+            }
             assert!(enc.dpb.len() <= 2, "{n}");
             pull_all(&mut enc);
         }

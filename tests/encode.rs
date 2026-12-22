@@ -1197,9 +1197,9 @@ fn inter_hash(depth: u8) -> u64 {
 }
 
 /// The bytes of a stream with P and B pictures, on every architecture and SIMD tier, at 8 and at
-/// 10 bit. 0 is a placeholder: the test below fails and prints both values.
-const INTER_HASH: u64 = 0;
-const INTER_HASH_10: u64 = 0;
+/// 10 bit.
+const INTER_HASH: u64 = 0x27cc_2dc9_150c_5f65;
+const INTER_HASH_10: u64 = 0x8c0d_e6e0_ccba_644d;
 
 #[test]
 fn same_inter_bytes_on_every_architecture() {
