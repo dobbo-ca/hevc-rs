@@ -246,8 +246,8 @@ parity jobs prove it).
   stored as a fixed-point table per slice type; chroma SSE weighted by the luma/chroma QP gap.
   E9 tunes the constants against the quality gate.
 - **Mode search (intra, `Default`).** SATD (Hadamard 4x4 / 8x8) of a coarse set of luma modes,
-  refined around the best; the 3 most probable modes always join the shortlist; full RD on a
-  shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,
+  refined around the best; the 3 most probable modes join the shortlist where their SATD cost is
+  close to it (`MPM_MARGIN_Q8_*`, section 12); full RD on a shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,
   `Fast` narrows it.
 - **RDOQ-light.** A backward walk over the scan from the last nonzero level: at each position the
   cheapest of the dead-zone level, the level below it and 0 (for small levels), with the bin costs
@@ -762,7 +762,7 @@ Global rules for every task:
   - Luma mode search (`Default`):
     - SATD of planar, DC and modes 2 to 34 in steps of 4, refined by ±2 then ±1 around the best
       angular mode;
-    - full RD on the best 3 plus the 3 MPMs;
+    - full RD on the best 3 plus the 3 MPMs (later gated by `MPM_MARGIN_Q8_DEFAULT`);
     - modes coded with prev_intra_luma_pred_flag, mpm_idx or rem_intra_luma_pred_mode.
   - Chroma: full RD on the 5 intra_chroma_pred_mode values after luma.
   - Distortion is the SSE of the reconstruction before the in-loop filters, against the source
@@ -821,8 +821,9 @@ Global rules for every task:
     copies of quadtree depths 0 to 3 and the copies of transform tree nodes of 32x32 and 16x16
     (Y, Cb, Cr) and 8x8 (Y); 60,032 bytes on 64-bit targets), booked before it is allocated.
   - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 and 4x4 PBs) or 4
-    plus the MPMs, transform trees to depth 2, NxN; `Default` transform tree depth 1, NxN;
-    `Fast` the `Default` SATD set, full RD on the best 1 plus the MPMs, transform tree depth 1,
+    plus the MPMs, transform trees to depth 2, NxN; `Default` transform tree depth 1 in 8x8
+    CUs (`TU_SPLIT_DEFAULT`), NxN; `Fast` the `Default` SATD set, full RD on the best 1 plus
+    the MPMs (both with `MPM_MARGIN_Q8_*`), transform tree depth 1,
     no NxN. Shortlists are sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and
     `Default`, DM only at `Fast`. The parameter sets are the same at every speed.
   - Two early exits of the split search (`gate` in `pic.rs`): no split search when the CU has no
@@ -860,7 +861,7 @@ Global rules for every task:
       `Slow` keeps 5, `Fast` DM only.
     - `RANK_MPMS_DEFAULT`, `RANK_MPMS_FAST` (false): true costs the MPMs by SATD and mode bits
       like the other modes and keeps the best K overall, with no MPM appended.
-    - `MPM_MARGIN_Q8_DEFAULT`, `MPM_MARGIN_Q8_FAST` (None; 64 in this build): with a margin,
+    - `MPM_MARGIN_Q8_DEFAULT`, `MPM_MARGIN_Q8_FAST` (None; 256 and 64): with a margin,
       an MPM that is not among the best K is costed by SATD and mode bits like the other modes,
       and is appended (and gets its RD trial) only if its cost is at most c + (c * margin >> 8),
       where c is the cost of the K-th mode; 0 keeps only the MPMs no costlier than the K-th,
@@ -874,7 +875,7 @@ Global rules for every task:
       CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
-    - `TU_SPLIT_DEFAULT`, `TU_SPLIT_FAST` (`All`): the luma transform split at trafoDepth 0 of
+    - `TU_SPLIT_DEFAULT`, `TU_SPLIT_FAST` (`All`; `Cu8Only` and `All`): the luma transform split at trafoDepth 0 of
       a 16x16 or 32x32 CU. `All` searches it in every such CU; `Cu8Only` does not search it
       (only 8x8 CUs search the split at trafoDepth 0, and the CU keeps its transform unit);
       `IfCbf` searches it only where the unsplit unit has cbf_luma 1. Where the split is not
@@ -906,6 +907,25 @@ Global rules for every task:
     | `RANK_MPMS_FAST` true | Fast | 0.808 / 0.804 | +0.47% / +0.52% | +1.08% | | no |
     | `RDOQ_FAST` `Off` | Fast | 0.747 / 0.761 | +2.96% / +2.96% | +0.05% | | no |
     | `K_Q8_FAST` 1024 | Fast | 0.540 / 0.555 | +14.8% / +14.9% | +18.6% | | no |
+    | NxN only after a 2Nx2N transform split at depth 0 | Default | 0.791 / 0.827 | +0.01% | +0.60% | +1.17% | no |
+    | `TU_SPLIT_DEFAULT` `Cu8Only` | Default | 0.938 / 0.941 | -0.10% | | -0.00% | yes |
+    | `TU_SPLIT_FAST` `Cu8Only` | Fast | 0.903 / 0.905 | +0.37% | | +0.19% | no |
+    | `TU_SPLIT_FAST` `IfCbf` | Fast | 0.997 / 0.996 | +0.01% | | +0.03% | no |
+    | `MPM_MARGIN_Q8_DEFAULT` 64 | Default | 0.943 / 0.947 | -0.06% | +0.34% | +0.12% | no |
+    | `MPM_MARGIN_Q8_DEFAULT` 256 | Default | 0.987 / 0.990 | -0.04% | | +0.00% | yes |
+    | `MPM_MARGIN_Q8_FAST` 64 | Fast | 0.917 / 0.913 | +0.13% | | +0.08% | yes |
+    | `MPM_MARGIN_Q8_FAST` 256 | Fast | 0.973 / 0.970 | -0.00% | | +0.08% | no |
+    | 32x32 CU skipped on high source activity | Default | 0.836 / 0.827 | +1.38% | | +1.37% | no |
+    | 32x32 CU skipped on high source activity | Fast | 0.801 / 0.772 | +1.48% | | +1.73% | no |
+    Rows from 2026-12-22 on: the photographs are equal on both architectures, so the bytes and
+    the BD-rate are one value; the time is the ratio at 1 thread, x86_64 / arm64, against the
+    same base, and the 4-thread cells agree within 0.02. The rule is judged on the mean BD-rate
+    over the inputs, as in the rows above; each input is in the job summary. The two rows
+    without a switch were measured on a branch and not merged. `TU_SPLIT_FAST` `Cu8Only` saves
+    4.4-5.1% per +0.1% BD-rate over the four cells and fails on arm64. With
+    `TU_SPLIT_DEFAULT` `Cu8Only`, no 16x16 or 32x32 CU at `Default` compares chroma in its
+    transform tree search, so the DM chroma of the tree search (docs/enc-chroma-reuse.md) is
+    reused at `Fast` only.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform

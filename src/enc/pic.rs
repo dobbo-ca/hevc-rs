@@ -797,7 +797,7 @@ mod gate {
     /// mode bits and gets its RD trial only if that cost is at most c + (c * margin >> 8), c the
     /// cost of the K-th mode (0: no costlier than it); None (the earlier behaviour) appends
     /// every such MPM.
-    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(64);
+    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(256);
     /// As [`MPM_MARGIN_Q8_DEFAULT`], at `Fast`.
     pub(super) const MPM_MARGIN_Q8_FAST: Option<u32> = Some(64);
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
@@ -825,7 +825,7 @@ mod gate {
     /// The search of the luma transform split at trafoDepth 0 of a 16x16 or 32x32 CU at
     /// `Default` and at `Fast` (`Slow` and 8x8 CUs search it always; the split of a 64x64 CU
     /// is inferred, not searched).
-    #[allow(dead_code)] // Only `Cu8Only` is set today; the others are for measurement.
+    #[allow(dead_code)] // `IfCbf` is not set today; it is for measurement.
     #[derive(Clone, Copy)]
     pub(super) enum TuSplit {
         /// Searched (the earlier behaviour).
@@ -838,7 +838,7 @@ mod gate {
     /// The transform split search at `Default`.
     pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
     /// The transform split search at `Fast`.
-    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::Cu8Only;
+    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::All;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
