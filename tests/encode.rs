@@ -517,8 +517,6 @@ fn options_without_effect() {
     // Each later task that gives one of these an effect deletes its line.
     let want = run(&EncodeOptions::default(), false);
     let cases: &[(EncodeOptions, bool)] = &[
-        (opts(|o| o.quality = 0), false),
-        (opts(|o| o.quality = 100), false),
         (EncodeOptions::default(), true),
     ];
     for (i, (o, force)) in cases.iter().enumerate() {
@@ -1020,6 +1018,45 @@ fn rd_cost_not_above_e5() {
     assert!(slow <= fast, "rd sum: Slow {slow} above Fast {fast}");
     let kept = default <= PREV_DEFAULT_SUM;
     assert!(kept, "rd sum: Default {default} above {PREV_DEFAULT_SUM}");
+}
+
+#[test]
+fn quality_trades_bytes_for_psnr() {
+    let pic = synth::picture("mix", 64, 64, 0);
+    let image = rd_image(&pic, 64, 64);
+    let frame = FrameIn {
+        image: &image,
+        tag: 0,
+        force_idr: false,
+        sei: &[],
+        rpu: None,
+    };
+    let cancel = AtomicBool::new(false);
+    // (bytes, SSE of the three planes) at each quality.
+    let code = |quality| {
+        let mut a = base();
+        (a.w, a.h) = (64, 64);
+        a.opts.quality = quality;
+        let mut enc = a.build(&Limits::default()).unwrap();
+        let out = hevc::fuzzing::encode_debug(&mut enc, &[frame], &cancel).unwrap();
+        let (unit, recon) = &out[0];
+        let mut sse = 0;
+        for (plane, src) in recon.iter().zip(&pic) {
+            let Samples::U8(got) = plane else {
+                panic!("8 bit");
+            };
+            for (&a, &b) in got.iter().zip(src) {
+                let d = i64::from(a) - i64::from(b);
+                sse += (d * d) as u64;
+            }
+        }
+        (unit.data.len(), sse)
+    };
+    let q = [0, 50, 85, 100].map(code);
+    for w in q.windows(2) {
+        let ((low_bytes, low_sse), (high_bytes, high_sse)) = (w[0], w[1]);
+        assert!(high_bytes > low_bytes && high_sse < low_sse, "{q:?}");
+    }
 }
 
 #[test]

@@ -85,8 +85,9 @@ pub enum Speed {
 /// Encoder switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
-    /// 0 to 100 (default 85); above 100 is `Error::InvalidInput`. Has no effect yet: the
-    /// quantizer is fixed at QP 26.
+    /// 0 to 100 (default 85); above 100 is `Error::InvalidInput`. A higher value codes at a lower
+    /// picture QP, so more bytes and less error. QP is 51 at 0, 26 (the default) at 85 and 12
+    /// at 100, linear between those points, the same at 8 and 10 bit.
     pub quality: u8,
     /// The search effort (default `Speed::Default`).
     pub speed: Speed,
@@ -107,6 +108,17 @@ impl Default for EncodeOptions {
             intra_only: true,
             max_level_idc: 153,
         }
+    }
+}
+
+/// The picture QP of `quality` (0 to 100): 51 at 0, `INIT_QP` at 85, 12 at 100, each segment
+/// linear and rounded to the nearest QP.
+fn quality_qp(quality: u8) -> i32 {
+    let q = i32::from(quality.min(100));
+    if q <= 85 {
+        51 - (q * (51 - INIT_QP) + 42) / 85
+    } else {
+        INIT_QP - ((q - 85) * (INIT_QP - 12) + 7) / 15
     }
 }
 
@@ -216,7 +228,7 @@ impl Encoder {
             last_tag: None,
             ready: VecDeque::new(),
             ready_booked: 0,
-            qp: INIT_QP,
+            qp: quality_qp(opts.quality),
         })
     }
 
