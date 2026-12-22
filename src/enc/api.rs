@@ -5,7 +5,7 @@
 //! depth, colour values and SEI messages that were asked for.
 
 use super::level::{VideoTiming, choose_level};
-use super::pic::PicCoder;
+use super::pic::{PicCoder, PicIn, idr};
 use super::ps::{INIT_QP, PsConfig, hvcc_record};
 use super::sei::{self, Sei};
 #[cfg(feature = "fuzzing")]
@@ -345,10 +345,13 @@ impl Encoder {
     fn code(&mut self, frame: &FrameIn<'_>, cancel: &AtomicBool) -> Result<Frame> {
         let decode_time = self.check(frame, cancel)?;
         self.grow_ready()?;
-        let threads = self.limits.max_threads;
-        let (coder, ledger) = (&self.coder, &self.ledger);
-        let (data, pic) =
-            coder.encode_idr(frame.image, self.qp, frame.sei, threads, ledger, cancel)?;
+        let input = PicIn {
+            src: frame.image,
+            header: idr(self.qp),
+            sei: frame.sei,
+            threads: self.limits.max_threads,
+        };
+        let (data, pic) = self.coder.encode(&input, &self.ledger, cancel)?;
         self.last_tag = Some(frame.tag);
         self.ready.push_back(AccessUnit {
             data,

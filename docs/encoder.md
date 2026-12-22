@@ -305,7 +305,8 @@ parity jobs prove it).
   for every speed and for `intra_only` (where 0 reorder would also be valid; one fixed value keeps
   the caller's edit-list delta one number). `sps_max_latency_increase_plus1` = 0.
 - **References.** P pictures: L0 = the 2 previous anchors (P or IDR). B pictures: L0 = the
-  nearest earlier anchor and the earlier reference B if any, L1 = the nearest later anchor. A
+  earlier reference pictures, nearest first (position 3: the reference B, then the anchor), L1 =
+  the nearest later reference picture (position 1: the reference B, not the anchor). A
   list holds only pictures that exist: after an IDR, P has one reference until a second anchor
   exists. RPS: the SPS holds the steady-state sets (one per position in a full mini-GOP, with
   the pictures kept for later pictures marked as not used by the current one); every other

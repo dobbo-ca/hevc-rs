@@ -99,6 +99,7 @@ fn encoder(
     }
     let mut opts = EncodeOptions {
         speed,
+        intra_only: true,
         ..EncodeOptions::default()
     };
     if let Some(q) = quality {

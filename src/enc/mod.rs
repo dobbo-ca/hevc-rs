@@ -12,6 +12,7 @@ pub(crate) mod cabac;
 pub(crate) mod cost;
 pub(crate) mod fdct;
 mod filters;
+mod gop;
 mod intra;
 mod level;
 mod nal;
