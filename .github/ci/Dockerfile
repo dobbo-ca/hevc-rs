@@ -222,6 +222,40 @@ RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report; echo $? > /repo
 FROM scratch AS enc-oracle-report
 COPY --from=enc-oracle /report /
 
+# ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause), the score of the encoder quality job (CI only,
+# never linked into the crate). Only that tool is built, static, with highway, brotli and skcms from
+# the submodules at the commits libjxl pins; it reads PPM files, so no image library is needed.
+FROM debian:bookworm AS ssimulacra2
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+RUN git clone -q --depth 1 --branch v0.11.2 https://github.com/libjxl/libjxl.git /libjxl \
+    && test "$(git -C /libjxl rev-parse HEAD)" = 332feb17d17311c748445f7ee75c4fb55cc38530 \
+    && git -C /libjxl submodule update -q --init third_party/highway third_party/brotli third_party/skcms
+RUN --network=none cmake -S /libjxl -B /b -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF \
+       -DJPEGXL_ENABLE_DEVTOOLS=ON -DJPEGXL_ENABLE_JPEGLI=OFF -DJPEGXL_ENABLE_SJPEG=OFF -DJPEGXL_ENABLE_OPENEXR=OFF \
+       -DJPEGXL_ENABLE_BENCHMARK=OFF -DJPEGXL_ENABLE_EXAMPLES=OFF -DJPEGXL_ENABLE_MANPAGES=OFF \
+       -DJPEGXL_ENABLE_DOXYGEN=OFF -DJPEGXL_ENABLE_JNI=OFF -DJPEGXL_ENABLE_TCMALLOC=OFF \
+       -DJPEGXL_ENABLE_TRANSCODE_JPEG=OFF -DJPEGXL_BUNDLE_LIBPNG=OFF -DJPEGXL_ENABLE_SKCMS=ON \
+    && cmake --build /b --target ssimulacra2 -j"$(nproc)" && cp /b/tools/ssimulacra2 /usr/local/bin/ssimulacra2
+
+# Encoder quality (enc-quality.yml, tests/parity/enc-quality.sh): encx, and libx265 of ffmpeg, on
+# the photographs of tests/parity/enc-corpus.txt, decoded by ffmpeg and scored by ssimulacra2. The
+# workflow passes the photographs as the named build context `enc-corpus`; the script checks every
+# sha256. The report is the build output; the workflow fails on `status`.
+FROM ffmpeg-oracle AS enc-quality
+COPY --from=ssimulacra2 /usr/local/bin/ssimulacra2 /usr/local/bin/ssimulacra2
+COPY . .
+RUN --mount=type=cache,id=hevc-rs-target-enc,sharing=locked,target=/src/target \
+    find src examples tests -name '*.rs' -exec touch {} + \
+    && cargo build --locked --release --features fuzzing --example encx \
+    && cp target/release/examples/encx /usr/local/bin/hevc-encx
+RUN --network=none --mount=type=bind,from=enc-corpus,target=/photos \
+    mkdir -p /report && { sh tests/parity/enc-quality.sh run tests/parity/enc-corpus.txt /photos /report; echo $? > /report/status; } \
+    && rm -rf /work
+
+FROM scratch AS enc-quality-report
+COPY --from=enc-quality /report /
+
 # The x86_64 reference tree (prefix and whole streams) as a build output (job parity-ref uploads it for parity-arm64).
 FROM scratch AS x86-ref-out
 COPY --from=x86-ref /ref /

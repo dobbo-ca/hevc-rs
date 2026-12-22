@@ -12,6 +12,9 @@
 //! the RD cost in integers, (SSE_Y + SSE_Cb + SSE_Cr) * 256 + lambda_q8 * 8 * bytes with lambda_q8
 //! = round(256 * 0.57 * 2^((Q - 12) / 3)), 3706 at QP 26, and 16 times that at 10 bit. With the
 //! environment variable `ENCX_OUT` set to a path, `encx rd` also writes its stream there (Annex B).
+//! `encx encode <w> <h> <8|10> <quality|default> <in.yuv> <out.265>` encodes one raw 4:2:0 picture
+//! (16-bit little endian samples at 10 bit) at a quality of 0 to 100, or that of
+//! `EncodeOptions::default()`, with the public API only, and writes the stream (Annex B).
 //! Exit 2 on bad usage. Needs the feature `fuzzing`.
 
 use hevc::{
@@ -76,6 +79,7 @@ fn encoder(
     depth: u8,
     threads: Option<usize>,
     speed: Speed,
+    quality: Option<u8>,
 ) -> Result<Encoder, hevc::Error> {
     let color = ColorInfo {
         colour_primaries: 1,
@@ -93,10 +97,13 @@ fn encoder(
     if let Some(n) = threads {
         limits.max_threads = n;
     }
-    let opts = EncodeOptions {
+    let mut opts = EncodeOptions {
         speed,
         ..EncodeOptions::default()
     };
+    if let Some(q) = quality {
+        opts.quality = q;
+    }
     Encoder::new(w as u32, h as u32, depth, &color, &timing, &opts, &limits)
 }
 
@@ -147,7 +154,7 @@ fn oracle(dir: &str) {
             for (k, img) in images.iter().enumerate() {
                 frames.push(frame(img, k as u64));
             }
-            let mut enc = encoder(w, h, depth, None, speed).unwrap();
+            let mut enc = encoder(w, h, depth, None, speed, None).unwrap();
             let out = encode_debug(&mut enc, &frames, &cancel).unwrap();
             let units: Vec<&[u8]> = out.iter().map(|(u, _)| &u.data[..]).collect();
             // One byte per sample at 8 bit, two (little endian) at 10.
@@ -219,7 +226,7 @@ fn bench(args: impl Iterator<Item = String>) {
     let (w, h) = (1920, 1080);
     let pics = pictures(yuv.as_deref(), n, depth);
     let images: Vec<_> = pics.iter().map(|q| image(q, w, h, depth)).collect();
-    let mut enc = encoder(w, h, depth, threads, speed).unwrap();
+    let mut enc = encoder(w, h, depth, threads, speed, None).unwrap();
     set_qp(&mut enc, qp).unwrap();
     let cancel = AtomicBool::new(false);
     let mut bytes = 0;
@@ -239,7 +246,7 @@ fn rd(args: impl Iterator<Item = String>) {
     let (w, h) = (1920, 1080);
     let pics = pictures(yuv.as_deref(), 1, depth);
     let img = image(&pics[0], w, h, depth);
-    let mut enc = encoder(w, h, depth, threads, speed).unwrap();
+    let mut enc = encoder(w, h, depth, threads, speed, None).unwrap();
     set_qp(&mut enc, qp).unwrap();
     let cancel = AtomicBool::new(false);
     let out = encode_debug(&mut enc, &[frame(&img, 0)], &cancel).unwrap();
@@ -275,6 +282,34 @@ fn rd(args: impl Iterator<Item = String>) {
     println!("{bytes} {:.4} {yuv:.4} {j}", psnr[0]);
 }
 
+fn encode(args: impl Iterator<Item = String>) {
+    let args: Vec<String> = args.collect();
+    let [w, h, depth, quality, input, output] = args.as_slice() else {
+        usage()
+    };
+    let size = |s: &str| s.parse::<usize>().unwrap();
+    let (w, h) = (size(w), size(h));
+    let depth: u8 = depth.parse().unwrap();
+    let quality = (quality != "default").then(|| quality.parse().unwrap());
+    let data = std::fs::read(input).unwrap();
+    let samples: Vec<u16> = if depth == 8 {
+        data.iter().map(|&b| u16::from(b)).collect()
+    } else {
+        let (words, _) = data.as_chunks::<2>();
+        words.iter().map(|&b| u16::from_le_bytes(b)).collect()
+    };
+    assert_eq!(samples.len(), w * h * 3 / 2, "samples in {input}");
+    let (y, c) = samples.split_at(w * h);
+    let (cb, cr) = c.split_at(w * h / 4);
+    let planes = [y, cb, cr].map(<[u16]>::to_vec);
+    let img = image(&planes, w, h, depth);
+    let mut enc = encoder(w, h, depth, Some(1), Speed::Default, quality).unwrap();
+    let cancel = AtomicBool::new(false);
+    enc.push(&frame(&img, 0), &cancel).unwrap();
+    let unit = enc.pull().unwrap();
+    std::fs::write(output, annex_b(enc.hvcc(), &[&unit.data[..]])).unwrap();
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
@@ -284,6 +319,7 @@ fn main() {
         },
         Some("bench") => bench(args),
         Some("rd") => rd(args),
+        Some("encode") => encode(args),
         _ => usage(),
     }
 }
@@ -292,7 +328,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: encx oracle <out-dir> | encx bench [--threads N] [--pictures N] \
          [--speed slow|default|fast] [--yuv <file>] [--qp 0-51] [--depth 8|10] | encx rd \
-         [--threads N] [--speed slow|default|fast] [--yuv <file>] [--qp 0-51] [--depth 8|10]"
+         [--threads N] [--speed slow|default|fast] [--yuv <file>] [--qp 0-51] [--depth 8|10] | \
+         encx encode <w> <h> <8|10> <quality|default> <in.yuv> <out.265>"
     );
     std::process::exit(2);
 }
