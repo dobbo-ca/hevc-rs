@@ -1,5 +1,6 @@
 //! NEON kernels of the encoder (docs/safety.md): the forward transform (`super::fdct`), the
-//! SATD of a prediction (`super::rdo`) and the quantizer (`super::quant`). Safe
+//! SATD of a prediction (`super::rdo`), the quantizer and the distortion of its levels
+//! (`super::quant`), and the SSE (`super::pix`). Safe
 //! `#[target_feature]` fns; the arrays come from slices in safe code and the loads and stores
 //! go through `simd::arm`.
 //!
@@ -355,6 +356,29 @@ pub(super) fn quantize(coeffs: &mut [i32], scale: i64, qbits: u32, offset: i64) 
         st_i32x4(c4, vsubq_s32(veorq_s32(l, m), m));
     }
     vmaxvq_u32(any) != 0
+}
+
+/// The sum of `super::quant::dist_coef` before its shift: per coefficient `(c - dq)^2` with
+/// `dq = clamp((level * scale + (1 << (shift - 1))) >> shift, -32768, 32767)` (`vrshlq_s32` by
+/// `-shift` is that rounding shift). The product and the difference are in i32 lanes
+/// (`|level * scale| < 2^27` and `|c - dq| < 2^17` for the levels of `super::quant::quantize`,
+/// see `super::quant::dist_coef`), the squares and the sum in 64-bit lanes (`vmlal_s32`). Both
+/// slices have the same length, a multiple of 4, and `shift` is 5 to 10.
+#[target_feature(enable = "neon")]
+pub(super) fn dist_coef(coef: &[i32], levels: &[i32], scale: i64, shift: u32) -> u64 {
+    let scale = scale as i32;
+    let sh = vdupq_n_s32(-(shift as i32));
+    let (min, max) = (vdupq_n_s32(-32768), vdupq_n_s32(32767));
+    let mut acc = vdupq_n_s64(0);
+    let levels = levels.as_chunks::<4>().0;
+    for (c, l) in coef.as_chunks::<4>().0.iter().zip(levels) {
+        let v = vrshlq_s32(vmulq_n_s32(ld_i32x4(l), scale), sh);
+        let v = vminq_s32(vmaxq_s32(v, min), max);
+        let e = vsubq_s32(ld_i32x4(c), v);
+        acc = vmlal_s32(acc, vget_low_s32(e), vget_low_s32(e));
+        acc = vmlal_high_s32(acc, e, e);
+    }
+    vaddvq_s64(acc).cast_unsigned()
 }
 
 /// The sum of squared differences of `super::pix::sse`: `orig` (n * n, raster) minus the block

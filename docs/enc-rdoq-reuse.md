@@ -102,7 +102,8 @@ both through `code_block`) takes the first case that applies:
    - Run `forward`, `copy`, `quantize` and `rdoq` as before (`rd_levels`).
    - **The levels are nonzero and RDOQ did not change them:** they are the search's levels. The
      record holds them, and the frame holds their reconstruction. Skip the copy-out of the
-     prediction, `stash` and `recon`. The cbf is 1.
+     prediction, `stash` and `recon`. The cbf is 1. (Later change: the search leaves most of
+     these blocks as their prediction, and `recon` runs here for them, [enc-recon-skip.md](enc-recon-skip.md).)
    - **Otherwise** (RDOQ changed the levels): copy the scratch prediction into the frame
      (`intra::copy_row` row by row from `out_flat`). If a level is nonzero, `stash` and `recon`.
      Set `dirty[c]`. If RDOQ zeroed the block, only the prediction is stored and the cbf is 0.

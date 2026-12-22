@@ -40,6 +40,13 @@ pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -
 /// SSE of the samples (the same scale that RDOQ-light keeps by multiplying lambda by 2^(2s)
 /// instead). It leaves out the rounding of the integer transforms, the matrices' small departure
 /// from orthogonality and the clipping of the reconstruction to the sample range.
+///
+/// Domain. Every tier gives the same value where `|c| <= 2^16` (the output of `forward`) and
+/// `levels` are those of [`quantize`] at the same qP: a level is not 0 only where the step is at
+/// most about 1.5 * |c|, and level * step is at most |c| plus a third of a step, so |level| *
+/// 16 * scale is at most about 1.5 * 2^16 * 2^bdShift < 2^27 (bdShift is at most 10) and the i32
+/// product of the SIMD tiers does not wrap. For other levels at a high qP it could, where the
+/// scalar product is in i64.
 pub(crate) fn dist_coef(
     coef: &[i32],
     levels: &[i32],
@@ -47,17 +54,59 @@ pub(crate) fn dist_coef(
     log2: u32,
     bit_depth: u32,
 ) -> Result<u64> {
+    dist_coef_in(simd::tier(), coef, levels, qp, log2, bit_depth)
+}
+
+/// [`dist_coef`] on an explicit tier.
+pub(super) fn dist_coef_in(
+    tier: Tier,
+    coef: &[i32],
+    levels: &[i32],
+    qp: i32,
+    log2: u32,
+    bit_depth: u32,
+) -> Result<u64> {
     const BAD: Error = Error::InvalidInput("dist_coef");
+    if !(2..=5).contains(&log2) || !(8..=10).contains(&bit_depth) {
+        return Err(BAD);
+    }
     let rd = Rd::new(0, 0, qp, bit_depth, log2)?;
     let s = 15u32.checked_sub(bit_depth + log2).ok_or(BAD)?;
     let n = 1usize << (2 * log2);
     let coef = coef.get(..n).ok_or(BAD)?;
     let levels = levels.get(..n).ok_or(BAD)?;
+    let (scale, shift) = rd.deq_terms();
+    if let Some(sum) = dist_coef_simd(tier, coef, levels, scale, shift) {
+        return Ok(sum >> (2 * s));
+    }
     let mut sum = 0u64;
     for (&c, &l) in coef.iter().zip(levels) {
         sum = sum.saturating_add(rd.d(c, i64::from(l)));
     }
     Ok(sum >> (2 * s))
+}
+
+/// The sum of [`dist_coef`] before its shift by the SIMD tier; None when `tier` has no kernel
+/// (scalar, or not detected here). The arguments are validated: `coef` and `levels` have 16, 64,
+/// 256 or 1024 entries each, `scale` and `shift` are the terms of `Rd::deq` (`shift` 5 to 10).
+#[allow(unsafe_code)]
+fn dist_coef_simd(tier: Tier, coef: &[i32], levels: &[i32], scale: i64, shift: u32) -> Option<u64> {
+    match tier {
+        #[cfg(target_arch = "x86_64")]
+        Tier::Avx2 | Tier::Avx512 if std::arch::is_x86_feature_detected!("avx2") => {
+            // SAFETY: the guard above found AVX2 on this CPU, the only feature the kernel
+            // enables (Avx512 implies it, see src/simd/mod.rs); the arguments are validated
+            // (dist_coef_in).
+            Some(unsafe { super::x86::dist_coef(coef, levels, scale, shift) })
+        }
+        #[cfg(target_arch = "aarch64")]
+        Tier::Neon if std::arch::is_aarch64_feature_detected!("neon") => {
+            // SAFETY: the guard above found NEON on this CPU, the only feature the kernel
+            // enables; the arguments are validated (dist_coef_in).
+            Some(unsafe { super::arm::dist_coef(coef, levels, scale, shift) })
+        }
+        _ => None,
+    }
 }
 
 /// [`quantize`] on an explicit tier.
@@ -117,7 +166,8 @@ fn quantize_simd(
 /// Builds one block from fuzz bytes (header: size, bit depth 8 to 10, qP 0 to 99 and an
 /// extremes flag; then 4 bytes per coefficient, or one byte each picking 0, +-1, +-32767,
 /// +-32768, +-2^20 or an i32 extreme) and checks that every tier gives the scalar levels and
-/// flag in a 1024-entry buffer, with nothing past n * n changed.
+/// flag in a 1024-entry buffer, with nothing past n * n changed. Then, on the same coefficients
+/// modulo 2^16 and their scalar levels, that every tier gives the scalar [`dist_coef`].
 pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
     const EDGES: [i32; 12] = [
         0,
@@ -153,10 +203,21 @@ pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
     let Ok(flag) = quantize_in(Tier::Scalar, &mut want, qp, log2, bit_depth) else {
         return false;
     };
-    simd::available().into_iter().all(|t| {
+    let same = simd::available().into_iter().all(|t| {
         let mut got = coeffs.clone();
         quantize_in(t, &mut got, qp, log2, bit_depth).ok() == Some(flag) && got == want
-    })
+    });
+    // `dist_coef` on its domain.
+    for c in &mut coeffs {
+        *c %= 1 << 16;
+    }
+    let mut levels = coeffs.clone();
+    if quantize_in(Tier::Scalar, &mut levels, qp, log2, bit_depth).is_err() {
+        return false;
+    }
+    let dist = |t| dist_coef_in(t, &coeffs, &levels, qp, log2, bit_depth).ok();
+    let want = dist(Tier::Scalar);
+    same && want.is_some() && simd::available().into_iter().all(|t| dist(t) == want)
 }
 
 #[cfg(test)]
@@ -323,12 +384,17 @@ mod tests {
     /// [`dist_coef`] against the SSE of the residual that the decoder rebuilds from the same
     /// levels (`forward`, `quantize`, `residual_full`), for random residuals of every size (4x4
     /// DST and DCT), 8 and 10 bits, qP 22, 32 and 42 and three amplitudes. They differ by the
-    /// rounding of the integer transforms and the matrices' small departure from orthogonality:
-    /// within a quarter of the SSE plus one per sample. Prints the range of the ratio.
+    /// rounding of the integer transforms and the matrices' small departure from orthogonality,
+    /// an error in proportion to the residual: row 2 of the DST has the energy 16428 for 16384,
+    /// so the forward and inverse transforms scale that component by up to 1.0054. So the roots
+    /// are compared, within an eighth of the SSE's, plus 1 per sample (n for the block), plus
+    /// 0.6% of the residual's. That is tight enough to fail for a distortion twice or half as
+    /// large, checked on the larger errors here. Prints the range of the ratio.
     #[test]
     fn dist_coef_is_near_the_sse() {
         let mut s = 13u64;
         let (mut lo, mut hi) = (f64::MAX, 0.0f64);
+        let mut caught = [0; 2];
         for bit_depth in [8u32, 10] {
             for (log2, dst) in [(2, true), (2, false), (3, false), (4, false), (5, false)] {
                 let n2 = 1usize << (2 * log2);
@@ -359,8 +425,15 @@ mod tests {
                                 .map(|(&a, &b)| (i64::from(a) - i64::from(b)).pow(2) as u64)
                                 .sum();
                             let what = format!("B {bit_depth} log2 {log2} dst {dst} qP {qp}");
-                            let tol = sse / 4 + n2 as u64;
-                            assert!(d.abs_diff(sse) <= tol, "{what} amp {amp}: {d}, {sse}");
+                            let signal: f64 = res.iter().map(|&r| f64::from(r).powi(2)).sum();
+                            let root = (sse as f64).sqrt();
+                            let n = f64::from(1u32 << log2);
+                            let tol = root / 8.0 + n + 0.006 * signal.sqrt();
+                            let near = |d: f64| (d.sqrt() - root).abs() <= tol;
+                            assert!(near(d as f64), "{what} amp {amp}: {d}, {sse}");
+                            for (n, k) in caught.iter_mut().zip([2.0, 0.5]) {
+                                *n += usize::from(!near(k * d as f64));
+                            }
                             if sse > 0 {
                                 let r = d as f64 / sse as f64;
                                 (lo, hi) = (lo.min(r), hi.max(r));
@@ -370,7 +443,57 @@ mod tests {
                 }
             }
         }
-        println!("dist_coef / SSE from {lo:.4} to {hi:.4}");
+        println!("dist_coef / SSE from {lo:.4} to {hi:.4}, 2x and 0.5x caught {caught:?}");
+        assert!(caught.iter().all(|&n| n > 0), "{caught:?}");
+    }
+
+    /// `dist_coef_in` of every tier against `Tier::Scalar`, on its domain (coefficients within
+    /// +-2^16 and their levels from `quantize`): every size, bit depths 8 to 10 and the qP of
+    /// [`tiers_match_scalar`]; flat blocks of 0, +-1, +-32767, +-32768, +-2^16 and the inputs at
+    /// and next to the thresholds of levels 1, 2, 3, 32767 and 32768 that are in range; all of
+    /// them cycled in one block; random coefficients within +-2^16 and within +-2^8.
+    #[test]
+    fn dist_tiers_match_scalar() {
+        let avail = simd::available();
+        let mut s = 17u64;
+        let edge = 1i32 << 16;
+        for qp in [0, 1, 4, 5, 12, 22, 26, 37, 51, 57, 63, 70, 85, 99] {
+            for bit_depth in 8..=10u32 {
+                for log2 in 2..=5u32 {
+                    let n2 = 1usize << (2 * log2);
+                    let scale = QUANT_SCALE[(qp % 6) as usize];
+                    let qbits = 14 + qp as u32 / 6 + 15 - bit_depth - log2;
+                    let offset = 171i64 << (qbits - 9);
+                    let mut vals = vec![0, 1, -1, 32767, -32767, 32768, -32768, edge, -edge];
+                    for k in [1i64, 2, 3, 32767, 32768] {
+                        let c = ((k << qbits) - offset) / scale;
+                        for d in c - 1..=c + 1 {
+                            if d <= i64::from(edge) {
+                                vals.extend([d as i32, -d as i32]);
+                            }
+                        }
+                    }
+                    let mut blocks: Vec<Vec<i32>> = vals.iter().map(|&v| vec![v; n2]).collect();
+                    blocks.push(vals.iter().copied().cycle().take(n2).collect());
+                    for i in 0..10 {
+                        let max = if i % 2 == 0 { edge } else { 1 << 8 };
+                        let span = 2 * max as u64 + 1;
+                        let random = (0..n2).map(|_| (lcg(&mut s) % span) as i32 - max);
+                        blocks.push(random.collect());
+                    }
+                    for c in &blocks {
+                        let mut levels = c.clone();
+                        quantize_in(Tier::Scalar, &mut levels, qp, log2, bit_depth).unwrap();
+                        let dist = |t| dist_coef_in(t, c, &levels, qp, log2, bit_depth).unwrap();
+                        let want = dist(Tier::Scalar);
+                        for &t in &avail {
+                            let what = format!("{t:?} qP {qp} B {bit_depth} log2 {log2}");
+                            assert_eq!(dist(t), want, "{what} c {c:?}");
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// [`fuzz_tiers`] on random bytes of several lengths (every header, short and full blocks).

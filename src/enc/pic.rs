@@ -7,7 +7,11 @@
 //! candidate the residual of the source is transformed, quantized with the QP of the picture,
 //! costed with the bins of `residual_coding` and reconstructed. The levels are those of the
 //! dead-zone quantizer, then of RDOQ-light (`rdoq`): in every candidate at `Slow`; at `Default`
-//! and `Fast` the chosen CU is coded again with it (`rdoq_in_search`). SAO type is 0. The
+//! and `Fast` the chosen CU is coded again with it (`rdoq_in_search`). There a trial leaves a
+//! block of cbf 1 as its prediction in the frame and its levels in the record, and the residual
+//! is added only where a later block is predicted from it, or when the chosen CU is coded again
+//! (`lazy_recon`, docs/enc-recon-skip.md): below, the reconstruction that a trial at these
+//! speeds leaves or keeps is that state. SAO type is 0. The
 //! reconstruction is made by the decoder's own code (`intra::predict_cached`, which shares
 //! `gather` and `compute_into` with `intra::predict`; `transform::reconstruct`, `deblock`,
 //! `sao`) over the decoder's `Frame`, so the encoder and the decoder cannot disagree on a
@@ -111,6 +115,9 @@ pub(crate) struct PicCoder {
     /// The largest CU (log2) that the search tries at every speed, in place of the gate values.
     #[cfg(test)]
     cu_log2_cap: Option<u32>,
+    /// Every trial is reconstructed, at every speed ([`lazy_recon`] is off).
+    #[cfg(test)]
+    eager_recon: bool,
 }
 
 impl PicCoder {
@@ -131,6 +138,8 @@ impl PicCoder {
             speed,
             #[cfg(test)]
             cu_log2_cap: None,
+            #[cfg(test)]
+            eager_recon: false,
         })
     }
 
@@ -242,6 +251,8 @@ impl PicCoder {
         let ctbs = self.ctbs()?;
         // The search scratch: booked before it is allocated, released on return.
         let _work = ledger.charge(WORK_BYTES)?;
+        #[cfg(test)]
+        let pend = Pending::new(frame);
         let mut c = Coder {
             frame,
             act: &self.act,
@@ -250,6 +261,10 @@ impl PicCoder {
             speed: self.speed,
             #[cfg(test)]
             cu_log2_cap: self.cu_log2_cap,
+            #[cfg(test)]
+            eager_recon: self.eager_recon,
+            #[cfg(test)]
+            pend,
             enc: Enc::new(),
             ctx: Contexts::init(qp, init_type(2, false)),
             pred: Scratch::default(),
@@ -477,6 +492,25 @@ fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     }
 }
 
+/// The trials of the search at `speed` do not add the residual to the prediction
+/// (docs/enc-recon-skip.md): their distortion does not read the samples, they do not run
+/// RDOQ-light, and the `Winner` pass, which visits every block of the chosen CU in decoding order
+/// right after its search, completes the blocks. Without that pass nothing would.
+fn lazy_recon(speed: Speed) -> bool {
+    dist_coef_in_search(speed)
+        && !rdoq_in_search(speed)
+        && matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner))
+}
+
+/// Where [`lazy_recon`]: whether the search itself completes the block of node `t` once its
+/// levels are chosen ([`Coder::settle`]), because the blocks after it in the CU are predicted
+/// from it: children 0 to 2 of a split and NxN PBs 0 to 2. Nothing is predicted from the last
+/// one before the `Winner` pass. The trees of these speeds end at trafoDepth 1 (`tt_depth`); in a
+/// deeper one, a child 0 to 2 that splits would have to complete its own last child too.
+fn settled(t: Node) -> bool {
+    t.depth > 0 && t.blk < 3
+}
+
 /// K of the luma shortlist at `speed` for a PB of `log2`, whether the MPMs compete in its
 /// ranking, and the margin (Q8) of an appended MPM (`intra::luma_shortlist`, docs/encoder.md
 /// section 5): `Slow` the best 8 for an 8x8 or 4x4 PB and 4 for a larger one, `Default` 3 and
@@ -562,6 +596,68 @@ fn count_chroma(_k: usize) {
     tally::add(tally::CHROMA + _k);
 }
 
+/// The trial counts of the search (test builds): a block of cbf 1 where [`lazy_recon`], `_k` from
+/// `tally::LAZY` on (left without its samples by a trial, completed in the search, completed as
+/// it is in the `Winner` pass).
+fn count_lazy(_k: usize) {
+    #[cfg(test)]
+    tally::add(tally::LAZY + _k);
+}
+
+/// Test builds: which samples of the frame are pending, that is a prediction whose residual (cbf
+/// 1, levels in the record) is not added yet. Set by `Coder::stash`, cleared by a new prediction
+/// and by `Coder::recon`, and kept and restored with the samples.
+#[cfg(test)]
+struct Pending {
+    /// As `Frame::planes`.
+    planes: [Vec<bool>; 3],
+    stride: [usize; 3],
+    /// As `Work::kept_samples`.
+    kept: Vec<bool>,
+}
+
+#[cfg(test)]
+impl Pending {
+    fn new(f: &Frame) -> Self {
+        Self {
+            planes: std::array::from_fn(|c| vec![false; f.planes[c].len()]),
+            stride: f.stride,
+            kept: vec![false; KEPT],
+        }
+    }
+
+    /// Sets the block of `l` (log2) at (x, y) of component `c` to `on`.
+    fn set(&mut self, c: usize, x: usize, y: usize, l: u32, on: bool) {
+        let (n, stride) = (1usize << l, self.stride[c]);
+        for row in self.planes[c][y * stride..].chunks_mut(stride).take(n) {
+            row[x..x + n].fill(on);
+        }
+    }
+
+    /// The pending samples of the block of `l` (log2) at (x, y) of component `c`.
+    fn count(&self, c: usize, x: usize, y: usize, l: u32) -> usize {
+        let (n, stride) = (1usize << l, self.stride[c]);
+        let rows = self.planes[c][y * stride..].chunks(stride).take(n);
+        rows.flat_map(|r| &r[x..x + n]).filter(|&&p| p).count()
+    }
+
+    /// The block of `l` (log2) at (x, y) of component `c` saved (`save`) to the kept values from
+    /// `at` on, or restored from them, as `Coder::copy_kept` does with its samples.
+    fn copy_kept(&mut self, at: usize, c: usize, x: usize, y: usize, l: u32, save: bool) {
+        let (n, stride) = (1usize << l, self.stride[c]);
+        let rows = self.planes[c][y * stride..].chunks_mut(stride);
+        let kept = self.kept[at..at + n * n].chunks_exact_mut(n);
+        for (row, kept) in rows.zip(kept) {
+            let row = &mut row[x..x + n];
+            if save {
+                kept.copy_from_slice(row);
+            } else {
+                row.copy_from_slice(kept);
+            }
+        }
+    }
+}
+
 /// Sets cbf_cb and cbf_cr of node `t` of `cu` from the nodes below it: 1 where one below is.
 fn chroma_up(cu: &mut Cu, t: Node) {
     for m in cu.cbf.iter_mut().skip(1) {
@@ -645,6 +741,9 @@ struct Chroma4 {
     cbf: [bool; 2],
     samples: [[u16; 16]; 2],
     levels: [[i16; 16]; 2],
+    /// The samples are pending ([`Pending`]).
+    #[cfg(test)]
+    pend: [bool; 2],
 }
 
 /// The chroma candidates of an 8x8 CU whose NxN CU is searched after its 2Nx2N CU: both code
@@ -851,8 +950,9 @@ mod gate {
     pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::All;
     /// At `Default`, the distortion of every RD trial of the search (the luma modes, the
     /// transform split and the chroma modes) is measured on the coefficients
-    /// (`quant::dist_coef`) instead of as the SSE of the reconstruction; the reconstruction is
-    /// made either way. false is the earlier behaviour. The RDOQ-light pass keeps the SSE.
+    /// (`quant::dist_coef`) instead of as the SSE of the reconstruction, which is then made only
+    /// where it is read (`lazy_recon`; with the `Final` RDOQ-light pass or none, in every
+    /// trial). false is the earlier behaviour. The RDOQ-light pass keeps the SSE.
     pub(super) const TRIAL_DIST_COEF_DEFAULT: bool = true;
     /// As [`TRIAL_DIST_COEF_DEFAULT`], at `Fast`.
     pub(super) const TRIAL_DIST_COEF_FAST: bool = true;
@@ -1016,6 +1116,12 @@ struct Coder<'a> {
     /// As `PicCoder::cu_log2_cap`.
     #[cfg(test)]
     cu_log2_cap: Option<u32>,
+    /// As `PicCoder::eager_recon`.
+    #[cfg(test)]
+    eager_recon: bool,
+    /// The samples whose residual is not added yet.
+    #[cfg(test)]
+    pend: Pending,
     enc: Enc,
     /// The contexts of the writer; during the search of a CTU, the search's own.
     ctx: Contexts,
@@ -1339,6 +1445,13 @@ impl Coder<'_> {
         self.ctx = ctx;
         *self.work.cus.get_mut(self.work.n).ok_or(BAD)? = cu;
         self.work.n += 1;
+        // Every later reader takes the samples of the CU as final.
+        #[cfg(test)]
+        for c in 0..3 {
+            let (x, y, l) = component(c, x0, y0, log2);
+            let n = self.pend.count(c, x, y, l);
+            assert_eq!(n, 0, "pending samples of c {c} in the CU at ({x0}, {y0})");
+        }
         let coded = cu.cbf.iter().any(|&m| m != 0);
         Ok((j, coded))
     }
@@ -1542,7 +1655,9 @@ impl Coder<'_> {
             tally::add(tally::TT_TRY);
         }
         for blk in 0..4 {
-            let (dc, jc, _) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx, None)?;
+            let child = t.child(blk)?;
+            let (dc, jc, _) = self.luma_tt(cu, child, max, ctx, cctx, None)?;
+            self.settle(cu, child, 0..1)?;
             // The chroma of the split only adds to its J.
             #[cfg(test)]
             if unsplit
@@ -1790,6 +1905,7 @@ impl Coder<'_> {
                 }
                 self.copy_kept(kept_tu_at(root.log2)?, 0..1, t.x, t.y, t.log2, false)?;
             }
+            self.settle(cu, t, 0..1)?;
             ctx = c;
             self.frame.fill_intra_mode(t.x, t.y, 4, 4, m as u8)?;
             d_y = d_y.saturating_add(d);
@@ -1995,6 +2111,12 @@ impl Coder<'_> {
                     intra::copy_row(samples, row);
                 }
             }
+            #[cfg(test)]
+            if save {
+                e.pend[c - 1] = self.pend.count(c, x, y, 2) > 0;
+            } else {
+                self.pend.set(c, x, y, 2, e.pend[c - 1]);
+            }
             let off = lv_off(c, x0, y0);
             let levels = self.work.levels.get_mut(off..off + 16).ok_or(BAD)?;
             if save {
@@ -2099,7 +2221,9 @@ impl Coder<'_> {
         if t.log2 > 3 && cu.split & t.bit() != 0 {
             let mut d = 0u64;
             for blk in 0..4 {
-                let dc = self.chroma_tt(cu, t.child(blk)?, run.as_deref_mut())?;
+                let child = t.child(blk)?;
+                let dc = self.chroma_tt(cu, child, run.as_deref_mut())?;
+                self.settle(cu, child, 1..3)?;
                 d = d.saturating_add(dc);
             }
             chroma_up(cu, t);
@@ -2411,6 +2535,8 @@ impl Coder<'_> {
             } else {
                 copy(levels, kept);
             }
+            #[cfg(test)]
+            self.pend.copy_kept(at, c, x, y, l, save);
             at += len;
         }
         Ok(())
@@ -2457,6 +2583,11 @@ impl Coder<'_> {
         let to = self.work.levels.get_mut(off..off + n).ok_or(BAD)?;
         for (t, &f) in to.iter_mut().zip(from) {
             *t = i16::try_from(f).map_err(|_| BAD)?;
+        }
+        #[cfg(test)]
+        {
+            let (x, y, _) = component(c, x, y, l);
+            self.pend.set(c, x, y, l, true);
         }
         Ok(())
     }
@@ -2609,14 +2740,16 @@ impl Coder<'_> {
 
     /// Component `c` of the transform unit at node `t` predicted with `mode`, as
     /// [`Self::trial`] with `rd`, then its levels stashed and its reconstruction in the frame
-    /// where a level is not zero. True when one is (the cbf).
+    /// where a level is not zero. True when one is (the cbf). In a trial of the search (no `rd`)
+    /// where [`lazy_recon`], the frame keeps the prediction.
     ///
     /// With `reuse` (the `Winner` pass, `rd` set) and no block of `c` changed before it in the
     /// CU, the frame and the record hold what the search left, which coding it again would give
     /// up to RDOQ-light (docs/enc-rdoq-reuse.md): a block of search cbf 0 has dead-zone levels
     /// all zero again and is not tried; a block of search cbf 1 is predicted into the scratch
-    /// only and its levels are taken again, and where RDOQ-light keeps them, its levels and
-    /// samples stay as they are. Where it changes them, the block is stored as [`Self::trial`]
+    /// only and its levels are taken again, and where RDOQ-light keeps them, its levels stay as
+    /// they are, and its samples too, completed first where [`lazy_recon`] and the search did
+    /// not ([`settled`]). Where it changes them, the block is stored as [`Self::trial`]
     /// would leave it and its component is coded in full from then on. Test builds code each
     /// reused block again and compare.
     fn code_block(
@@ -2646,6 +2779,10 @@ impl Coder<'_> {
                 let (f, changed) = self.rd_levels(c, l, mode, ctx, cbf)?;
                 if f && !changed {
                     count_reuse(1);
+                    if self.lazy() && !settled(t) {
+                        count_lazy(2);
+                        self.recon(c, t)?;
+                    }
                     #[cfg(test)]
                     self.check_reuse(c, t, mode, (ctx, cbf), true)?;
                     return Ok(true);
@@ -2656,9 +2793,11 @@ impl Coder<'_> {
                     let to = self.frame.row_mut(c, x, y + j, n)?;
                     intra::copy_row(to, row.get(..n).ok_or(BAD)?);
                 }
+                #[cfg(test)]
+                self.pend.set(c, x, y, l, false);
                 if f {
                     self.stash(c, t.x, t.y, l)?;
-                    self.recon(c, x, y, l)?;
+                    self.recon(c, t)?;
                 }
                 *r.dirty.get_mut(c).ok_or(BAD)? = true;
                 return Ok(f);
@@ -2668,9 +2807,41 @@ impl Coder<'_> {
         let f = self.trial(c, x, y, l, mode, rd)?;
         if f {
             self.stash(c, t.x, t.y, l)?;
-            self.recon(c, x, y, l)?;
+            if rd.is_some() || !self.lazy() {
+                self.recon(c, t)?;
+            } else {
+                count_lazy(0);
+            }
         }
         Ok(f)
+    }
+
+    /// [`lazy_recon`] at the speed of the picture (test builds can turn it off).
+    fn lazy(&self) -> bool {
+        #[cfg(test)]
+        if self.eager_recon {
+            return false;
+        }
+        lazy_recon(self.speed)
+    }
+
+    /// Where [`lazy_recon`] and [`settled`]: adds the residual to the blocks of `planes` of node
+    /// `t` of `cu`, a leaf whose levels are chosen, before the next block is predicted.
+    fn settle(&mut self, cu: &Cu, t: Node, planes: Range<usize>) -> Result<()> {
+        #[cfg(test)]
+        if tally::NO_SETTLE.with(std::cell::Cell::get) {
+            return Ok(());
+        }
+        if !self.lazy() || !settled(t) {
+            return Ok(());
+        }
+        for c in planes {
+            if cu.cbf.get(c).ok_or(BAD)? & t.bit() != 0 {
+                count_lazy(1);
+                self.recon(c, t)?;
+            }
+        }
+        Ok(())
     }
 
     /// Test builds: the block of component `c` of node `t` that [`Self::code_block`] reused
@@ -2711,7 +2882,7 @@ impl Coder<'_> {
             assert_eq!(block(&*self), pred, "prediction of the {what}");
             if again {
                 self.stash(c, t.x, t.y, l)?;
-                self.recon(c, x, y, l)?;
+                self.recon(c, t)?;
             }
             Ok(again)
         })?;
@@ -2740,8 +2911,45 @@ impl Coder<'_> {
         mode: u32,
         write: bool,
     ) -> Result<()> {
+        #[cfg(test)]
+        {
+            self.check_refs(c, x, y, l);
+            if write {
+                self.pend.set(c, x, y, l, false);
+            }
+        }
         let (s, f, k) = (&mut self.pred, &mut *self.frame, &mut self.cache);
         intra::predict_cached(s, f, self.act, k, c, x, y, l, mode, write)
+    }
+
+    /// Test builds: no reference sample of the block of `l` (log2) at (x, y) of component `c`
+    /// that is available (6.4.1) is pending. One sample is read per run of 4, which is enough:
+    /// the blocks of every component are aligned and at least 4x4.
+    #[cfg(test)]
+    fn check_refs(&self, c: usize, x: usize, y: usize, l: u32) {
+        if !self.lazy() {
+            return;
+        }
+        let (n, sub) = (1usize << l, if c == 0 { 1 } else { 2 });
+        let (w, h) = (self.frame.width[c], self.frame.height[c]);
+        let runs = (0..2 * n).step_by(4);
+        let (xl, yt) = (x.checked_sub(1), y.checked_sub(1));
+        let left = runs.clone().filter_map(|k| Some((xl?, y + k)));
+        let top = runs.filter_map(|k| Some((x + k, yt?)));
+        let corner = xl.zip(yt);
+        let luma = |v: usize| (v * sub) as i32;
+        let mut read = 0;
+        for (xn, yn) in left.chain(top).chain(corner) {
+            let (f, act) = (&*self.frame, self.act);
+            if xn < w && yn < h && f.available(act, luma(x), luma(y), luma(xn), luma(yn)) {
+                assert!(
+                    !self.pend.planes[c][yn * self.pend.stride[c] + xn],
+                    "stale reference ({xn}, {yn}) of the block c {c} at ({x}, {y}) log2 {l}"
+                );
+                read += 1;
+            }
+        }
+        tally::add_n(tally::LAZY + 3, read);
     }
 
     /// The SATD of the prediction of component `c` with `mode` of the blocks at `units` (of `l`,
@@ -2793,17 +3001,25 @@ impl Coder<'_> {
         Ok(cb.saturating_add(self.pred_satd(2, units, l, mode)?))
     }
 
-    /// Adds the residual of the levels `levels[c]` of component `c` to the prediction in the
-    /// frame over the block of `l` (log2) at (x, y).
-    fn recon(&mut self, c: usize, x: usize, y: usize, l: u32) -> Result<()> {
+    /// Adds the residual of the block of component `c` of node `t` to its prediction in the frame,
+    /// once per prediction. The levels are those of the record: after a kept candidate came back,
+    /// `levels[c]` holds the levels of the last one tried.
+    fn recon(&mut self, c: usize, t: Node) -> Result<()> {
         count_recon();
+        let (x, y, l) = component(c, t.x, t.y, t.log2);
+        #[cfg(test)]
+        {
+            assert_eq!(
+                self.pend.count(c, x, y, l),
+                1 << (2 * l),
+                "the block c {c} at ({x}, {y}) log2 {l} is not a prediction with a residual to add"
+            );
+            self.pend.set(c, x, y, l, false);
+        }
         let n = 1usize << l;
         let tu = self.tu_params(c, l);
-        let lv = self.levels.get(c).and_then(|v| v.get(..n * n)).ok_or(BAD)?;
+        levels_of(&self.work.levels, &mut self.blk, c, t.x, t.y, l)?;
         let blk = self.blk.get_mut(..n * n).ok_or(BAD)?;
-        for (b, &v) in blk.iter_mut().zip(lv) {
-            *b = v;
-        }
         let ext = extent(blk, n);
         let (frame, act, res) = (&mut *self.frame, self.act, &mut self.res);
         reconstruct::<true>(frame, act, c, x, y, blk, ext, res, &tu)
@@ -2812,6 +3028,12 @@ impl Coder<'_> {
     /// The sum of squared differences between the frame and `orig[c]` over the whole block of
     /// `l` (log2) at (x, y), including any part past the edge of the picture.
     fn sse(&self, c: usize, x: usize, y: usize, l: u32) -> Result<u64> {
+        #[cfg(test)]
+        assert_eq!(
+            self.pend.count(c, x, y, l),
+            0,
+            "stale samples in the sse of the block c {c} at ({x}, {y}) log2 {l}"
+        );
         let orig = self.orig.get(c).ok_or(BAD)?.as_slice();
         let plane = self.frame.planes.get(c).ok_or(BAD)?.as_slice();
         let stride = *self.frame.stride.get(c).ok_or(BAD)?;
@@ -2843,7 +3065,15 @@ impl Coder<'_> {
         }
         let tu = self.tu_params(c, l);
         let lv = self.levels.get(c).ok_or(BAD)?;
-        dist_coef(&self.coef, lv, tu.qp, l, tu.bit_depth)
+        let d = dist_coef(&self.coef, lv, tu.qp, l, tu.bit_depth)?;
+        // The kernel of the tier against the scalar loop, on every block of every test.
+        #[cfg(test)]
+        {
+            let s = crate::simd::Tier::Scalar;
+            let want = super::quant::dist_coef_in(s, &self.coef, lv, tu.qp, l, tu.bit_depth)?;
+            assert_eq!(d, want, "dist of the block c {c} at ({x}, {y}) log2 {l}");
+        }
+        Ok(d)
     }
 }
 
@@ -2920,7 +3150,7 @@ mod tally {
     /// block not armed, and kept samples checked against a fresh gather.
     pub(super) const CACHE: usize = 55;
     /// Plus 0 to 3, the blocks of the `Winner` pass (`Default`, `Fast`): those that reuse the
-    /// search's result with cbf 0 (not tried) and with cbf 1 (levels kept, not reconstructed),
+    /// search's result with cbf 0 (not tried) and with cbf 1 (levels kept),
     /// those coded in full because a block of their component changed before them in the CU,
     /// and all of them.
     pub(super) const REUSE: usize = 59;
@@ -2928,7 +3158,11 @@ mod tally {
     /// of an NxN CU taken from the 2Nx2N search of the same 8x8 CU, the DM ones taken from the
     /// transform tree search of a 16x16 or 32x32 CU, and those coded.
     pub(super) const CHROMA: usize = 63;
-    pub(super) const N: usize = 66;
+    /// Plus 0 to 3, where `lazy_recon`: blocks of cbf 1 that a trial left without their samples,
+    /// those completed in the search, those completed with the search's levels in the `Winner`
+    /// pass, and reference samples checked not to be pending.
+    pub(super) const LAZY: usize = 66;
+    pub(super) const N: usize = 70;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -2938,6 +3172,9 @@ mod tally {
         /// Changes a Cb sample of each chroma candidate that the 2Nx2N search of an 8x8 CU
         /// stores, for the test that shows that the check of the NxN search fires.
         pub(super) static SPOIL: Cell<bool> = const { Cell::new(false) };
+        /// Turns `Coder::settle` off, for the test that shows that the check of the reference
+        /// samples fires.
+        pub(super) static NO_SETTLE: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn add(i: usize) {
@@ -3344,6 +3581,12 @@ mod tests {
             if matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner)) {
                 assert!(t[REUSE] > 0 && t[REUSE + 1] > 0, "{what}: RDOQ pass reuse");
             }
+            // Nor the checks for stale samples for want of blocks left without their samples.
+            if lazy_recon(speed) {
+                for (i, &n) in t[LAZY..LAZY + 4].iter().enumerate() {
+                    assert!(n > 0, "{what}: lazy reconstruction {i}");
+                }
+            }
             // Nor the checks of the chroma reuse for want of chroma candidates taken.
             if speed != Speed::Fast {
                 assert!(t[CHROMA] > 0, "{what}: NxN chroma from the 2Nx2N search");
@@ -3404,6 +3647,57 @@ mod tests {
             .unwrap();
     }
 
+    /// The check of the reference samples fires on a block that is predicted from one without its
+    /// residual: here the search completes no block.
+    #[test]
+    #[should_panic(expected = "stale reference")]
+    fn stale_reference_check_fires() {
+        let cancel = AtomicBool::new(false);
+        let cfg = configs().remove(5);
+        let ledger = ledger();
+        let coder = new_coder(&cfg, Speed::Default, &ledger);
+        let planes = noise(&cfg, 11);
+        let img = image(&cfg, &planes);
+        let mut f = Frame::new(&coder.act, &ledger).unwrap();
+        tally::NO_SETTLE.with(|s| s.set(true));
+        coder
+            .code_slice(&mut f, &img, 22, &ledger, &cancel)
+            .unwrap();
+    }
+
+    /// The slice data and the samples are the same with every trial reconstructed, at the speeds
+    /// where [`lazy_recon`], also with CUs of up to 64x64 (`cu_log2_cap`).
+    #[test]
+    fn lazy_recon_equals_eager() {
+        let cancel = AtomicBool::new(false);
+        let mut runs: Vec<_> = cases()
+            .into_iter()
+            .map(|(cfg, qp, speed)| (cfg, qp, speed, None))
+            .collect();
+        let cfg = configs().remove(5);
+        for qp in [22, 37] {
+            runs.push((cfg.clone(), qp, Speed::Default, Some(LOG2_CTB)));
+        }
+        runs.retain(|r| lazy_recon(r.2));
+        assert!(!runs.is_empty());
+        for (cfg, qp, speed, cap) in runs {
+            let ledger = ledger();
+            let planes = noise(&cfg, 7);
+            let img = image(&cfg, &planes);
+            let [lazy, eager] = [false, true].map(|eager| {
+                let mut coder = new_coder(&cfg, speed, &ledger);
+                (coder.cu_log2_cap, coder.eager_recon) = (cap, eager);
+                let mut f = Frame::new(&coder.act, &ledger).unwrap();
+                let (data, _) = coder
+                    .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                    .unwrap();
+                (data, f.planes.clone())
+            });
+            let what = what(&cfg);
+            assert!(lazy == eager, "{what} qp {qp} {speed:?} cap {cap:?}");
+        }
+    }
+
     /// The trial counts of the search (1920x1080, 8 bit, 4:2:0, QP 26, one thread) at every
     /// speed, per picture and, where there are several, summed, as two markdown tables. The
     /// first: the CUs searched and written by size, each count of the search in total and (in
@@ -3425,7 +3719,8 @@ mod tests {
     /// and those of them with cbf_luma 0; and the trials and wins of the MPMs appended to the
     /// shortlist. The pictures are those of the raw file that the environment variable
     /// HEVC_TALLY_YUV names, else the 8 pictures of `encx bench` (pattern "mix"). Run by the
-    /// profile job (docs/encoder.md section 11); no check on the numbers.
+    /// profile job (docs/encoder.md section 11). The only check on the numbers: where
+    /// [`lazy_recon`], the checks for stale samples had blocks to check (`LAZY`).
     #[test]
     #[ignore]
     fn trial_counts() {
@@ -3466,6 +3761,10 @@ mod tests {
                     .code_slice(&mut f, &img, INIT_QP, &ledger, &cancel)
                     .unwrap();
                 let t = COUNTS.with(std::cell::Cell::get);
+                if lazy_recon(speed) {
+                    let lazy = &t[LAZY..LAZY + 4];
+                    assert!(!lazy.contains(&0), "{name} {speed:?}: {lazy:?}");
+                }
                 for (s, n) in sum.iter_mut().zip(t) {
                     *s += n;
                 }
