@@ -32,7 +32,9 @@ pub struct VideoTiming {
     pub timescale: u32,
     /// The smallest gap between the tags of two frames, in ticks; not 0. `None`: one frame only.
     pub min_gap: Option<u64>,
-    /// Ticks; the decode time of an access unit is its tag minus this.
+    /// Ticks; the decode time of the i-th access unit is the i-th tag minus this. 0 is enough with
+    /// `EncodeOptions::intra_only`; without it the largest distance from a tag to the tag two
+    /// frames (`MAX_NUM_REORDER_PICS`) before it always is.
     pub decode_delay: u64,
 }
 

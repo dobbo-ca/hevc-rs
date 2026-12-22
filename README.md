@@ -2,7 +2,7 @@
 
 HEVC (H.265) decoding of I, P and B pictures under strict resource limits, in Rust. It decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12 bits per component) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record, bit-exact with the spec and with libde265 and ffmpeg on the JCT-VC conformance streams in CI (whole streams, docs/parity.md). Every picture is decoded (CABAC, intra and inter prediction, residual, deblocking, SAO). It is a new crate written from the H.265 spec, not a port. Pure Rust, one dependency (isobmff-rs, for HEIC), `unsafe` only in the SIMD dispatch and load/store helpers (docs/safety.md). Apache-2.0; see `NOTICE`.
 
-Encoding (`hevc::Encoder`, docs/encoder.md) is in progress: the API is in place and codes one IDR picture per frame, flat grey, without the content of the input yet.
+Encoding (`hevc::Encoder`, docs/encoder.md) is in progress. By default it codes one IDR picture per frame. With `EncodeOptions { intra_only: false, .. }` it also codes P and B pictures, in groups of up to 4 frames: frames wait for the group (`flush` ends the input), `force_idr` starts a new sequence, and the access units come out in decode order. P and B pictures have no motion search yet, so they save bytes only where the content does not move.
 
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 

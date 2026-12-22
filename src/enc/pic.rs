@@ -27,22 +27,24 @@ use super::cabac::{Bins, Enc, Tape};
 use super::cost::Cost;
 use super::fdct::forward;
 use super::filters::{Merge, Sao};
-use super::inter::{Inter, SAVED_BYTES, skip_inc, write_skip};
+use super::gop::Step;
+use super::inter::{Inter, MAX_NUM_MERGE_CAND, SAVED_BYTES, skip_inc, write_skip};
 use super::intra::{
     luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode, write_mode_index,
     write_prev_flag,
 };
-use super::nal::{IDR_N_LP, access_unit, access_unit_len, nal_bound};
+use super::nal::{IDR_N_LP, TRAIL_N, TRAIL_R, access_unit, access_unit_len, nal_bound};
 use super::pix;
 use super::ps::{
-    INIT_QP, LOG2_CTB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal, sps_nal,
+    INIT_QP, LOG2_CTB, LOG2_MAX_POC_LSB, LOG2_MAX_TB, LOG2_MIN_TB, MAX_TT_DEPTH, PsConfig, pps_nal,
+    sps_nal,
 };
 use super::quant::{dist_coef, quantize};
 use super::rdo::{chroma_weight_q8, lambda_q8, rd_cost, satd, satd_px, sqrt_lambda_q8};
 use super::rdoq::{Rd, rdoq};
 use super::residual::residual_coding;
 use super::sei::{Sei, prefix_sei, sei_bound};
-use super::slice::{SliceParams, SliceType, slice_nal};
+use super::slice::{SliceParams, SliceRps, SliceType, slice_nal};
 use crate::cabac::{Contexts, Ctx, init_type};
 use crate::ctu::{cand_mode, chroma_pred_mode, mpm_list, qp_c, split_cu_inc};
 use crate::deblock::{self, CuEdges};
@@ -107,6 +109,26 @@ pub(super) fn idr(qp: i32) -> SliceParams<'static> {
         max_num_merge_cand: 0,
         qp_delta: qp - INIT_QP,
         entry_points: &[],
+    }
+}
+
+/// The slice segment header of the picture `s` of a mini-GOP: POC `poc`, the reference picture set
+/// `rps`, `len` active pictures in each reference picture list and SliceQpY `qp`.
+pub(super) fn trail<'a>(
+    s: &Step,
+    poc: i32,
+    rps: SliceRps<'a>,
+    len: [u8; 2],
+    qp: i32,
+) -> SliceParams<'a> {
+    SliceParams {
+        nal_kind: if s.referenced { TRAIL_R } else { TRAIL_N },
+        slice_type: if s.b { SliceType::B } else { SliceType::P },
+        poc_lsb: (poc & ((1 << LOG2_MAX_POC_LSB) - 1)) as u32,
+        rps: Some(rps),
+        num_ref_idx: len,
+        max_num_merge_cand: MAX_NUM_MERGE_CAND,
+        ..idr(qp)
     }
 }
 
@@ -3492,11 +3514,10 @@ mod tally {
     }
 }
 
-// The synthetic pictures of `encx bench`, for the trial counts.
+// The synthetic pictures of `encx`, for the tests here and in `api`.
 #[cfg(test)]
 #[path = "../../tests/common/synth.rs"]
-#[allow(dead_code)] // PATTERNS is not used here.
-mod synth;
+pub(super) mod synth;
 
 #[cfg(test)]
 mod tests {
@@ -3504,10 +3525,7 @@ mod tests {
     use crate::Options;
     use crate::ctu::{SliceState, decode_slice_segment};
     use crate::enc::Layout;
-    use crate::enc::gop::{Step, rps, slice_refs, slice_rps, sps_sets, steps};
-    use crate::enc::inter::MAX_NUM_MERGE_CAND;
-    use crate::enc::nal::{TRAIL_N, TRAIL_R};
-    use crate::enc::ps::LOG2_MAX_POC_LSB;
+    use crate::enc::gop::{rps, slice_refs, slice_rps, sps_sets, steps};
     use crate::enc::ps::tests::config;
     use crate::enc::residual::tests::cases as residual_cases;
     use crate::frame::SaoParams;
@@ -3635,7 +3653,7 @@ mod tests {
 
     /// The picture `s` of a mini-GOP after the anchor with POC `base`, at SliceQpY `qp`. `set` is
     /// its reference picture set.
-    fn trail<'a>(
+    fn trail_pic<'a>(
         img: &'a Image<'a>,
         qp: i32,
         s: &Step,
@@ -3645,18 +3663,9 @@ mod tests {
     ) -> PicIn<'a> {
         let poc = base + s.at;
         let refs = slice_refs(set, poc, dpb).unwrap();
-        let header = SliceParams {
-            nal_kind: if s.referenced { TRAIL_R } else { TRAIL_N },
-            slice_type: if s.b { SliceType::B } else { SliceType::P },
-            poc_lsb: (poc & 255) as u32,
-            rps: Some(slice_rps(&sps_sets(), set)),
-            num_ref_idx: refs.len,
-            max_num_merge_cand: MAX_NUM_MERGE_CAND,
-            ..idr(qp)
-        };
         PicIn {
             src: img,
-            header,
+            header: trail(s, poc, slice_rps(&sps_sets(), set), refs.len, qp),
             poc,
             refs,
             dpb,
@@ -3800,7 +3809,7 @@ mod tests {
                 let what = format!("{what} POC {}", base + s.at);
                 let img = image(&coder.cfg, &gop[s.at as usize - 1]);
                 let set = rps(s, base);
-                let pic = trail(&img, qp + s.dqp, s, base, &set, &mut dpb);
+                let pic = trail_pic(&img, qp + s.dqp, s, base, &set, &mut dpb);
                 let f = coded(coder, &pic, &ledger, &what);
                 see(s, &f);
                 if s.referenced {
@@ -4155,7 +4164,7 @@ mod tests {
                 let max = coder.ctbs().unwrap() * TAPE_CTB;
                 let (s, mut dpb) = first_p(&coder.act);
                 let set = rps(s, 0);
-                let p = trail(&img, 0, s, 0, &set, &mut dpb);
+                let p = trail_pic(&img, 0, s, 0, &set, &mut dpb);
                 for pic in [idr_pic(&img, 0), p] {
                     let what = format!("{what} {:?}", pic.header.slice_type);
                     let mut f = Frame::new(&coder.act, &ledger).unwrap();
@@ -4538,7 +4547,7 @@ mod tests {
             let img = image(&cfg, &planes);
             let (s, mut dpb) = first_p(&coder.act);
             let set = rps(s, 0);
-            let p = trail(&img, 0, s, 0, &set, &mut dpb);
+            let p = trail_pic(&img, 0, s, 0, &set, &mut dpb);
             for mut pic in [idr_pic(&img, 0), p] {
                 pic.sei = &sei;
                 let what = format!("{} {:?}", what(&cfg), pic.header.slice_type);
