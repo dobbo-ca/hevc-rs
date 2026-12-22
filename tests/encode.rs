@@ -516,9 +516,7 @@ fn run(opts: &EncodeOptions, force: bool) -> (Vec<u8>, Vec<AccessUnit>) {
 fn options_without_effect() {
     // Each later task that gives one of these an effect deletes its line.
     let want = run(&EncodeOptions::default(), false);
-    let cases: &[(EncodeOptions, bool)] = &[
-        (EncodeOptions::default(), true),
-    ];
+    let cases: &[(EncodeOptions, bool)] = &[(EncodeOptions::default(), true)];
     for (i, (o, force)) in cases.iter().enumerate() {
         assert_eq!(run(o, *force), want, "case {i}");
     }
