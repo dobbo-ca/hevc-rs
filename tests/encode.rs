@@ -883,7 +883,7 @@ fn stream_hash(depth: u8) -> u64 {
 const STREAM_HASH: u64 = 0xe08e_8a28_ecf1_299e;
 
 /// The same at 10 bit.
-const STREAM_HASH_10: u64 = 0;
+const STREAM_HASH_10: u64 = 0x1b08_008c_1c04_fa3f;
 
 #[test]
 fn same_bytes_on_every_architecture() {
