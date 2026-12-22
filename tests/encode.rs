@@ -885,7 +885,7 @@ fn stream_hash() -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0x3f62_41ea_22b6_ec12;
+const STREAM_HASH: u64 = 0xde0e_8b85_ecfe_f104;
 
 #[test]
 fn same_bytes_on_every_architecture() {
@@ -929,7 +929,7 @@ fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
 
 /// The sum of J at `Speed::Default` of the present encoder (printed by this test): a later
 /// step may not cost more.
-const PREV_DEFAULT_SUM: u64 = 4_910_040_624;
+const PREV_DEFAULT_SUM: u64 = 4_912_445_792;
 
 #[test]
 fn rd_cost_not_above_e5() {

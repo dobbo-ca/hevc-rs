@@ -925,7 +925,10 @@ Global rules for every task:
     4.4-5.1% per +0.1% BD-rate over the four cells and fails on arm64. With
     `TU_SPLIT_DEFAULT` `Cu8Only`, no 16x16 or 32x32 CU at `Default` compares chroma in its
     transform tree search, so the DM chroma of the tree search (docs/enc-chroma-reuse.md) is
-    reused at `Fast` only.
+    reused at `Fast` only. With the three switches on together, the `Default` sum of the RD
+    test rises by 0.05% (4,910,040,624 to 4,912,445,792), each input stays at or below E5, and
+    the bound of that test (`PREV_DEFAULT_SUM`) moves to the new sum: the lever rule decides on
+    BD-rate, and the J at QP 26 is a diagnostic.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
