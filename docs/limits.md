@@ -131,6 +131,7 @@ have passed.
 | the slice data (the length of the bin tape, 64 bytes per CTB and 64 bytes), NAL unit and SEI scratch | `push` | the end of the `push` |
 | the search scratch (CTU record, kept candidates; 60,032 bytes on 64-bit targets) | `push` | the end of the first pass of the `push` |
 | the bin tape (its capacity: before each CTU, room for the 77,334 bytes that a CTB can take) | `push` | when the slice data is written |
+| the copy of one deblocked plane that SAO reads, for each component that uses it | `push` | when the plane is filtered |
 | the data of a coded access unit | `push` | `pull` |
 | the queue of access units (its capacity) | `push` | the `pull` that empties the queue |
 

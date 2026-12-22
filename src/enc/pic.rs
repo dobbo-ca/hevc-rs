@@ -12,7 +12,7 @@
 //! block of cbf 1 as its prediction in the frame and its levels in the record, and the residual
 //! is added only where a later block is predicted from it, or when the chosen CU is coded again
 //! (`lazy_recon`, docs/enc-recon-skip.md): below, the reconstruction that a trial at these
-//! speeds leaves or keeps is that state. SAO type is 0. The
+//! speeds leaves or keeps is that state. The second pass decides SAO (`filters`). The
 //! reconstruction is made by the decoder's own code (`intra::predict_cached`, which shares
 //! `gather` and `compute_into` with `intra::predict`; `transform::reconstruct`, `deblock`,
 //! `sao`) over the decoder's `Frame`, so the encoder and the decoder cannot disagree on a
@@ -23,6 +23,7 @@ use super::api::{Image, Speed, plane_size};
 use super::cabac::{Bins, Enc, Tape};
 use super::cost::Cost;
 use super::fdct::forward;
+use super::filters::{Merge, Sao};
 use super::intra::{
     luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode, write_mode_index,
     write_prev_flag,
@@ -122,6 +123,9 @@ pub(crate) struct PicCoder {
     /// Every trial is reconstructed, at every speed ([`lazy_recon`] is off).
     #[cfg(test)]
     eager_recon: bool,
+    /// The SAO step at every speed, in place of the gate values.
+    #[cfg(test)]
+    sao_step: Option<usize>,
 }
 
 impl PicCoder {
@@ -144,6 +148,8 @@ impl PicCoder {
             cu_log2_cap: None,
             #[cfg(test)]
             eager_recon: false,
+            #[cfg(test)]
+            sao_step: None,
         })
     }
 
@@ -201,7 +207,7 @@ impl PicCoder {
         let tape_held = Booked(ledger, booked);
         let workers = filter_workers(threads, &self.act);
         deblock::deblock(frame, &self.act, cancel, workers)?;
-        let (data, booked) = self.write_slice(&tape, qp, ledger, cancel)?;
+        let (data, booked) = self.write_slice(frame, src, &tape, qp, ledger, cancel)?;
         let _data = Booked(ledger, booked);
         drop(tape);
         drop(tape_held);
@@ -290,13 +296,8 @@ impl PicCoder {
             w: [256; 3],
             booked: 0,
         };
-        // qP of luma and of each chroma component, as the transform derives it.
-        let qp_y = c.tu_params(0, 2).qp;
-        let (qp_cb, qp_cr) = (c.tu_params(1, 2).qp, c.tu_params(2, 2).qp);
-        let w = |qp: i32| chroma_weight_q8(qp_y - qp);
-        c.lambda = lambda_q8(qp_y)?;
-        c.sqrt_lambda = sqrt_lambda_q8(qp_y)?;
-        c.w = [256, w(qp_cb)?, w(qp_cr)?];
+        (c.lambda, c.w) = lambda_weights(&self.act, qp)?;
+        c.sqrt_lambda = sqrt_lambda_q8(comp_qp(&self.act, qp, 0))?;
         let done = c.ctus(slice, ctbs, ledger, cancel);
         #[cfg(test)]
         for (i, &n) in c.cache.stats.iter().enumerate() {
@@ -313,10 +314,13 @@ impl PicCoder {
     }
 
     /// The second pass: the slice segment data of the CTUs on `tape`, each after its sao(), and
-    /// the bytes of its capacity that stay booked in `ledger`. Reads `cancel` before each CTU. On
-    /// an error nothing stays booked.
+    /// the bytes of its capacity that stay booked in `ledger`. SAO is decided on the deblocked
+    /// samples of `frame`, which gets the parameters. Reads `cancel` before each CTU. On an error
+    /// nothing stays booked.
     fn write_slice(
         &self,
+        frame: &mut Frame,
+        src: &Image<'_>,
         tape: &[u8],
         qp: i32,
         ledger: &Ledger,
@@ -336,21 +340,25 @@ impl PicCoder {
         enc.grow(n)?;
         // Only the contexts of sao() are used: the tape has the states of the others.
         let mut ctx = Contexts::init(qp, init_type(2, false));
+        let step = sao_step(self.speed);
+        #[cfg(test)]
+        let step = self.sao_step.unwrap_or(step);
+        let (lambda, weights) = lambda_weights(&self.act, qp)?;
+        let sao = Sao::new(src, step, lambda, weights);
         let w = self.act.sps.pic_width_in_ctbs_y as usize;
         let mut bins = tape.iter().copied();
         for rs in 0..ctbs {
             if cancel.load(Ordering::Relaxed) {
                 return Err(Error::Cancelled);
             }
-            // sao() (7.3.8.3): no merge, sao_type_idx 0 for luma and for chroma.
-            if !rs.is_multiple_of(w) {
-                enc.decision(&mut ctx.sao_merge, false);
-            }
-            if rs >= w {
-                enc.decision(&mut ctx.sao_merge, false);
-            }
-            enc.decision(&mut ctx.sao_type_idx, false);
-            enc.decision(&mut ctx.sao_type_idx, false);
+            let (rx, ry) = (rs % w, rs / w);
+            let left = if rx > 0 { Some(rs - 1) } else { None };
+            let near = [left, rs.checked_sub(w)];
+            let near = near.map(|n| n.and_then(|n| frame.sao_at(n).copied()));
+            let (p, merge) = sao.decide(frame, &ctx, (rx, ry), near)?;
+            count_merge(merge);
+            sao.write(&mut enc, &mut ctx, &p, merge, near.map(|n| n.is_some()))?;
+            *frame.sao_at_mut(rs).ok_or(BAD)? = p;
             enc.replay(&mut bins)?;
             enc.terminate(rs + 1 == ctbs);
         }
@@ -374,6 +382,28 @@ fn ctx_at(a: &mut [Ctx], i: usize) -> Result<&mut Ctx> {
 }
 
 const BAD: Error = Error::InvalidData("picture coder index");
+
+/// qP of component `c` at SliceQpY `qp`, as the transform derives it.
+fn comp_qp(act: &Active, qp: i32, c: usize) -> i32 {
+    let (s, pps) = (&act.sps, &act.pps);
+    if c == 0 {
+        return qp + s.qp_bd_offset_y;
+    }
+    let off = if c == 1 {
+        pps.cb_qp_offset
+    } else {
+        pps.cr_qp_offset
+    };
+    let qpi = (qp + off).clamp(-s.qp_bd_offset_c, 57);
+    qp_c(qpi) + s.qp_bd_offset_c
+}
+
+/// Lambda at SliceQpY `qp` and the distortion weights of Y, Cb and Cr, in Q8.
+fn lambda_weights(act: &Active, qp: i32) -> Result<(u64, [u64; 3])> {
+    let qp_y = comp_qp(act, qp, 0);
+    let w = |c| chroma_weight_q8(qp_y - comp_qp(act, qp, c));
+    Ok((lambda_q8(qp_y)?, [256, w(1)?, w(2)?]))
+}
 
 /// Position and log2 size of component `c` of the transform block of the CU at luma (x0, y0).
 fn component(c: usize, x0: usize, y0: usize, log2: u32) -> (usize, usize, u32) {
@@ -545,6 +575,15 @@ fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     }
 }
 
+/// The rows of the SAO statistics at `speed` (`gate::SAO_STEP_DEFAULT`).
+fn sao_step(speed: Speed) -> usize {
+    match speed {
+        Speed::Slow => gate::SAO_STEP_SLOW,
+        Speed::Default => gate::SAO_STEP_DEFAULT,
+        Speed::Fast => gate::SAO_STEP_FAST,
+    }
+}
+
 /// The trials of the search at `speed` do not add the residual to the prediction
 /// (docs/enc-recon-skip.md): their distortion does not read the samples, they do not run
 /// RDOQ-light, and the `Winner` pass, which visits every block of the chosen CU in decoding order
@@ -589,6 +628,14 @@ fn shortlist(speed: Speed, log2: u32) -> (usize, bool, Option<u32>) {
 fn rdoq_changed() {
     #[cfg(test)]
     tally::rdoq();
+}
+
+/// Counts a CTB whose SAO parameters come from a merge (test builds).
+fn count_merge(_merge: Merge) {
+    #[cfg(test)]
+    if _merge != Merge::No {
+        tally::add(tally::SAO_MERGE + usize::from(_merge == Merge::Up));
+    }
 }
 
 /// The trial counts of the search (test builds): a CU of `_log2` searched.
@@ -1009,6 +1056,13 @@ mod gate {
     pub(super) const TRIAL_DIST_COEF_DEFAULT: bool = true;
     /// As [`TRIAL_DIST_COEF_DEFAULT`], at `Fast`.
     pub(super) const TRIAL_DIST_COEF_FAST: bool = true;
+    /// The sample rows of a CTB that the SAO statistics read at `Slow`: 1 all, n every n-th
+    /// (their counts and sums times n), 0 no SAO (every type 0, the earlier behaviour).
+    pub(super) const SAO_STEP_SLOW: usize = 1;
+    /// As [`SAO_STEP_SLOW`], at `Default`.
+    pub(super) const SAO_STEP_DEFAULT: usize = 1;
+    /// As [`SAO_STEP_SLOW`], at `Fast`.
+    pub(super) const SAO_STEP_FAST: usize = 1;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
@@ -2634,20 +2688,13 @@ impl Coder<'_> {
     /// decoder derives it (8.6.1).
     fn tu_params(&self, c: usize, log2: u32) -> TuParams {
         let s = &self.act.sps;
-        let (qp, bit_depth) = if c == 0 {
-            (self.qp + s.qp_bd_offset_y, s.bit_depth_luma)
+        let bit_depth = if c == 0 {
+            s.bit_depth_luma
         } else {
-            let pps = &self.act.pps;
-            let off = if c == 1 {
-                pps.cb_qp_offset
-            } else {
-                pps.cr_qp_offset
-            };
-            let qpi = (self.qp + off).clamp(-s.qp_bd_offset_c, 57);
-            (qp_c(qpi) + s.qp_bd_offset_c, s.bit_depth_chroma)
+            s.bit_depth_chroma
         };
         TuParams {
-            qp,
+            qp: comp_qp(self.act, self.qp, c),
             bit_depth,
             transform_skip: false,
             bypass: false,
@@ -3200,7 +3247,9 @@ mod tally {
     /// those completed in the search, those completed with the search's levels in the `Winner`
     /// pass, and reference samples checked not to be pending.
     pub(super) const LAZY: usize = 66;
-    pub(super) const N: usize = 70;
+    /// Plus 0 for the left, 1 for the upper: CTBs with a sao_merge flag 1.
+    pub(super) const SAO_MERGE: usize = 70;
+    pub(super) const N: usize = 72;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -3301,6 +3350,7 @@ mod tests {
     use crate::enc::Layout;
     use crate::enc::ps::tests::config;
     use crate::enc::residual::tests::cases as residual_cases;
+    use crate::frame::SaoParams;
     use crate::ledger::SMALL;
     use crate::ps::tests::ledger;
     use crate::ps::{Pps, Sps};
@@ -3409,63 +3459,73 @@ mod tests {
         out
     }
 
+    /// The picture that the decoder makes of the slice data `data` at SliceQpY `qp`, before the
+    /// in-loop filters: it parses the slice NAL unit and decodes its data into a second frame.
+    fn decoded(coder: &PicCoder, qp: i32, data: &[u8], ledger: &Ledger) -> Frame {
+        let unit = slice_nal(&coder.cfg, &idr(qp), data).unwrap();
+        let mut rbsp = Vec::new();
+        unescape(header(&unit).unwrap().payload, &mut rbsp);
+        let mut sps_list: [Option<Arc<Sps>>; 16] = Default::default();
+        let mut pps_list: [Option<Arc<Pps>>; 64] = std::array::from_fn(|_| None);
+        sps_list[0] = Some(coder.act.sps.clone());
+        pps_list[0] = Some(coder.act.pps.clone());
+        let h = parse(&rbsp, IDR_N_LP, &sps_list, &pps_list, None).unwrap();
+        let pps = &coder.act.pps;
+        let params = frame::SliceParams {
+            slice_addr_rs: h.segment_address,
+            qp_y: pps.init_qp + h.qp_delta,
+            cb_qp_offset: pps.cb_qp_offset + h.cb_qp_offset,
+            cr_qp_offset: pps.cr_qp_offset + h.cr_qp_offset,
+            deblocking_disabled: h.deblocking_disabled,
+            beta_offset_div2: h.beta_offset_div2,
+            tc_offset_div2: h.tc_offset_div2,
+            loop_filter_across_slices: h.loop_filter_across_slices,
+            sao_luma: h.sao_luma,
+            sao_chroma: h.sao_chroma,
+        };
+        let mut g = Frame::new(&coder.act, ledger).unwrap();
+        g.push_slice(params, ledger).unwrap();
+        let mut st = SliceState::default();
+        let opts = Options::default();
+        decode_slice_segment(
+            &mut g,
+            &coder.act,
+            &h,
+            0,
+            &rbsp,
+            &mut st,
+            &opts,
+            &AtomicBool::new(false),
+            &[],
+            0,
+        )
+        .unwrap();
+        g
+    }
+
     #[test]
     fn grids_equal_the_decoder() {
         let cancel = AtomicBool::new(false);
+        let mut with_sao = 0;
         for (cfg, qp, speed) in cases() {
             let what = format!("{} qp {qp} {speed:?}", what(&cfg));
             let ledger = ledger();
-            let coder = new_coder(&cfg, speed, &ledger);
+            let mut coder = new_coder(&cfg, speed, &ledger);
+            coder.sao_step = Some(1);
             let mut f = Frame::new(&coder.act, &ledger).unwrap();
             let planes = noise(&cfg, 7);
             let img = image(&cfg, &planes);
             let (tape, _) = coder
                 .code_slice(&mut f, &img, qp, &ledger, &cancel)
                 .unwrap();
-            let (data, _) = coder.write_slice(&tape, qp, &ledger, &cancel).unwrap();
+            let (data, _) = coder
+                .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                .unwrap();
             if qp == 0 {
                 let pixels = (cfg.width * cfg.height) as usize;
                 assert!(data.len() > pixels / 2, "{what} {} bytes", data.len());
             }
-            // The decoder parses the slice NAL unit and decodes its data into a second frame.
-            let unit = slice_nal(&cfg, &idr(qp), &data).unwrap();
-            let mut rbsp = Vec::new();
-            unescape(header(&unit).unwrap().payload, &mut rbsp);
-            let mut sps_list: [Option<Arc<Sps>>; 16] = Default::default();
-            let mut pps_list: [Option<Arc<Pps>>; 64] = std::array::from_fn(|_| None);
-            sps_list[0] = Some(coder.act.sps.clone());
-            pps_list[0] = Some(coder.act.pps.clone());
-            let h = parse(&rbsp, IDR_N_LP, &sps_list, &pps_list, None).unwrap();
-            let pps = &coder.act.pps;
-            let params = frame::SliceParams {
-                slice_addr_rs: h.segment_address,
-                qp_y: pps.init_qp + h.qp_delta,
-                cb_qp_offset: pps.cb_qp_offset + h.cb_qp_offset,
-                cr_qp_offset: pps.cr_qp_offset + h.cr_qp_offset,
-                deblocking_disabled: h.deblocking_disabled,
-                beta_offset_div2: h.beta_offset_div2,
-                tc_offset_div2: h.tc_offset_div2,
-                loop_filter_across_slices: h.loop_filter_across_slices,
-                sao_luma: h.sao_luma,
-                sao_chroma: h.sao_chroma,
-            };
-            let mut g = Frame::new(&coder.act, &ledger).unwrap();
-            g.push_slice(params, &ledger).unwrap();
-            let mut st = SliceState::default();
-            let opts = Options::default();
-            decode_slice_segment(
-                &mut g,
-                &coder.act,
-                &h,
-                0,
-                &rbsp,
-                &mut st,
-                &opts,
-                &cancel,
-                &[],
-                0,
-            )
-            .unwrap();
+            let g = decoded(&coder, qp, &data, &ledger);
             assert_eq!(f.slices, g.slices, "{what} slices");
             assert_eq!(f.slice_idx, g.slice_idx, "{what} slice_idx");
             assert_eq!(f.sao, g.sao, "{what} sao");
@@ -3482,6 +3542,185 @@ mod tests {
                 assert!(f.ct_depth.iter().any(|&d| d > 0), "{what} no depth");
                 assert!(f.intra_mode.iter().any(|&m| m != 1), "{what} only DC");
             }
+            with_sao += usize::from(f.sao.iter().any(|p| *p != SaoParams::default()));
+        }
+        assert!(with_sao > 0, "no SAO");
+    }
+
+    /// With SAO off the second pass writes what it wrote before there was a decision (no merge
+    /// and type 0 for luma and for chroma in every CTB) and leaves the filter nothing to do. The
+    /// first pass does not depend on SAO, so the stream is the earlier one.
+    #[test]
+    fn sao_off_keeps_the_bytes() {
+        let cancel = AtomicBool::new(false);
+        for (cfg, qp, speed) in cases() {
+            let what = format!("{} qp {qp} {speed:?}", what(&cfg));
+            let ledger = ledger();
+            let mut coder = new_coder(&cfg, speed, &ledger);
+            coder.sao_step = Some(0);
+            let mut f = Frame::new(&coder.act, &ledger).unwrap();
+            let planes = noise(&cfg, 7);
+            let img = image(&cfg, &planes);
+            let (tape, _) = coder
+                .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                .unwrap();
+            let (data, _) = coder
+                .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                .unwrap();
+            let mut enc = Enc::new();
+            let mut ctx = Contexts::init(qp, init_type(2, false));
+            let mut bins = tape.iter().copied();
+            let w = coder.act.sps.pic_width_in_ctbs_y as usize;
+            let ctbs = coder.ctbs().unwrap();
+            for rs in 0..ctbs {
+                if !rs.is_multiple_of(w) {
+                    enc.decision(&mut ctx.sao_merge, false);
+                }
+                if rs >= w {
+                    enc.decision(&mut ctx.sao_merge, false);
+                }
+                enc.decision(&mut ctx.sao_type_idx, false);
+                enc.decision(&mut ctx.sao_type_idx, false);
+                enc.replay(&mut bins).unwrap();
+                enc.terminate(rs + 1 == ctbs);
+            }
+            assert!(data == enc.into_bytes().unwrap(), "{what}");
+            let off = SaoParams::default();
+            assert!(f.sao.iter().all(|p| *p == off), "{what}");
+        }
+    }
+
+    /// The change of the SSE that the SAO decision computes is that of the filter: equal where no
+    /// sample can clip, and else an upper bound.
+    #[test]
+    fn sao_distortion_is_exact() {
+        let cancel = AtomicBool::new(false);
+        let mut exact = 0;
+        for cfg in configs() {
+            let full = noise(&cfg, 7);
+            // Half the range, around its middle.
+            let quarter = 1u16 << (cfg.bit_depth - 2);
+            let half = full.clone();
+            let half = half.map(|p| p.iter().map(|v| (v >> 1) + quarter).collect());
+            for (k, planes) in [full, half, gradient(&cfg)].iter().enumerate() {
+                for qp in [22, 37] {
+                    let what = format!("{} qp {qp} input {k}", what(&cfg));
+                    let ledger = ledger();
+                    let mut coder = new_coder(&cfg, Speed::Fast, &ledger);
+                    coder.sao_step = Some(1);
+                    let mut f = Frame::new(&coder.act, &ledger).unwrap();
+                    let img = image(&cfg, planes);
+                    let (tape, _) = coder
+                        .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                        .unwrap();
+                    deblock::deblock(&mut f, &coder.act, &cancel, 1).unwrap();
+                    coder
+                        .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                        .unwrap();
+                    // Lambda 0 and weights 1.
+                    let sao = Sao::new(&img, 1, 0, [1; 3]);
+                    let w = coder.act.sps.pic_width_in_ctbs_y as usize;
+                    let mut want = 0;
+                    for (rs, p) in f.sao.iter().enumerate() {
+                        let stats = sao.stats(&f, (rs % w, rs / w)).unwrap();
+                        want += sao.dist(&stats, p).unwrap();
+                    }
+                    // The largest offset is 7 at 8 bit and 31 at 10 bit.
+                    let c_max = (1u16 << (cfg.bit_depth - 5)) - 1;
+                    let inner = c_max..(1 << cfg.bit_depth) - c_max;
+                    let free = f.planes.iter().flatten().all(|v| inner.contains(v));
+                    let before = sse_yuv(&f, &img);
+                    sao::sao(&mut f, &coder.act, &ledger, &cancel, 1).unwrap();
+                    let got = sse_yuv(&f, &img) - before;
+                    if free {
+                        assert_eq!(got, want, "{what}");
+                        exact += usize::from(want < 0);
+                    } else {
+                        assert!(got <= want, "{what}: {got} above {want}");
+                    }
+                }
+            }
+        }
+        assert!(exact > 0, "no picture with SAO and without clipping");
+    }
+
+    /// The SSE of `f` against the source over the size of the source, Y, Cb and Cr.
+    fn sse_yuv(f: &Frame, img: &Image<'_>) -> i64 {
+        let mut sum = 0;
+        for c in 0..3 {
+            let (w, h) = plane_size(c, img.width as usize, img.height as usize);
+            for y in 0..h {
+                let a = &f.planes[c][y * f.stride[c]..][..w];
+                let b = &img.planes[c][y * img.strides[c]..][..w];
+                for (&a, &b) in a.iter().zip(b) {
+                    let d = i64::from(a) - i64::from(b);
+                    sum += d * d;
+                }
+            }
+        }
+        sum
+    }
+
+    /// Every SAO type and edge class, for luma and for chroma, both merges and offsets of cMax:
+    /// the source is the deblocked picture (noise in bands 12 to 15) with known SAO parameters
+    /// applied by the filter. The decision finds them again, and the decoder parses them.
+    #[test]
+    fn sao_paths_are_taken() {
+        // Per CTB of a picture of 4x2: 0 off, 1 band, 2 to 5 edge class 0 to 3. CTB 5 has the
+        // parameters of the one on its left, CTB 6 those of the one above.
+        const LUMA: [u8; 8] = [0, 1, 2, 3, 4, 4, 2, 5];
+        const CHROMA: [u8; 8] = [0, 2, 3, 4, 5, 5, 3, 1];
+        let cancel = AtomicBool::new(false);
+        for (depth, m) in [(8, 7), (10, 31)] {
+            let band = [[0, 3, -m, 1, -2], [0, -1, 2, m, -3], [0, 2, 1, -3, m]];
+            let edge = [[0, m, 2, -1, -3], [0, 1, m, -3, -2], [0, 2, 3, -m, -1]];
+            let mut want = Vec::new();
+            for (l, c) in LUMA.into_iter().zip(CHROMA) {
+                let mut p = SaoParams::default();
+                for (i, kind) in [l, c, c].into_iter().enumerate() {
+                    p.type_idx[i] = kind.min(2);
+                    match kind {
+                        0 => {}
+                        1 => (p.band_position[i], p.offset_val[i]) = (12, band[i]),
+                        _ => (p.eo_class[i], p.offset_val[i]) = (kind - 2, edge[i]),
+                    }
+                }
+                want.push(p);
+            }
+            let mut cfg = config();
+            cfg.rps_sets.clear();
+            (cfg.width, cfg.height, cfg.bit_depth) = (256, 128, depth);
+            let ledger = ledger();
+            let mut coder = new_coder(&cfg, Speed::Fast, &ledger);
+            coder.sao_step = Some(1);
+            let mut f = Frame::new(&coder.act, &ledger).unwrap();
+            // The CTUs of any picture: the second pass does not look at them.
+            let any = noise(&cfg, 13);
+            let (tape, _) = coder
+                .code_slice(&mut f, &image(&cfg, &any), 0, &ledger, &cancel)
+                .unwrap();
+            for (plane, src) in f.planes.iter_mut().zip(noise(&cfg, 17)) {
+                assert_eq!(plane.len(), src.len());
+                for (d, v) in plane.iter_mut().zip(src) {
+                    *d = (96 + v % 32) << (depth - 8);
+                }
+            }
+            let deblocked = f.planes.clone();
+            f.sao.clone_from(&want);
+            sao::sao(&mut f, &coder.act, &ledger, &cancel, 1).unwrap();
+            let src = std::mem::replace(&mut f.planes, deblocked);
+            let src: [Vec<u16>; 3] = src.try_into().unwrap();
+            f.sao.fill(SaoParams::default());
+            tally::COUNTS.with(|t| t.set([0; tally::N]));
+            let (data, _) = coder
+                .write_slice(&mut f, &image(&cfg, &src), &tape, 0, &ledger, &cancel)
+                .unwrap();
+            assert_eq!(f.sao, want, "{depth} bit");
+            let t = tally::COUNTS.with(std::cell::Cell::get);
+            let merges = &t[tally::SAO_MERGE..][..2];
+            assert_eq!(merges, [1, 1], "{depth} bit: merges left and up");
+            let g = decoded(&coder, 0, &data, &ledger);
+            assert_eq!(g.sao, want, "{depth} bit: parsed");
         }
     }
 
@@ -3567,7 +3806,9 @@ mod tests {
                 let (tape, booked) = coder.code_slice(&mut f, &img, 0, &ledger, &cancel).unwrap();
                 assert!(tape.len() <= max, "{what}");
                 assert_eq!(tape.capacity(), booked, "{what}");
-                let (data, booked) = coder.write_slice(&tape, 0, &ledger, &cancel).unwrap();
+                let (data, booked) = coder
+                    .write_slice(&mut f, &img, &tape, 0, &ledger, &cancel)
+                    .unwrap();
                 assert!(data.len() <= booked, "{what}");
                 assert_eq!(data.capacity(), booked, "{what}");
             }

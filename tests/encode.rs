@@ -880,17 +880,17 @@ fn stream_hash(depth: u8) -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0xe08e_8a28_ecf1_299e;
+const STREAM_HASH: u64 = 0x4c4e_d26e_a5d7_46c9;
 
 /// The same at 10 bit.
-const STREAM_HASH_10: u64 = 0x1b08_008c_1c04_fa3f;
+const STREAM_HASH_10: u64 = 0x3639_1447_e35c_321c;
 
 #[test]
 fn same_bytes_on_every_architecture() {
-    for (depth, want) in [(8, STREAM_HASH), (10, STREAM_HASH_10)] {
-        let h = stream_hash(depth);
-        assert_eq!(h, want, "{depth} bit stream hash {h:#018x}");
-    }
+    // Both are printed when one is wrong.
+    let got = [8, 10].map(stream_hash);
+    let want = [STREAM_HASH, STREAM_HASH_10];
+    assert_eq!(got, want, "8 and 10 bit stream hash {got:#018x?}");
 }
 
 /// Lambda of the rate-distortion cost in Q8 at qP 26.
@@ -929,7 +929,7 @@ fn rd_image(planes: &[Vec<u16>; 3], w: usize, h: usize) -> Image<'_> {
 
 /// The sum of J at `Speed::Default` of the present encoder (printed by this test): a later
 /// step may not cost more.
-const PREV_DEFAULT_SUM: u64 = 4_921_907_280;
+const PREV_DEFAULT_SUM: u64 = 4_834_870_496;
 
 #[test]
 fn rd_cost_not_above_e5() {

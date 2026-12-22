@@ -945,6 +945,9 @@ Global rules for every task:
     | `MPM_MARGIN_Q8_FAST` 256 | Fast | 0.973 / 0.970 | -0.00% | | +0.08% | no |
     | 32x32 CU skipped on high source activity | Default | 0.836 / 0.827 | +1.38% | | +1.37% | no |
     | 32x32 CU skipped on high source activity | Fast | 0.801 / 0.772 | +1.48% | | +1.73% | no |
+    | `SAO_STEP_SLOW` 1 | Slow | 0.996 / 1.004 | +0.42% | | -1.09% | yes |
+    | `SAO_STEP_DEFAULT` 1 | Default | 1.025 / 1.022 | +0.42% | -1.8% | -1.10% | yes |
+    | `SAO_STEP_FAST` 1 | Fast | 1.040 / 1.039 | +0.50% | | -1.42% | yes |
     Rows from 2026-12-22 on: the photographs are equal on both architectures, so the bytes and
     the BD-rate are one value; the time is the ratio at 1 thread, x86_64 / arm64, against the
     same base, and the 4-thread cells agree within 0.02. The rule is judged on the mean BD-rate
@@ -964,6 +967,9 @@ Global rules for every task:
     With the kernels and the trials without reconstruction, the time against the same search
     with the switches off is 0.914 / 0.900 at `Default` and 0.946 / 0.946 at `Fast` (x86_64 /
     arm64, 1 thread; 4 threads within 0.005), with the same bytes as the switches alone.
+    `SAO_STEP_*` 1 (against step 0, the earlier bytes): SAO lowers the BD-rate by 1.1 to 1.4%
+    for at most 4% more time. Turning it off would save less than 5% time per +0.1% BD-rate,
+    so it stays on at every speed.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` of section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
@@ -1036,7 +1042,23 @@ Global rules for every task:
   and the 4 edge classes, merge left and up, RD); the two-pass writer; 10-bit inputs
   through the whole path.
 - Done so far: the two passes over the bin tape (section 4), `PicCoder::write_slice` in `pic.rs`
-  for the second; the bytes are those of the single pass.
+  for the second.
+- SAO (`filters.rs`), decided per CTB in the second pass, on the deblocked picture:
+  - Statistics per component: the number of samples and the sum of source minus deblocked sample
+    for each of the 4 edge categories of the 4 classes and for each of the 32 bands, over the
+    CTB cut to the size of the source. The change of the SSE by an offset `o` is
+    `n * o^2 - 2 * o * s`: exact where no sample clips, else an upper bound.
+  - J in the unit, and with the lambda and chroma weights, of the CU search. The rate is that of
+    the sao() writer through the cost sink, from the contexts of the second pass.
+  - Offsets: from the rounded mean error, at most cMax (7 at 8 bit, 31 at 10 bit), down to 0,
+    the lowest J. Band position: 0 to 28 (29 to 31 wrap from white to black).
+  - First luma, then Cb and Cr together: off, band, the 4 edge classes. Then the parameters of
+    the left and of the upper CTB by merge. A tie keeps the earlier one.
+  - `SAO_STEP_SLOW`, `SAO_STEP_DEFAULT` and `SAO_STEP_FAST` in `gate`: the sample rows of a CTB
+    that the statistics read, 1 all, n every n-th, 0 no SAO (the earlier bytes). All are 1.
+  - Tests: the computed change of the SSE equals that of the filter; every type, edge class and
+    merge is found again from a source made with it, and parsed by the decoder; with step 0 the
+    second pass writes the earlier bytes.
 
 ### E9 Intra quality gate
 
