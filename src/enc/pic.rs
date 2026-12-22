@@ -525,6 +525,14 @@ fn count_reuse(_k: usize) {
     tally::add(tally::REUSE + _k);
 }
 
+/// The trial counts of the search (test builds): a chroma candidate of `search_chroma`, `_k`
+/// from `tally::CHROMA` on (taken from the 2Nx2N search of an 8x8 CU, taken from the transform
+/// tree search, coded).
+fn count_chroma(_k: usize) {
+    #[cfg(test)]
+    tally::add(tally::CHROMA + _k);
+}
+
 /// Sets cbf_cb and cbf_cr of node `t` of `cu` from the nodes below it: 1 where one below is.
 fn chroma_up(cu: &mut Cu, t: Node) {
     for m in cu.cbf.iter_mut().skip(1) {
@@ -594,6 +602,60 @@ struct Tried {
 struct Reuse {
     searched: [u32; 3],
     dirty: [bool; 3],
+}
+
+/// One chroma candidate of an 8x8 CU as [`Coder::search_chroma`] coded it
+/// (docs/enc-chroma-reuse.md): its IntraPredModeC, the weighted SSE of its 4x4 Cb and Cr blocks,
+/// the rate of their transform tree syntax (without intra_chroma_pred_mode), their cbf_cb and
+/// cbf_cr, and their samples and levels.
+#[derive(Clone, Copy, Default)]
+struct Chroma4 {
+    mode: u32,
+    d: u64,
+    r_tt: u64,
+    cbf: [bool; 2],
+    samples: [[u16; 16]; 2],
+    levels: [[i16; 16]; 2],
+}
+
+/// The chroma candidates of an 8x8 CU whose NxN CU is searched after its 2Nx2N CU: both code
+/// the same 4x4 Cb and Cr blocks from the same reference samples (only luma is written between
+/// the two searches), source, qP, lambda and contexts, so a candidate of the same
+/// IntraPredModeC comes out the same. The 2Nx2N search stores each candidate it codes, the NxN
+/// search takes those of a mode stored and stores the others: at most 5 each.
+#[derive(Default)]
+struct Shared {
+    e: [Chroma4; 10],
+    n: usize,
+}
+
+impl Shared {
+    /// The entry of IntraPredModeC `mode`, and its index.
+    fn find(&self, mode: u32) -> Option<(usize, Chroma4)> {
+        let mut all = self.e.iter().take(self.n).enumerate();
+        all.find(|(_, e)| e.mode == mode).map(|(k, &e)| (k, e))
+    }
+
+    /// Stores `e`; returns its index.
+    fn push(&mut self, e: Chroma4) -> Result<usize> {
+        let k = self.n;
+        *self.e.get_mut(k).ok_or(BAD)? = e;
+        self.n += 1;
+        Ok(k)
+    }
+}
+
+/// The DM chroma (intra_chroma_pred_mode 4) of a 16x16 or 32x32 CU at `Default` and `Fast`, as
+/// the transform tree search of its chosen luma mode left it in the frame and the record
+/// (docs/enc-chroma-reuse.md): its weighted SSE, the rate of its transform tree syntax from the
+/// contexts at the CU's start, and cbf_cb and cbf_cr of its nodes.
+struct Dm {
+    d: u64,
+    r_tt: u64,
+    cbf: [u32; 2],
+    /// The contexts after that syntax.
+    #[cfg(test)]
+    ctx: Contexts,
 }
 
 /// The search scratch of a picture, of constant size (docs/encoder.md section 4): the record of
@@ -1139,16 +1201,20 @@ impl Coder<'_> {
             mpm: [mpm_list::<true>(a, above); 4],
             ..Cu::default()
         };
-        let d_y = self.search_luma(&mut cu)?;
+        let (d_y, dm) = self.search_luma(&mut cu)?;
         let [m0, ..] = cu.mode;
         self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
-        let d_c = self.search_chroma(&mut cu)?;
+        let [cbf_y, ..] = cu.cbf;
+        let try_nxn =
+            log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0);
+        // The chroma candidates of the 2Nx2N CU, for the NxN CU.
+        let mut shared = try_nxn.then(Shared::default);
+        let d_c = self.search_chroma(&mut cu, dm, shared.as_mut())?;
         let d = d_y.saturating_add(d_c);
         // The J and contexts of the chosen CU without the RDOQ-light pass, costed only where they
         // are read: by the NxN comparison, or where that pass does not follow.
         let mut costed = None;
-        let [cbf_y, ..] = cu.cbf;
-        if log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0) {
+        if try_nxn {
             let (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
             self.keep(x0, y0, log2, depth, true)?;
             #[cfg(test)]
@@ -1166,7 +1232,7 @@ impl Coder<'_> {
                 ..Cu::default()
             };
             let d_y = self.search_nxn(&mut nxn)?;
-            let d_c = self.search_chroma(&mut nxn)?;
+            let d_c = self.search_chroma(&mut nxn, None, shared.as_mut())?;
             let (j_nxn, after) = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
             #[cfg(test)]
             {
@@ -1218,8 +1284,9 @@ impl Coder<'_> {
     /// searched for every mode on the list; at `Default` and `Fast` the mode is chosen at the
     /// CU's least trafoDepth, then the tree is searched for it. Sets its mode, split and luma
     /// cbfs, and leaves its levels in the record and its reconstruction in the frame. Returns its
-    /// weighted SSE.
-    fn search_luma(&mut self, cu: &mut Cu) -> Result<u64> {
+    /// weighted SSE, and where that tree search compared chroma at the root (16x16 and 32x32 CUs
+    /// at `Default` and `Fast`), the DM chroma it left in place.
+    fn search_luma(&mut self, cu: &mut Cu) -> Result<(u64, Option<Dm>)> {
         let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
         let units = all.get(..count).ok_or(BAD)?;
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
@@ -1244,7 +1311,7 @@ impl Coder<'_> {
         for (i, &m) in modes.iter().enumerate() {
             let mut cand = *cu;
             cand.mode = [m; 4];
-            let (d, j, mut tried) = self.luma_mode(&mut cand, each, None)?;
+            let (d, j, mut tried, _) = self.luma_mode(&mut cand, each, None)?;
             if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
                 // Below `max` the tree is the unit at trafoDepth 0, which the tree search below
                 // starts from: kept unless it is the last one tried (then it stays in place).
@@ -1278,15 +1345,18 @@ impl Coder<'_> {
         cu.mode = [mode; 4];
         if each < max {
             // The tree to `max` for the chosen mode, from its unit at trafoDepth 0 tried above.
-            return Ok(self.luma_mode(cu, max, Some(tried))?.0);
+            // Its root compares chroma once, from the contexts at the CU's start, and its
+            // children are at `max`: the DM chroma it leaves is final (docs/enc-chroma-reuse.md).
+            let (d, _, _, dm) = self.luma_mode(cu, max, Some(tried))?;
+            return Ok((d, dm));
         }
         if last != Some(mode) {
             // At `Slow` (not the last one tried) its blocks again, which gives the same tree and
             // levels.
-            return Ok(self.luma_mode(cu, max, None)?.0);
+            return Ok((self.luma_mode(cu, max, None)?.0, None));
         }
         (cu.split, cu.cbf) = (split, cbf);
-        Ok(d)
+        Ok((d, None))
     }
 
     /// prev_intra_luma_pred_flag and mpm_idx or rem_intra_luma_pred_mode of the 2Nx2N `cu` (mode
@@ -1295,13 +1365,14 @@ impl Coder<'_> {
     /// cbfs are left 0 for [`Self::search_chroma`]. `tried`: the unit at trafoDepth 0, tried
     /// before for this mode. Returns the weighted SSE, the J of its luma syntax, and the tree as
     /// a [`Tried`] (not kept), which is its unit at trafoDepth 0 where `max` is 0 and the split
-    /// is not inferred.
+    /// is not inferred; and where the root compared chroma, the DM chroma of the tree's winner
+    /// (in place, as a [`Dm`]).
     fn luma_mode(
         &mut self,
         cu: &mut Cu,
         max: u32,
         tried: Option<Tried>,
-    ) -> Result<(u64, u64, Tried)> {
+    ) -> Result<(u64, u64, Tried, Option<Dm>)> {
         count_mode();
         let ([m, ..], [mpm, ..]) = (cu.mode, cu.mpm);
         let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
@@ -1311,8 +1382,15 @@ impl Coder<'_> {
         // written before it, has a context of its own.
         let mut cctx = self.ctx.clone();
         let root = Node::root(cu);
-        let (d, j) = self.luma_tt(cu, root, max, &mut ctx, &mut cctx, tried)?;
+        let (d, j, chroma) = self.luma_tt(cu, root, max, &mut ctx, &mut cctx, tried)?;
         let [cbf, cb, cr] = &mut cu.cbf;
+        let dm = chroma.map(|(dc, r_tt)| Dm {
+            d: dc,
+            r_tt,
+            cbf: [*cb, *cr],
+            #[cfg(test)]
+            ctx: cctx,
+        });
         (*cb, *cr) = (0, 0);
         let tree = Tried {
             d,
@@ -1321,7 +1399,8 @@ impl Coder<'_> {
             cbf: *cbf,
             kept: false,
         };
-        Ok((d, rd_cost(0, self.lambda, b.q8).saturating_add(j), tree))
+        let j = rd_cost(0, self.lambda, b.q8).saturating_add(j);
+        Ok((d, j, tree, dm))
     }
 
     /// The transform tree search of luma below node `t` of `cu` (modes set) to trafoDepth `max`:
@@ -1334,8 +1413,9 @@ impl Coder<'_> {
     /// split and cbf bits of the subtree, and leaves the winner's levels in the record, its
     /// reconstruction in the frame, `ctx` after its luma syntax and `cctx` after the chroma
     /// syntax of the nodes where chroma was compared. `tried`: the transform unit of `t`, tried
-    /// before, which is put back in place of trying it again. Returns its weighted SSE and the J
-    /// of its luma syntax.
+    /// before, which is put back in place of trying it again. Returns its weighted SSE, the J of
+    /// its luma syntax, and where chroma was compared at `t`, the weighted SSE and the rate of
+    /// the winner's Cb and Cr blocks and their syntax.
     fn luma_tt(
         &mut self,
         cu: &mut Cu,
@@ -1344,7 +1424,7 @@ impl Coder<'_> {
         ctx: &mut Contexts,
         cctx: &mut Contexts,
         tried: Option<Tried>,
-    ) -> Result<(u64, u64)> {
+    ) -> Result<(u64, u64, Option<(u64, u64)>)> {
         let coded = split_coded(cu.nxn, t);
         let below = t.bit() | t.below();
         let mut unsplit = None;
@@ -1359,11 +1439,12 @@ impl Coder<'_> {
                 None => self.luma_tu(cu, t, ctx)?,
             };
             let Some(start) = start else {
-                return Ok((d, j));
+                return Ok((d, j, None));
             };
             let (ju_all, c_un) = if t.log2 > 3 {
-                let (jc, after) = self.chroma_j(cu, t, cctx)?;
-                (j.saturating_add(jc), Some(after))
+                let (dc, rc, after) = self.chroma_j(cu, t, cctx)?;
+                let jc = rd_cost(dc, self.lambda, rc);
+                (j.saturating_add(jc), Some((dc, rc, after)))
             } else {
                 (j, None)
             };
@@ -1388,7 +1469,7 @@ impl Coder<'_> {
             tally::add(tally::TT_TRY);
         }
         for blk in 0..4 {
-            let (dc, jc) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx, None)?;
+            let (dc, jc, _) = self.luma_tt(cu, t.child(blk)?, max, ctx, cctx, None)?;
             // The chroma of the split only adds to its J.
             #[cfg(test)]
             if unsplit
@@ -1400,13 +1481,14 @@ impl Coder<'_> {
             d = d.saturating_add(dc);
             j = j.saturating_add(jc);
         }
-        let js_all = match &cstart {
+        let (js_all, c_split) = match &cstart {
             Some(c) => {
-                let (jc, after) = self.chroma_j(cu, t, c)?;
+                let (dc, rc, after) = self.chroma_j(cu, t, c)?;
                 *cctx = after;
-                j.saturating_add(jc)
+                let jc = rd_cost(dc, self.lambda, rc);
+                (j.saturating_add(jc), Some((dc, rc)))
             }
-            None => j,
+            None => (j, None),
         };
         match unsplit {
             Some((du, ju, ju_all, after, c_un, f)) if ju_all <= js_all => {
@@ -1417,12 +1499,14 @@ impl Coder<'_> {
                     *m = (*m & !below) | f;
                 }
                 *ctx = after;
-                if let Some(c) = c_un {
+                let mut chroma = None;
+                if let Some((dc, rc, c)) = c_un {
                     *cctx = c;
+                    chroma = Some((dc, rc));
                 }
-                Ok((du, ju))
+                Ok((du, ju, chroma))
             }
-            _ => Ok((d, j)),
+            _ => Ok((d, j, c_split)),
         }
     }
 
@@ -1480,8 +1564,9 @@ impl Coder<'_> {
         Ok((u.d, u.j))
     }
 
-    /// The J of the Cb and Cr blocks of the transform tree below node `t` of `cu` (split and
-    /// chroma mode set) with their syntax from the contexts `from`, and the contexts after it.
+    /// The weighted SSE of the Cb and Cr blocks of the transform tree below node `t` of `cu`
+    /// (split and chroma mode set), the rate of their syntax from the contexts `from`, and the
+    /// contexts after it.
     /// Leaves their levels in the record, their cbfs in `cu` and their reconstruction in the
     /// frame.
     ///
@@ -1493,7 +1578,7 @@ impl Coder<'_> {
     /// their own (ctxInc is trafoDepth). One guess remains: below the root, cbf_cb and cbf_cr of
     /// `t` are coded only where the parent's are 1, which the rest of the tree decides; both
     /// candidates cost them as coded.
-    fn chroma_j(&mut self, cu: &mut Cu, t: Node, from: &Contexts) -> Result<(u64, Contexts)> {
+    fn chroma_j(&mut self, cu: &mut Cu, t: Node, from: &Contexts) -> Result<(u64, u64, Contexts)> {
         let (slow, mut run) = (rdoq_in_search(self.speed), from.clone());
         let d = self.chroma_tt(cu, t, slow.then_some(&mut run))?;
         let mut c = *cu;
@@ -1512,7 +1597,7 @@ impl Coder<'_> {
             &mut self.blk,
             t,
         )?;
-        Ok((rd_cost(d, self.lambda, b.q8), ctx))
+        Ok((d, b.q8, ctx))
     }
 
     /// Predicts, transforms, quantizes and reconstructs the luma block of the transform unit at
@@ -1586,7 +1671,7 @@ impl Coder<'_> {
                 let (mut c, mut b) = (ctx.clone(), Cost::default());
                 write_luma_mode(&mut b, &mut c, m, mpm);
                 // A 4x4 node does not split: no chroma is tried, `cctx` is not read.
-                let (d, j) = self.luma_tt(&mut cand, t, 1, &mut c, &mut ctx.clone(), None)?;
+                let (d, j, _) = self.luma_tt(&mut cand, t, 1, &mut c, &mut ctx.clone(), None)?;
                 let j = rd_cost(0, self.lambda, b.q8).saturating_add(j);
                 if best.as_ref().is_none_or(|(bj, bm, ..)| (j, m) < (*bj, *bm)) {
                     if i + 1 < modes.len() {
@@ -1643,7 +1728,19 @@ impl Coder<'_> {
     /// `gate::CHROMA_RD_MODES`. Sets it, the chroma mode and the chroma cbfs, and leaves the
     /// levels in the record and the reconstruction in the frame. Returns the weighted SSE of Cb
     /// and Cr.
-    fn search_chroma(&mut self, cu: &mut Cu) -> Result<u64> {
+    ///
+    /// Results already computed are taken, not coded again (docs/enc-chroma-reuse.md): `dm`, the
+    /// DM chroma that the transform tree search left in place, is tried first (and kept for the
+    /// candidates after it); with `shared`, the 2Nx2N search of an 8x8 CU stores each candidate
+    /// it codes, and the NxN search takes those of the same IntraPredModeC, codes the others,
+    /// and puts the chosen one in place instead of keeping a copy. Test builds code each taken
+    /// result again and compare.
+    fn search_chroma(
+        &mut self,
+        cu: &mut Cu,
+        dm: Option<Dm>,
+        mut shared: Option<&mut Shared>,
+    ) -> Result<u64> {
         let root = Node::root(cu);
         let [m0, ..] = cu.mode;
         let mut ranked = [4; 5];
@@ -1668,31 +1765,106 @@ impl Coder<'_> {
         };
         let slow = rdoq_in_search(self.speed);
         let at = chroma_kept_at(cu.log2)?;
-        let mut best: Option<(u64, u32, u64, [u32; 3])> = None;
-        for &icpm in icpms {
-            let mut cand = *cu;
-            cand.icpm = icpm;
-            cand.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
-            let mut run = self.ctx.clone();
-            let d = self.chroma_tt(&mut cand, root, slow.then_some(&mut run))?;
-            // A single candidate wins without its J.
-            let j = if icpms.len() > 1 {
-                rd_cost(d, self.lambda, self.rate(&cand, Part::Chroma)?)
+        // A single candidate wins without its J.
+        let costed = icpms.len() > 1;
+        // The NxN CU takes the 2Nx2N CU's results and keeps no copy.
+        let take = cu.nxn && shared.is_some();
+        // (J, intra_chroma_pred_mode, SSE, cbfs, entry of `shared`).
+        let mut best: Option<(u64, u32, u64, [u32; 3], usize)> = None;
+        // The candidate whose samples and levels are in place.
+        let mut last = None;
+        if let Some(dm) = &dm {
+            count_chroma(1);
+            #[cfg(test)]
+            self.check_dm(cu, dm)?;
+            let ([y, ..], [cb, cr]) = (cu.cbf, dm.cbf);
+            let j = if costed {
+                let r = self.icpm_rate(4).saturating_add(dm.r_tt);
+                // DM is the first one tried: kept for the ones after it.
+                self.copy_kept(at, 1..3, cu.x0, cu.y0, cu.log2, true)?;
+                rd_cost(dm.d, self.lambda, r)
             } else {
                 0
             };
+            best = Some((j, 4, dm.d, [y, cb, cr], 0));
+            last = Some(4);
+        }
+        // DM, where it was taken, is not tried again (it is the last of `icpms`).
+        let rest = icpms.iter().filter(|&&icpm| icpm != 4 || dm.is_none());
+        for (i, &icpm) in (usize::from(dm.is_some())..).zip(rest) {
+            let mut cand = *cu;
+            cand.icpm = icpm;
+            cand.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
+            let hit = shared.as_deref().filter(|_| take);
+            let (j, d, k) = match hit.and_then(|s| s.find(cand.chroma_mode)) {
+                Some((k, e)) => {
+                    count_chroma(0);
+                    let [y, ..] = cand.cbf;
+                    let [cb, cr] = e.cbf.map(|f| u32::from(f) << root.id);
+                    cand.cbf = [y, cb, cr];
+                    #[cfg(test)]
+                    self.check_shared(&cand, &e)?;
+                    let j = if costed {
+                        let r = self.icpm_rate(icpm).saturating_add(e.r_tt);
+                        rd_cost(e.d, self.lambda, r)
+                    } else {
+                        0
+                    };
+                    (j, e.d, k)
+                }
+                None => {
+                    count_chroma(2);
+                    let mut run = self.ctx.clone();
+                    let d = self.chroma_tt(&mut cand, root, slow.then_some(&mut run))?;
+                    last = Some(icpm);
+                    let (r_icpm, r_tt) = if costed || shared.is_some() {
+                        self.chroma_rate(&cand)?
+                    } else {
+                        (0, 0)
+                    };
+                    let j = if costed {
+                        rd_cost(d, self.lambda, r_icpm.saturating_add(r_tt))
+                    } else {
+                        0
+                    };
+                    let k = match shared.as_deref_mut() {
+                        Some(s) => {
+                            let [_, cb, cr] = cand.cbf;
+                            let mut e = Chroma4 {
+                                mode: cand.chroma_mode,
+                                d,
+                                r_tt,
+                                cbf: [cb, cr].map(|m| m & root.bit() != 0),
+                                ..Chroma4::default()
+                            };
+                            self.share4(&mut e, cu.x0, cu.y0, true)?;
+                            #[cfg(test)]
+                            if !take && tally::SPOIL.with(std::cell::Cell::get) {
+                                e.samples[0][0] ^= 1;
+                            }
+                            s.push(e)?
+                        }
+                        None => 0,
+                    };
+                    (j, d, k)
+                }
+            };
             if best.is_none_or(|(bj, bi, ..)| (j, icpm) < (bj, bi)) {
-                if icpm != 4 {
+                if !take && i + 1 < icpms.len() {
                     self.copy_kept(at, 1..3, cu.x0, cu.y0, cu.log2, true)?;
                 }
-                best = Some((j, icpm, d, cand.cbf));
+                best = Some((j, icpm, d, cand.cbf, k));
             }
         }
-        let (_, icpm, d, cbf) = best.ok_or(BAD)?;
+        let (_, icpm, d, cbf, k) = best.ok_or(BAD)?;
         cu.icpm = icpm;
         cu.chroma_mode = chroma_pred_mode::<true>(icpm, m0);
         cu.cbf = cbf;
-        if icpm != 4 {
+        if take {
+            // The chosen result into the frame and the record.
+            let e = shared.as_deref().and_then(|s| s.e.get(k).copied());
+            self.share4(&mut e.ok_or(BAD)?, cu.x0, cu.y0, false)?;
+        } else if last != Some(icpm) {
             // Not the last one tried: its samples and levels come back. Tried again from the same
             // contexts, its blocks would give the same. The check of test builds compares the
             // SSE, cbfs and samples; the levels are those of the kept copy in either build.
@@ -1707,6 +1879,138 @@ impl Coder<'_> {
             self.copy_kept(at, 1..3, cu.x0, cu.y0, cu.log2, false)?;
         }
         Ok(d)
+    }
+
+    /// The rate in 1/256 bit of intra_chroma_pred_mode `icpm`, from a copy of the contexts.
+    fn icpm_rate(&self, icpm: u32) -> u64 {
+        let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
+        write_chroma_mode(&mut b, &mut ctx, icpm);
+        b.q8
+    }
+
+    /// The rate in 1/256 bit of the chroma syntax of `cu` (`Part::Chroma`), from a copy of the
+    /// contexts, in two parts: intra_chroma_pred_mode, and the transform tree. Their sum is the
+    /// rate of `Part::Chroma` in one sink: intra_chroma_pred_mode has a context of its own, and
+    /// the costs add with saturation, which is associative for these non-negative values.
+    fn chroma_rate(&mut self, cu: &Cu) -> Result<(u64, u64)> {
+        let (mut ctx, mut b, mut tt) = (self.ctx.clone(), Cost::default(), Cost::default());
+        write_chroma_mode(&mut b, &mut ctx, cu.icpm);
+        write_tt(
+            &mut tt,
+            &mut ctx,
+            cu,
+            Part::Chroma,
+            &self.work.levels,
+            &mut self.blk,
+            Node::root(cu),
+        )?;
+        Ok((b.q8, tt.q8))
+    }
+
+    /// Saves (`save`) the samples and the levels of the 4x4 Cb and Cr blocks of the 8x8 CU at
+    /// (x0, y0) into `e`, or restores them from it.
+    fn share4(&mut self, e: &mut Chroma4, x0: usize, y0: usize, save: bool) -> Result<()> {
+        for (c, (s, l)) in (1..3).zip(e.samples.iter_mut().zip(&mut e.levels)) {
+            let (x, y, _) = component(c, x0, y0, 3);
+            for (j, row) in s.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let samples = self.frame.row_mut(c, x, y + j, 4)?;
+                if save {
+                    intra::copy_row(row, samples);
+                } else {
+                    intra::copy_row(samples, row);
+                }
+            }
+            let off = lv_off(c, x0, y0);
+            let levels = self.work.levels.get_mut(off..off + 16).ok_or(BAD)?;
+            if save {
+                copy(l, levels);
+            } else {
+                copy(levels, l);
+            }
+        }
+        Ok(())
+    }
+
+    /// Test builds: the chroma candidate `cand` of an NxN CU (cbfs set) taken from `e`, the
+    /// result of the 2Nx2N CU's search, coded again without counting: its weighted SSE, cbfs,
+    /// rate, J, samples and levels (where its cbf is 1) must equal `e`. The new result stays in
+    /// place; the search puts the chosen one in place after the last candidate.
+    #[cfg(test)]
+    fn check_shared(&mut self, cand: &Cu, e: &Chroma4) -> Result<()> {
+        let root = Node::root(cand);
+        let (mut again, mut run) = (*cand, self.ctx.clone());
+        let r = rdoq_in_search(self.speed).then_some(&mut run);
+        let d = tally::quiet(|| self.chroma_tt(&mut again, root, r))?;
+        let (_, r_tt) = self.chroma_rate(&again)?;
+        let j = rd_cost(d, self.lambda, self.rate(&again, Part::Chroma)?);
+        let r = self.icpm_rate(cand.icpm).saturating_add(e.r_tt);
+        let (x0, y0, mode) = (cand.x0, cand.y0, cand.chroma_mode);
+        let what = format!("chroma mode {mode} of the NxN CU at ({x0}, {y0})");
+        assert_eq!(
+            (d, again.cbf, r_tt, j),
+            (e.d, cand.cbf, e.r_tt, rd_cost(e.d, self.lambda, r)),
+            "{what}"
+        );
+        let mut now = Chroma4::default();
+        self.share4(&mut now, x0, y0, true)?;
+        assert_eq!(now.samples, e.samples, "samples of the {what}");
+        for ((a, b), f) in now.levels.iter().zip(&e.levels).zip(e.cbf) {
+            if f {
+                assert_eq!(a, b, "levels of the {what}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Test builds: the DM chroma of `cu` taken from the transform tree search (`dm`), coded
+    /// again without counting: its weighted SSE, cbfs, rate and the contexts after its syntax
+    /// must equal `dm`, and its samples and levels what the tree search left.
+    #[cfg(test)]
+    fn check_dm(&mut self, cu: &Cu, dm: &Dm) -> Result<()> {
+        let root = Node::root(cu);
+        let block = |s: &Self| -> (Vec<u16>, Vec<i16>) {
+            let (mut samples, mut levels) = (Vec::new(), Vec::new());
+            for c in 1..3 {
+                let (x, y, l) = component(c, cu.x0, cu.y0, cu.log2);
+                let (n, stride) = (1usize << l, s.frame.stride[c]);
+                for j in 0..n {
+                    let r = (y + j) * stride + x;
+                    samples.extend_from_slice(&s.frame.planes[c][r..r + n]);
+                }
+                let off = lv_off(c, cu.x0, cu.y0);
+                levels.extend_from_slice(&s.work.levels[off..off + n * n]);
+            }
+            (samples, levels)
+        };
+        let before = block(&*self);
+        let [m0, ..] = cu.mode;
+        let mut again = *cu;
+        again.icpm = 4;
+        again.chroma_mode = chroma_pred_mode::<true>(4, m0);
+        let d = tally::quiet(|| self.chroma_tt(&mut again, root, None))?;
+        let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
+        write_tt(
+            &mut b,
+            &mut ctx,
+            &again,
+            Part::Chroma,
+            &self.work.levels,
+            &mut self.blk,
+            root,
+        )?;
+        let rate = self.rate(&again, Part::Chroma)?;
+        let r = self.icpm_rate(4).saturating_add(dm.r_tt);
+        let [_, cb, cr] = again.cbf;
+        let (log2, x0, y0) = (cu.log2, cu.x0, cu.y0);
+        let what = format!("DM chroma of the CU of log2 {log2} at ({x0}, {y0})");
+        assert_eq!(
+            (d, [cb, cr], b.q8, rate),
+            (dm.d, dm.cbf, dm.r_tt, r),
+            "{what}"
+        );
+        assert!(ctx == dm.ctx, "contexts after the {what}");
+        assert!(block(&*self) == before, "samples and levels of the {what}");
+        Ok(())
     }
 
     /// Predicts, transforms, quantizes and reconstructs the Cb and Cr blocks of the transform
@@ -1836,7 +2140,9 @@ impl Coder<'_> {
         Ok((rd_cost(d, self.lambda, r.saturating_add(b.q8)), ctx))
     }
 
-    /// The rate in 1/256 bit of the syntax `part` of `cu`, from a copy of the contexts.
+    /// The rate in 1/256 bit of the syntax `part` of `cu`, from a copy of the contexts (test
+    /// builds: the checks of the chroma reuse).
+    #[cfg(test)]
     fn rate(&mut self, cu: &Cu, part: Part) -> Result<u64> {
         let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
         write_cu(&mut b, &mut ctx, cu, part, &self.work.levels, &mut self.blk)?;
@@ -2528,13 +2834,20 @@ mod tally {
     /// those coded in full because a block of their component changed before them in the CU,
     /// and all of them.
     pub(super) const REUSE: usize = 59;
-    pub(super) const N: usize = 63;
+    /// Plus 0 to 2, the chroma candidates of `search_chroma` (docs/enc-chroma-reuse.md): those
+    /// of an NxN CU taken from the 2Nx2N search of the same 8x8 CU, the DM ones taken from the
+    /// transform tree search of a 16x16 or 32x32 CU, and those coded.
+    pub(super) const CHROMA: usize = 63;
+    pub(super) const N: usize = 66;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
         /// The J of the 2Nx2N CU and lambda times the rate of split_cu_flag and part_mode NxN,
         /// for the NxN search that follows.
         pub(super) static NXN_J: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+        /// Changes a Cb sample of each chroma candidate that the 2Nx2N search of an 8x8 CU
+        /// stores, for the test that shows that the check of the NxN search fires.
+        pub(super) static SPOIL: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn add(i: usize) {
@@ -2939,6 +3252,13 @@ mod tests {
             if matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner)) {
                 assert!(t[REUSE] > 0 && t[REUSE + 1] > 0, "{what}: RDOQ pass reuse");
             }
+            // Nor the checks of the chroma reuse for want of chroma candidates taken.
+            if speed != Speed::Fast {
+                assert!(t[CHROMA] > 0, "{what}: NxN chroma from the 2Nx2N search");
+            }
+            if speed != Speed::Slow {
+                assert!(t[CHROMA + 1] > 0, "{what}: DM chroma from the tree search");
+            }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");
             assert_eq!(t[FORCED], t[CU], "{what}: inferred splits");
             // On these inputs a transform split at depth 1 wins only in a 64x64 CU at `Slow`; in a
@@ -2972,6 +3292,24 @@ mod tests {
         }
     }
 
+    /// The check of the chroma candidates that an NxN CU takes from its 2Nx2N search fires on a
+    /// wrong one: here each candidate stored has one Cb sample changed.
+    #[test]
+    #[should_panic(expected = "samples of the chroma mode")]
+    fn chroma_reuse_check_fires() {
+        let cancel = AtomicBool::new(false);
+        let cfg = configs().remove(5);
+        let ledger = ledger();
+        let coder = new_coder(&cfg, Speed::Default, &ledger);
+        let planes = noise(&cfg, 11);
+        let img = image(&cfg, &planes);
+        let mut f = Frame::new(&coder.act, &ledger).unwrap();
+        tally::SPOIL.with(|s| s.set(true));
+        coder
+            .code_slice(&mut f, &img, 22, &ledger, &cancel)
+            .unwrap();
+    }
+
     /// The trial counts of the search (1920x1080, 8 bit, 4:2:0, QP 26, one thread) at every
     /// speed, per picture and, where there are several, summed, as two markdown tables. The
     /// first: the CUs searched and written by size, each count of the search in total and (in
@@ -2983,7 +3321,10 @@ mod tests {
     /// brackets the share of the latter; each reused block is coded again and compared in this
     /// test build, so a wrong reuse fails the test), and the counts of the reference sample
     /// cache (`CACHE`). In this test build every cached prediction checks its samples against a
-    /// fresh gather, so a stale sample fails the test. The second: the NxN searches
+    /// fresh gather, so a stale sample fails the test. Last, the chroma candidates of an NxN CU
+    /// taken from the 2Nx2N search, those of DM taken from the transform tree search, and those
+    /// coded (`CHROMA`); each one taken is coded again and compared in this test build. The
+    /// second: the NxN searches
     /// and wins by the transform split of the 2Nx2N CU at depth 0; the NxN searches, luma
     /// transform splits and CU splits whose J so far has reached the J they compete with, after
     /// each PB, child or quadrant; the 2Nx2N CUs whose mode is chosen on the unit at trafoDepth 0
@@ -3053,9 +3394,10 @@ mod tests {
              | luma modes | NxN | luma trials | chroma trials | RDOQ runs \
              | RDOQ changed (% of runs) \
              | RDOQ pass blocks reused cbf 0/reused cbf 1/dirty/all (dirty % of all) \
-             | TUs reconstructed | ref cache hits/misses/uncached/checks |"
+             | TUs reconstructed | ref cache hits/misses/uncached/checks \
+             | chroma candidates from 2Nx2N/from tree/coded |"
         );
-        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+        println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
         for (name, speed, t) in &rows {
             let cus = t[SEARCH_CU..SEARCH_CU + 4].iter().sum::<u64>() as f64;
             let mut per = counts.map(|i| format!("{} ({:.1})", t[i], t[i] as f64 / cus));
@@ -3073,11 +3415,12 @@ mod tests {
                 per[6]
             );
             println!(
-                "| {name} | {speed:?} | {} | {} | {} | {} |",
+                "| {name} | {speed:?} | {} | {} | {} | {} | {} |",
                 cells(t, SEARCH_CU, 4),
                 cells(t, CU, 4),
                 per.join(" | "),
-                cells(t, CACHE, 4)
+                cells(t, CACHE, 4),
+                cells(t, CHROMA, 3)
             );
         }
         println!();

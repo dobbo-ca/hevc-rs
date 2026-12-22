@@ -544,6 +544,29 @@ and by browsers. These hold from task E4 and are tested in this crate:
   about 8.1% and B about 5.1% at `Default`, each above the 1% bar. Time gains less than
   instructions (time save = k x instruction save, k judged at 0.3-0.8); k is not estimated
   further but measured by the A/B of change A.
+- **Pixel loops, change B (measured, not merged).** B (SIMD residual, level narrowing, level
+  copy and extent) was built after A and measured by A/B, time ratio new/old, row `all`, at 1 / 4
+  threads: `Default` x86_64 0.995 / 0.997, arm64 0.991 / 0.997; `Fast` x86_64 0.988 / 0.991,
+  arm64 0.991 / 0.990. At `Default` on x86_64 the photographs alone gave 0.988-0.994 and the
+  synthetic mix 1.006 / 1.004. Not merged: x86_64 at `Default` is under the 1% bar. The loops it
+  replaces already run at a high IPC, and on small blocks the per-call dispatch takes most of the
+  gain. The change is kept on a branch and is measured again only if a later change makes those
+  loops a larger share of the time.
+- **Chroma reuse.** A chroma result already computed in the search of a CU is taken instead of
+  coded again. An 8x8 CU whose NxN CU follows its 2Nx2N CU (`Slow`, `Default`) codes the same
+  4x4 Cb and Cr blocks from the same reference samples and contexts in both chroma searches: the
+  2Nx2N search stores each candidate (by IntraPredModeC: SSE, rate of the transform tree
+  syntax, cbfs, samples and levels), and the NxN search takes the modes stored, at least 4 of
+  its 5, adds the rate of intra_chroma_pred_mode and codes only the others. A 16x16 or 32x32 CU
+  at `Default` and `Fast` codes its DM chroma in the transform tree search of its chosen luma
+  mode, from the contexts at the CU's start, and nothing changes it before the chroma search,
+  which takes it as its DM candidate (first at `Default`, the only one at `Fast`). Test builds
+  code every result taken again and compare; the `trial_counts` table counts them. Design,
+  validity conditions and estimate: [enc-chroma-reuse.md](enc-chroma-reuse.md).
+- **Chroma reuse (accepted 2026-12-22).** Bit-identical output; estimated instruction save on
+  x86_64 on the photographs at `Default` 4.4-5.6% (central 5.0%) and at `Fast` 2.1-2.6% (central
+  2.4%); each part clears the 1% bar on its own at `Default`. It also runs at `Slow` (the NxN
+  part), with no estimate there. The A/B measures the time.
 - **Reference samples.** Those of a CU's luma, Cb and Cr blocks (CUs up to 32x32) and of an NxN
   PB are gathered once per search of the CU or PB, which writes samples only inside the CU or
   PB (`intra::RefCache`, `predict_cached`); test builds gather them again at each use and
@@ -895,8 +918,10 @@ Global rules for every task:
     (counted in the search: at `Slow` over every candidate, also those that lose; at `Default`
     and `Fast` in the second coding of the chosen CU, which a CU split can still beat), the
     blocks of that second coding that reuse the search's result (cbf 0 and cbf 1), those coded
-    in full after a change, and all of them (section 11, RDOQ pass reuse), and the predictions
-    from cached reference samples, and their checks.
+    in full after a change, and all of them (section 11, RDOQ pass reuse), the predictions
+    from cached reference samples, and their checks, and the chroma candidates taken from the
+    2Nx2N search of an 8x8 CU, those taken from the transform tree search, and those coded
+    (section 11, chroma reuse).
   - RDOQ-light (`rdoq.rs`, not in `quant.rs` as section 4 has it), for luma and chroma blocks
     of every size, after the dead-zone quantizer. A backward walk over the block's scan (scanIdx
     of the real luma or chroma mode, 4x4 chroma included) from the last non-zero level takes at

@@ -414,3 +414,22 @@ No decoder file changes:
   of n x n, larger, and smaller than the block, strides of the width to the width + 7, every
   position inside and across the edges, random and max samples, nothing past n x n written) and
   `pix::tests::fuzz_tiers_random_bytes`.
+
+## 13. Change B: measured, not merged
+
+Change B (the SIMD residual `diff` and `diff_pred`, the level narrowing of `stash`, and the level
+copy and extent of `recon`) was built after change A and measured by the A/B of the bench job.
+Time ratio new/old, row `all`, at 1 / 4 threads:
+
+| speed | x86_64 | arm64 |
+|---|---|---|
+| `Default` | 0.995 / 0.997 | 0.991 / 0.997 |
+| `Fast` | 0.988 / 0.991 | 0.991 / 0.990 |
+
+At `Default` on x86_64, the photographs alone gave 0.988-0.994 and the synthetic mix 1.006 /
+1.004.
+
+**Decision: not merged.** x86_64 at `Default` is under the 1% bar (docs/encoder.md section 11).
+The loops it replaces already run at a high IPC, and on small blocks the per-call dispatch takes
+most of the gain. The change is kept on a branch and is measured again only if a later change
+makes those loops a larger share of the time.
