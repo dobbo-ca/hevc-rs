@@ -441,7 +441,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   converted to 4:2:0 Y'CbCr, encoded at a quality sweep plus the default, decoded by ffmpeg,
   converted back to RGB, scored by libjxl `ssimulacra2`. Bar: SSIMULACRA2 p5 >= 80 at the default
   quality, 8 bit and 10 bit. x265 (`--preset medium`, all-intra, a CRF sweep) runs beside it for
-  bytes at equal score, as information only.
+  bytes at equal score, as information only. Job: `enc-quality.yml` (dispatch, and pull requests
+  that change `src/enc/`, the script or the corpus list), `tests/parity/enc-quality.sh` with
+  `encx encode`; every photograph is encoded at both bit depths. Until the default is decided the
+  job reports the scores and does not fail on them.
 - **Inter (E14).** Openly licensed clips (Blender open movies, CC BY, attribution in the README;
   synthetic ffmpeg sources) at 1080p and 640x360, 8 and 10 bit, at the default quality. Per frame
   against the source: SSIMULACRA2 minimum >= 60 and 1st percentile >= 70; mean reported; bytes
