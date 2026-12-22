@@ -448,6 +448,16 @@ fn rdoq_in_search(speed: Speed) -> bool {
     speed == Speed::Slow
 }
 
+/// The search of the transform split at trafoDepth 0 of a 16x16 or 32x32 CU at `speed`
+/// (`gate::TuSplit`); `Slow` searches it in every CU.
+fn tu_split(speed: Speed) -> gate::TuSplit {
+    match speed {
+        Speed::Slow => gate::TuSplit::All,
+        Speed::Default => gate::TU_SPLIT_DEFAULT,
+        Speed::Fast => gate::TU_SPLIT_FAST,
+    }
+}
+
 /// The RDOQ-light pass at `speed` (`gate::Rdoq`); none at `Slow`, where the search uses it.
 fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     match speed {
@@ -796,6 +806,23 @@ mod gate {
     pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
     /// The RDOQ-light pass at `Fast`.
     pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
+    /// The search of the luma transform split at trafoDepth 0 of a 16x16 or 32x32 CU at
+    /// `Default` and at `Fast` (`Slow` and 8x8 CUs search it always; the split of a 64x64 CU
+    /// is inferred, not searched).
+    #[allow(dead_code)] // Only `Cu8Only` is set today; the others are for measurement.
+    #[derive(Clone, Copy)]
+    pub(super) enum TuSplit {
+        /// Searched (the earlier behaviour).
+        All,
+        /// Not searched: the CU keeps its transform unit at trafoDepth 0.
+        Cu8Only,
+        /// Searched only where the transform unit at trafoDepth 0 has cbf_luma 1.
+        IfCbf,
+    }
+    /// The transform split search at `Default`.
+    pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
+    /// The transform split search at `Fast`.
+    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::Cu8Only;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
@@ -1289,7 +1316,8 @@ impl Coder<'_> {
     /// CU's least trafoDepth, then the tree is searched for it. Sets its mode, split and luma
     /// cbfs, and leaves its levels in the record and its reconstruction in the frame. Returns its
     /// weighted SSE, and where that tree search compared chroma at the root (16x16 and 32x32 CUs
-    /// at `Default` and `Fast`), the DM chroma it left in place.
+    /// at `Default` and `Fast` where `gate::TuSplit` searches the split), the DM chroma it left
+    /// in place.
     fn search_luma(&mut self, cu: &mut Cu) -> Result<(u64, Option<Dm>)> {
         let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
         let units = all.get(..count).ok_or(BAD)?;
@@ -1442,7 +1470,15 @@ impl Coder<'_> {
                 Some(u) => self.put_back(cu, t, ctx, u)?,
                 None => self.luma_tu(cu, t, ctx)?,
             };
-            let Some(start) = start else {
+            // `gate::TuSplit`: whether the split at trafoDepth 0 of a 16x16 or 32x32 CU is
+            // searched. Where it is not, the unit stays and chroma is not compared here.
+            let [y, ..] = cu.cbf;
+            let searched = match tu_split(self.speed) {
+                gate::TuSplit::All => true,
+                gate::TuSplit::Cu8Only => t.depth > 0 || t.log2 == 3,
+                gate::TuSplit::IfCbf => t.depth > 0 || t.log2 == 3 || y & t.bit() != 0,
+            };
+            let Some(start) = start.filter(|_| searched) else {
                 return Ok((d, j, None));
             };
             let (ju_all, c_un) = if t.log2 > 3 {
@@ -3260,7 +3296,9 @@ mod tests {
             if speed != Speed::Fast {
                 assert!(t[CHROMA] > 0, "{what}: NxN chroma from the 2Nx2N search");
             }
-            if speed != Speed::Slow {
+            // The tree search compares chroma at the root of a 16x16 or 32x32 CU only where it
+            // searches the split there, which `Cu8Only` never does.
+            if speed != Speed::Slow && !matches!(tu_split(speed), gate::TuSplit::Cu8Only) {
                 assert!(t[CHROMA + 1] > 0, "{what}: DM chroma from the tree search");
             }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");

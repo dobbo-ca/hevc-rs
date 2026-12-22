@@ -868,6 +868,12 @@ Global rules for every task:
       CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
       before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
       candidate.
+    - `TU_SPLIT_DEFAULT`, `TU_SPLIT_FAST` (`All`): the luma transform split at trafoDepth 0 of
+      a 16x16 or 32x32 CU. `All` searches it in every such CU; `Cu8Only` does not search it
+      (only 8x8 CUs search the split at trafoDepth 0, and the CU keeps its transform unit);
+      `IfCbf` searches it only where the unsplit unit has cbf_luma 1. Where the split is not
+      searched, chroma is not compared at the root and DM is coded in the chroma search. The
+      inferred split of a 64x64 CU is unchanged. `Slow` keeps `All`.
     Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
     3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
     on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,
