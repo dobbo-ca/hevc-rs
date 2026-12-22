@@ -10,11 +10,16 @@
 //! A terminate bin equal to 1 ends a substream (9.3.5.6): the flush writes the stop or
 //! alignment bit (a 1) and then zero bits up to the byte boundary, so [`Enc::restart`] can begin
 //! the next substream at a byte position.
+//!
+//! The first pass over a picture does not write to the engine but to a [`Tape`], which keeps each
+//! bin with the state of its context; the second pass codes the bins of each CTU from there
+//! ([`Enc::replay`]).
 
 use crate::cabac::Ctx;
 use crate::error::{Error, Result};
 
-/// Where bins go: the arithmetic encoder writes them, `cost::Cost` adds up their cost.
+/// Where bins go: the arithmetic encoder writes them, a [`Tape`] keeps them for it, `cost::Cost`
+/// adds up their cost.
 pub(crate) trait Bins {
     /// A context-coded bin; `ctx` is updated.
     fn decision(&mut self, ctx: &mut Ctx, bin: bool);
@@ -36,6 +41,101 @@ impl Bins for Enc {
 
     fn bypass_bits(&mut self, v: u32, n: u32) {
         Enc::bypass_bits(self, v, n);
+    }
+}
+
+/// The tape byte before a run of 1 to 7 bypass bins: the next byte is the run below a leading 1.
+const BYPASS: u8 = 252;
+/// The tape byte at the end of a CTU.
+const CTU_END: u8 = 253;
+
+/// The bins of the CTUs of a slice segment, in order. A context-coded bin is one byte,
+/// `s << 1 | bin` with the packed state `s` of its context (`pStateIdx << 1 | valMps`): at most
+/// 251, since pStateIdx is at most 62. The other bytes are [`BYPASS`] and [`CTU_END`].
+///
+/// As [`Enc`], it drops the bytes that it has no memory for and reports that at the end.
+#[derive(Debug)]
+pub(crate) struct Tape {
+    out: Vec<u8>,
+    /// The bypass bins that are not in `out` yet (at most 6), below a leading 1.
+    acc: u8,
+    /// Memory ran out: bytes were dropped.
+    failed: bool,
+}
+
+impl Tape {
+    pub(crate) fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 1,
+            failed: false,
+        }
+    }
+
+    /// Bytes that fit without a reallocation.
+    pub(crate) fn spare(&self) -> usize {
+        self.out.capacity().saturating_sub(self.out.len())
+    }
+
+    /// Adds `n` bytes to the capacity. The caller books them.
+    pub(crate) fn grow(&mut self, n: usize) -> Result<()> {
+        let add = self.spare().checked_add(n).ok_or(Error::OutOfMemory)?;
+        self.out
+            .try_reserve_exact(add)
+            .map_err(|_| Error::OutOfMemory)
+    }
+
+    /// Ends the CTU.
+    pub(crate) fn end_ctu(&mut self) {
+        self.flush();
+        self.push(CTU_END);
+    }
+
+    /// The bytes for [`Enc::replay`], or `OutOfMemory` if any was dropped.
+    pub(crate) fn into_bytes(self) -> Result<Vec<u8>> {
+        if self.failed {
+            Err(Error::OutOfMemory)
+        } else {
+            Ok(self.out)
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        if self.out.try_reserve(1).is_err() {
+            self.failed = true;
+        } else {
+            self.out.push(b);
+        }
+    }
+
+    /// Writes the pending bypass bins.
+    fn flush(&mut self) {
+        if self.acc != 1 {
+            self.push(BYPASS);
+            self.push(self.acc);
+            self.acc = 1;
+        }
+    }
+}
+
+impl Bins for Tape {
+    fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
+        self.flush();
+        self.push((ctx.s << 1) | u8::from(bin));
+        ctx.update(bin);
+    }
+
+    fn bypass(&mut self, bin: bool) {
+        self.acc = (self.acc << 1) | u8::from(bin);
+        if self.acc & 0x80 != 0 {
+            self.flush();
+        }
+    }
+
+    fn bypass_bits(&mut self, v: u32, n: u32) {
+        for i in (0..n.min(32)).rev() {
+            self.bypass((v >> i) & 1 == 1);
+        }
     }
 }
 
@@ -74,23 +174,10 @@ impl Enc {
         }
     }
 
-    /// Bytes that fit in the output without a reallocation.
-    pub(crate) fn spare(&self) -> usize {
-        self.out.capacity().saturating_sub(self.out.len())
-    }
-
-    /// Bits that are not in the output yet but will be: the outstanding bits and the unfinished
-    /// byte.
-    pub(crate) fn pending_bits(&self) -> usize {
-        let outstanding = usize::try_from(self.outstanding).unwrap_or(usize::MAX);
-        outstanding.saturating_add(self.used as usize)
-    }
-
     /// Makes room for `n` bytes more than the output has now. The caller books them.
     pub(crate) fn grow(&mut self, n: usize) -> Result<()> {
-        let add = self.spare().checked_add(n).ok_or(Error::OutOfMemory)?;
         self.out
-            .try_reserve_exact(add)
+            .try_reserve_exact(n)
             .map_err(|_| Error::OutOfMemory)
     }
 
@@ -247,6 +334,24 @@ impl Enc {
         } else {
             self.renorm();
         }
+    }
+
+    /// Codes the bins of the next CTU of a [`Tape`]. A tape that ends before the end of the CTU
+    /// is an error.
+    pub(crate) fn replay(&mut self, bins: &mut impl Iterator<Item = u8>) -> Result<()> {
+        const SHORT: Error = Error::InvalidData("bin tape");
+        while let Some(b) = bins.next() {
+            match b {
+                CTU_END => return Ok(()),
+                BYPASS => {
+                    let run = bins.next().ok_or(SHORT)?;
+                    // The bins are below the leading 1.
+                    self.bypass_bits(u32::from(run), 7u32.saturating_sub(run.leading_zeros()));
+                }
+                _ => self.decision(&mut Ctx { s: b >> 1 }, b & 1 == 1),
+            }
+        }
+        Err(SHORT)
     }
 }
 
@@ -453,6 +558,49 @@ mod tests {
         }
         b.terminate(true);
         assert_eq!(a.into_bytes().unwrap(), b.into_bytes().unwrap());
+    }
+
+    #[test]
+    fn a_replayed_tape_gives_the_same_bytes() {
+        for qp in [0, 26, 51] {
+            let mut s = 500 + qp as u64;
+            // The equal bins bring a context to pStateIdx 62, the largest tape byte.
+            let mut ops: Vec<Op> = (0..100).map(|_| Op::Ctx(0, true)).collect();
+            ops.extend(random_ops(&mut s, 20_000));
+            let mut ctxs = contexts(qp);
+            let mut want = Enc::new();
+            encode_ops(&mut want, &mut ctxs, &ops);
+            want.terminate(true);
+            // Each terminate bin is the end of a CTU on the tape.
+            let mut tctx = contexts(qp);
+            let mut tape = Tape::new();
+            let mut ctus = 1;
+            for op in &ops {
+                match *op {
+                    Op::Ctx(i, b) => tape.decision(&mut tctx[i], b),
+                    Op::Bits(v, n) => tape.bypass_bits(v, n),
+                    Op::Term0 => {
+                        tape.end_ctu();
+                        ctus += 1;
+                    }
+                }
+            }
+            tape.end_ctu();
+            assert_eq!(tctx, ctxs, "qp {qp}");
+            let tape = tape.into_bytes().unwrap();
+            assert!(tape.contains(&251), "qp {qp}");
+            let mut e = Enc::new();
+            let mut bins = tape.iter().copied();
+            for k in 1..=ctus {
+                e.replay(&mut bins).unwrap();
+                e.terminate(k == ctus);
+            }
+            assert_eq!(bins.next(), None, "qp {qp}");
+            assert!(e.replay(&mut bins).is_err());
+            let (got, want) = (e.into_bytes().unwrap(), want.into_bytes().unwrap());
+            assert!(got == want, "qp {qp}");
+            assert!(got.len() <= tape.len() + 8, "qp {qp}");
+        }
     }
 
     #[test]

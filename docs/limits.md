@@ -128,8 +128,9 @@ have passed.
 | parameter sets, `hvcC`, small state | the small reserve of 64 KiB, by `Encoder::new` | never |
 | the tables of the active parameter sets | `Encoder::new` | never |
 | the picture being coded | `push` | the end of the `push` |
-| the CABAC output, NAL unit and SEI scratch | `push` | the end of the `push` |
-| the search scratch (CTU record, kept candidates; 60,032 bytes on 64-bit targets) | `push` | the end of the slice data of the `push` |
+| the slice data (the length of the bin tape, 64 bytes per CTB and 64 bytes), NAL unit and SEI scratch | `push` | the end of the `push` |
+| the search scratch (CTU record, kept candidates; 60,032 bytes on 64-bit targets) | `push` | the end of the first pass of the `push` |
+| the bin tape (its capacity: before each CTU, room for the 77,334 bytes that a CTB can take) | `push` | when the slice data is written |
 | the data of a coded access unit | `push` | `pull` |
 | the queue of access units (its capacity) | `push` | the `pull` that empties the queue |
 
@@ -141,5 +142,5 @@ and the same tag may be pushed again.
 `max_metadata` has two meanings. The decoder drops an SEI message that would pass it, with no
 error. The encoder counts the payload bytes plus `size_of::<Sei>()` of each SEI message of a
 frame and returns `Error::InvalidInput("SEI bytes over max_metadata")` for a frame over it. The
-cancel flag is read at the start of `push`, per row of the sample check, before each CTU, in
-deblocking and SAO, and in `flush`.
+cancel flag is read at the start of `push`, per row of the sample check, before each CTU of both
+passes, in deblocking and SAO, and in `flush`.
