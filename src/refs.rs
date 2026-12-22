@@ -78,6 +78,7 @@ impl RefPic {
 
 /// A picture of the DPB. The picture itself is the result of job `ticket` and may not be there
 /// yet (`pic` is None while the job runs on a worker).
+#[derive(Clone)]
 pub(crate) struct DpbEntry {
     pub ticket: usize,
     pub poc: i32,

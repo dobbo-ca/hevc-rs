@@ -84,7 +84,7 @@ const SLACK: usize = 64;
 
 /// The slice segment header of every picture: IDR_N_LP, slice type I, both SAO flags 1, and
 /// SliceQpY `qp`.
-fn idr(qp: i32) -> SliceParams<'static> {
+pub(super) fn idr(qp: i32) -> SliceParams<'static> {
     SliceParams {
         nal_kind: IDR_N_LP,
         slice_type: SliceType::I,
@@ -110,6 +110,18 @@ impl Drop for Booked<'_> {
     fn drop(&mut self) {
         self.0.release(self.1);
     }
+}
+
+/// One picture to code.
+pub(crate) struct PicIn<'a> {
+    /// The source, of the configured size and bit depth.
+    pub src: &'a Image<'a>,
+    /// The slice segment header, for now always that of [`idr`]. SliceQpY is `INIT_QP + qp_delta`.
+    pub header: SliceParams<'a>,
+    /// The prefix SEI messages of the access unit.
+    pub sei: &'a [Sei<'a>],
+    /// The most threads of the in-loop filters.
+    pub threads: usize,
 }
 
 /// Codes pictures for one validated configuration.
@@ -157,23 +169,21 @@ impl PicCoder {
         &self.cfg
     }
 
-    /// One IDR picture of `src` (of the configured size and bit depth) at SliceQpY `qp` (0 to
-    /// 51), with its prefix SEI. On success the caller owns two bookings: `data.len()` and
-    /// `frame.charged`. On an error nothing stays booked.
-    pub(crate) fn encode_idr(
+    /// The access unit and the reconstruction of `pic`, whose SliceQpY must be 0 to 51. On success
+    /// the caller owns two bookings: `data.len()` and `frame.charged`. On an error nothing stays
+    /// booked.
+    pub(crate) fn encode(
         &self,
-        src: &Image<'_>,
-        qp: i32,
-        sei: &[Sei<'_>],
-        threads: usize,
+        pic: &PicIn<'_>,
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, Frame)> {
+        let qp = INIT_QP.saturating_add(pic.header.qp_delta);
         if !(0..=51).contains(&qp) {
             return Err(Error::InvalidInput("qp"));
         }
         let mut frame = Frame::new(&self.act, ledger)?;
-        match self.code(&mut frame, src, qp, sei, threads, ledger, cancel) {
+        match self.code(&mut frame, pic, qp, ledger, cancel) {
             Ok(data) => Ok((data, frame)),
             Err(e) => {
                 let n = frame.charged;
@@ -184,18 +194,16 @@ impl PicCoder {
         }
     }
 
-    /// The access unit of the picture, with the reconstruction in `frame`.
-    #[allow(clippy::too_many_arguments)]
+    /// The access unit of `pic` at SliceQpY `qp`, with the reconstruction in `frame`.
     fn code(
         &self,
         frame: &mut Frame,
-        src: &Image<'_>,
+        pic: &PicIn<'_>,
         qp: i32,
-        sei: &[Sei<'_>],
-        threads: usize,
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
+        let (src, sei) = (pic.src, pic.sei);
         // The SEI NAL units: the tape and the slice data book their own memory and the slice NAL
         // unit is booked when its size is known.
         let mut bytes = sei.len().saturating_mul(size_of::<Vec<u8>>());
@@ -205,7 +213,7 @@ impl PicCoder {
         let _scratch = ledger.charge(bytes)?;
         let (tape, booked) = self.code_slice(frame, src, qp, ledger, cancel)?;
         let tape_held = Booked(ledger, booked);
-        let workers = filter_workers(threads, &self.act);
+        let workers = filter_workers(pic.threads, &self.act);
         deblock::deblock(frame, &self.act, cancel, workers)?;
         let (data, booked) = self.write_slice(frame, src, &tape, qp, ledger, cancel)?;
         let _data = Booked(ledger, booked);
@@ -220,7 +228,7 @@ impl PicCoder {
             sei_nals.push(prefix_sei(s.payload_type, s.payload)?);
         }
         let _nal = ledger.charge(nal_bound(data.len().saturating_add(SLACK))?)?;
-        let slices = [slice_nal(&self.cfg, &idr(qp), &data)?];
+        let slices = [slice_nal(&self.cfg, &pic.header, &data)?];
         let n = access_unit_len(&sei_nals, &slices, &[])?;
         ledger.reserve(n)?;
         let unit = access_unit(&sei_nals, &slices, &[]);
@@ -4181,9 +4189,13 @@ mod tests {
             let before = ledger.left();
             let planes = noise(&cfg, 9);
             let img = image(&cfg, &planes);
-            let (data, frame) = coder
-                .encode_idr(&img, 0, &sei, 1, &ledger, &cancel)
-                .unwrap();
+            let pic = PicIn {
+                src: &img,
+                header: idr(0),
+                sei: &sei,
+                threads: 1,
+            };
+            let (data, frame) = coder.encode(&pic, &ledger, &cancel).unwrap();
             assert!(ledger.left() < before, "{what}");
             ledger.release(data.len());
             ledger.release(frame.charged);
@@ -4198,7 +4210,7 @@ mod tests {
                     continue;
                 };
                 let before = ledger.left();
-                match coder.encode_idr(&img, 0, &sei, 1, &ledger, &cancel) {
+                match coder.encode(&pic, &ledger, &cancel) {
                     Ok((data, frame)) => {
                         ledger.release(data.len());
                         ledger.release(frame.charged);
@@ -4233,7 +4245,13 @@ mod tests {
         drop(f);
         ledger.release(n);
         assert_eq!(ledger.left(), before);
-        let err = coder.encode_idr(&img, 26, &[], 1, &ledger, &cancel).err();
+        let pic = PicIn {
+            src: &img,
+            header: idr(26),
+            sei: &[],
+            threads: 1,
+        };
+        let err = coder.encode(&pic, &ledger, &cancel).err();
         assert_eq!(err, Some(Error::Cancelled));
         assert_eq!(ledger.left(), before);
     }

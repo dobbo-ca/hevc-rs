@@ -19,7 +19,7 @@ pub(crate) struct Rps {
 
 impl Rps {
     /// `StRps` holds at most 16 entries (checked by the parse).
-    fn from_st(s: &StRps) -> Rps {
+    pub(crate) fn from_st(s: &StRps) -> Rps {
         let mut out = Rps {
             num_negative: s.num_negative as u8,
             num_positive: s.num_positive as u8,

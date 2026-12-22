@@ -291,7 +291,10 @@ fn base() -> NewArgs {
         depth: 8,
         color: color(),
         timing: timing(),
-        opts: EncodeOptions::default(),
+        opts: EncodeOptions {
+            intra_only: true,
+            ..EncodeOptions::default()
+        },
     }
 }
 
@@ -509,8 +512,12 @@ fn run(opts: &EncodeOptions, force: bool) -> (Vec<u8>, Vec<AccessUnit>) {
 #[test]
 fn options_without_effect() {
     // Each later task that gives one of these an effect deletes its line.
-    let want = run(&EncodeOptions::default(), false);
-    let cases: &[(EncodeOptions, bool)] = &[(EncodeOptions::default(), true)];
+    let opts = EncodeOptions {
+        intra_only: true,
+        ..EncodeOptions::default()
+    };
+    let want = run(&opts, false);
+    let cases: &[(EncodeOptions, bool)] = &[(opts, true)];
     for (i, (o, force)) in cases.iter().enumerate() {
         assert_eq!(run(o, *force), want, "case {i}");
     }
@@ -951,6 +958,7 @@ fn rd_cost_not_above_e5() {
     for speed in SPEEDS {
         let opts = EncodeOptions {
             speed,
+            intra_only: true,
             ..EncodeOptions::default()
         };
         let mut rows = Vec::new();
