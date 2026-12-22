@@ -787,9 +787,9 @@ mod gate {
     /// mode bits and gets its RD trial only if that cost is at most c + (c * margin >> 8), c the
     /// cost of the K-th mode (0: no costlier than it); None (the earlier behaviour) appends
     /// every such MPM.
-    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(64);
+    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(256);
     /// As [`MPM_MARGIN_Q8_DEFAULT`], at `Fast`.
-    pub(super) const MPM_MARGIN_Q8_FAST: Option<u32> = Some(64);
+    pub(super) const MPM_MARGIN_Q8_FAST: Option<u32> = Some(256);
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
