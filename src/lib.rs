@@ -87,10 +87,10 @@
 //! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). Every push codes one IDR
 //! picture, of the size and bit depth that were asked for, with the colour values and SEI
 //! messages that were given. The image is coded with DC prediction and a quantized residual at a
-//! fixed QP; the picture is checked in full. The encoder shares the decoder's `Limits`:
-//! `max_alloc` is its peak over its whole life, the access units not pulled yet included, and
-//! a frame over `max_metadata` is [`Error::InvalidInput`]. `quality` and `force_idr` have
-//! no effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
+//! QP that follows `quality`; the picture is checked in full. The encoder shares the decoder's
+//! `Limits`: `max_alloc` is its peak over its whole life, the access units not pulled yet
+//! included, and a frame over `max_metadata` is [`Error::InvalidInput`]. `force_idr` has no
+//! effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
 //!
 //! ```
 //! use hevc::{ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Options};

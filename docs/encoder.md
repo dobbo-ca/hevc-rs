@@ -261,6 +261,8 @@ parity jobs prove it).
 - **Quality knob.** `quality` maps to the picture QP by a piecewise linear table per bit depth.
   The default value 85 maps to the highest QP whose SSIMULACRA2 p5 on the intra corpus is at least
   80 (set in E9). B pictures use QP offsets by hierarchy level (section 6).
+  Until E9, the table is the same for both bit depths: QP 51 at 0, 26 at 85 and 12 at 100,
+  linear between those points.
 - **Speed presets.** `Slow`, `Default`, `Fast` change search depth only (CU depth, modes tried,
   search range, TU depth), never the coding tools in the SPS/PPS, so every preset gives the same
   parameter sets for the same input size and options.
