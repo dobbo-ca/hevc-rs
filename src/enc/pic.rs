@@ -448,6 +448,16 @@ fn rdoq_in_search(speed: Speed) -> bool {
     speed == Speed::Slow
 }
 
+/// The search of the transform split at trafoDepth 0 of a 16x16 or 32x32 CU at `speed`
+/// (`gate::TuSplit`); `Slow` searches it in every CU.
+fn tu_split(speed: Speed) -> gate::TuSplit {
+    match speed {
+        Speed::Slow => gate::TuSplit::All,
+        Speed::Default => gate::TU_SPLIT_DEFAULT,
+        Speed::Fast => gate::TU_SPLIT_FAST,
+    }
+}
+
 /// The RDOQ-light pass at `speed` (`gate::Rdoq`); none at `Slow`, where the search uses it.
 fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     match speed {
@@ -457,15 +467,24 @@ fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     }
 }
 
-/// K of the luma shortlist at `speed` for a PB of `log2`, and whether the MPMs compete in its
-/// ranking (`intra::luma_shortlist`, docs/encoder.md section 5): `Slow` the best 8 for an 8x8 or
-/// 4x4 PB and 4 for a larger one, `Default` 3 and `Fast` 1 (`gate`).
-fn shortlist(speed: Speed, log2: u32) -> (usize, bool) {
+/// K of the luma shortlist at `speed` for a PB of `log2`, whether the MPMs compete in its
+/// ranking, and the margin (Q8) of an appended MPM (`intra::luma_shortlist`, docs/encoder.md
+/// section 5): `Slow` the best 8 for an 8x8 or 4x4 PB and 4 for a larger one, `Default` 3 and
+/// `Fast` 1 (`gate`).
+fn shortlist(speed: Speed, log2: u32) -> (usize, bool, Option<u32>) {
     match speed {
-        Speed::Slow if log2 <= 3 => (8, false),
-        Speed::Slow => (4, false),
-        Speed::Default => (gate::LUMA_LIST_DEFAULT, gate::RANK_MPMS_DEFAULT),
-        Speed::Fast => (gate::LUMA_LIST_FAST, gate::RANK_MPMS_FAST),
+        Speed::Slow if log2 <= 3 => (8, false, None),
+        Speed::Slow => (4, false, None),
+        Speed::Default => (
+            gate::LUMA_LIST_DEFAULT,
+            gate::RANK_MPMS_DEFAULT,
+            gate::MPM_MARGIN_Q8_DEFAULT,
+        ),
+        Speed::Fast => (
+            gate::LUMA_LIST_FAST,
+            gate::RANK_MPMS_FAST,
+            gate::MPM_MARGIN_Q8_FAST,
+        ),
     }
 }
 
@@ -774,6 +793,13 @@ mod gate {
     pub(super) const RANK_MPMS_DEFAULT: bool = false;
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
+    /// At `Default`, an MPM not among the best K of the luma shortlist is costed by SATD and
+    /// mode bits and gets its RD trial only if that cost is at most c + (c * margin >> 8), c the
+    /// cost of the K-th mode (0: no costlier than it); None (the earlier behaviour) appends
+    /// every such MPM.
+    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(256);
+    /// As [`MPM_MARGIN_Q8_DEFAULT`], at `Fast`.
+    pub(super) const MPM_MARGIN_Q8_FAST: Option<u32> = Some(64);
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
@@ -796,6 +822,23 @@ mod gate {
     pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
     /// The RDOQ-light pass at `Fast`.
     pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
+    /// The search of the luma transform split at trafoDepth 0 of a 16x16 or 32x32 CU at
+    /// `Default` and at `Fast` (`Slow` and 8x8 CUs search it always; the split of a 64x64 CU
+    /// is inferred, not searched).
+    #[allow(dead_code)] // `IfCbf` is not set today; it is for measurement.
+    #[derive(Clone, Copy)]
+    pub(super) enum TuSplit {
+        /// Searched (the earlier behaviour).
+        All,
+        /// Not searched: the CU keeps its transform unit at trafoDepth 0.
+        Cu8Only,
+        /// Searched only where the transform unit at trafoDepth 0 has cbf_luma 1.
+        IfCbf,
+    }
+    /// The transform split search at `Default`.
+    pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
+    /// The transform split search at `Fast`.
+    pub(super) const TU_SPLIT_FAST: TuSplit = TuSplit::All;
 
     /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
     /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
@@ -1289,14 +1332,15 @@ impl Coder<'_> {
     /// CU's least trafoDepth, then the tree is searched for it. Sets its mode, split and luma
     /// cbfs, and leaves its levels in the record and its reconstruction in the frame. Returns its
     /// weighted SSE, and where that tree search compared chroma at the root (16x16 and 32x32 CUs
-    /// at `Default` and `Fast`), the DM chroma it left in place.
+    /// at `Default` and `Fast` where `gate::TuSplit` searches the split), the DM chroma it left
+    /// in place.
     fn search_luma(&mut self, cu: &mut Cu) -> Result<(u64, Option<Dm>)> {
         let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
         let units = all.get(..count).ok_or(BAD)?;
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let [mpm, ..] = cu.mpm;
-        let (best, rank) = shortlist(speed, cu.log2);
-        let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
+        let (best, rank, margin) = shortlist(speed, cu.log2);
+        let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
             let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
             let sad = self.pred_satd(0, units, tl, m)?;
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
@@ -1442,7 +1486,15 @@ impl Coder<'_> {
                 Some(u) => self.put_back(cu, t, ctx, u)?,
                 None => self.luma_tu(cu, t, ctx)?,
             };
-            let Some(start) = start else {
+            // `gate::TuSplit`: whether the split at trafoDepth 0 of a 16x16 or 32x32 CU is
+            // searched. Where it is not, the unit stays and chroma is not compared here.
+            let [y, ..] = cu.cbf;
+            let searched = match tu_split(self.speed) {
+                gate::TuSplit::All => true,
+                gate::TuSplit::Cu8Only => t.depth > 0 || t.log2 == 3,
+                gate::TuSplit::IfCbf => t.depth > 0 || t.log2 == 3 || y & t.bit() != 0,
+            };
+            let Some(start) = start.filter(|_| searched) else {
                 return Ok((d, j, None));
             };
             let (ju_all, c_un) = if t.log2 > 3 {
@@ -1657,8 +1709,8 @@ impl Coder<'_> {
             let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
             let mpm = mpm_list::<true>(a, above);
             *cu.mpm.get_mut(k).ok_or(BAD)? = mpm;
-            let (best, rank) = shortlist(speed, t.log2);
-            let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
+            let (best, rank, margin) = shortlist(speed, t.log2);
+            let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
                 let bits = luma_mode_bits_q8(&ctx, m, mpm);
                 let sad = self.pred_satd(0, &[(t.x, t.y)], t.log2, m)?;
                 let rate = sqrt_lambda.saturating_mul(bits) >> 8;
@@ -3241,8 +3293,10 @@ mod tests {
             let t = COUNTS.with(std::cell::Cell::get);
             println!("{speed:?} cap {cap:?}: {t:?}");
             let what = format!("{speed:?} cap {cap:?} {t:?}");
-            // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist.
-            let mpms = if shortlist(speed, 3).1 { 0 } else { 3 };
+            // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist
+            // (not where they are ranked, nor where a margin can keep them off).
+            let (_, rank, margin) = shortlist(speed, 3);
+            let mpms = if rank || margin.is_some() { 0 } else { 3 };
             let first = t.iter().enumerate().take(MPM + mpms);
             for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1).take(3)) {
                 assert!(n > 0, "{what}: path {i}");
@@ -3260,7 +3314,9 @@ mod tests {
             if speed != Speed::Fast {
                 assert!(t[CHROMA] > 0, "{what}: NxN chroma from the 2Nx2N search");
             }
-            if speed != Speed::Slow {
+            // The tree search compares chroma at the root of a 16x16 or 32x32 CU only where it
+            // searches the split there, which `Cu8Only` never does.
+            if speed != Speed::Slow && !matches!(tu_split(speed), gate::TuSplit::Cu8Only) {
                 assert!(t[CHROMA + 1] > 0, "{what}: DM chroma from the tree search");
             }
             assert!(t[TU_SPLIT] > 0, "{what}: split at depth 0");

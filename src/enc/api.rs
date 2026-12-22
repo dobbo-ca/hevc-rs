@@ -71,13 +71,14 @@ pub enum Speed {
     /// every candidate.
     Slow,
     /// The default: CUs of 64x64 to 8x8, and NxN 8x8 CUs; the SATD of 11 luma modes refined
-    /// around the best, full RD on the best 3 and the most probable modes, then the transform
-    /// tree of the chosen mode searched to depth 1; RD on the 5 chroma modes; the chosen CU coded
-    /// again with RDOQ-light.
+    /// around the best, full RD on the best 3 and the most probable modes of a close SATD cost,
+    /// then the transform tree of the chosen mode searched to depth 1 in 8x8 CUs; RD on the 5
+    /// chroma modes; the chosen CU coded again with RDOQ-light.
     Default,
     /// The fastest: CUs of 32x32 to 8x8; the SATD as `Default`, full RD on the best luma mode
-    /// and the most probable modes, then the transform tree of the chosen mode searched to depth
-    /// 1; chroma takes the luma mode; the chosen CU coded again with RDOQ-light.
+    /// and the most probable modes of a close SATD cost, then the transform tree of the chosen
+    /// mode searched to depth 1; chroma takes the luma mode; the chosen CU coded again with
+    /// RDOQ-light.
     Fast,
 }
 

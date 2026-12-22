@@ -28,7 +28,9 @@ Sources and abbreviations:
 **Go, for `Default` and `Fast`.** The design has two parts:
 - part (a), NxN chroma from the 2Nx2N search, runs at `Default` and `Slow` (`Fast` has no NxN;
   the estimate below covers `Default` only);
-- part (b), DM chroma from the tree search, runs at `Default` and `Fast`.
+- part (b), DM chroma from the tree search, runs at `Default` and `Fast`. Since
+  `TU_SPLIT_DEFAULT` is `Cu8Only` (docs/encoder.md section 12), the tree search at `Default`
+  no longer compares chroma, and part (b) runs at `Fast` only.
 
 The output stays identical. The save is a share of total x86_64 instructions, net of the new
 costs. It is *inferred* from the measured costs in sections 4 and 5:

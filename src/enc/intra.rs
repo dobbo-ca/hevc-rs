@@ -85,6 +85,11 @@ fn lowest(costs: &[Option<u64>; 35], from: usize, skip: &[u32]) -> Option<u32> {
         .map(|(_, m)| m)
 }
 
+/// The evaluated cost of mode `m`.
+fn cost_of(costs: &[Option<u64>; 35], m: u32) -> Option<u64> {
+    costs.get(m as usize).copied().flatten()
+}
+
 /// The most modes on a luma shortlist: 8 by cost and the 3 MPMs.
 const LIST: usize = 11;
 
@@ -99,7 +104,9 @@ fn push(list: &mut [u32; LIST], len: &mut usize, m: u32) {
 /// The luma modes for full RD at `speed` (docs/encoder.md section 5): the `best` modes of the
 /// lowest `cost` (the SATD cost), sorted by (cost, mode), then the MPMs not among them. With
 /// `rank_mpms` the MPMs are costed too and compete for the `best` places, and none is appended.
-/// Each mode is evaluated once.
+/// With `mpm_margin_q8` of q8 (and `rank_mpms` false) an MPM not among the best is costed and
+/// appended only if its cost is at most c + (c * q8 >> 8), c the cost of the last of the best;
+/// None appends them all, uncosted. Each mode is evaluated once.
 /// - `Slow`: all 35 modes.
 /// - `Default` and `Fast`: planar, DC and the angular modes 2 to 34 in steps of 4, then the
 ///   modes 2 and then 1 away from the best angular mode (within 2 to 34), at most 15 in all
@@ -108,6 +115,7 @@ pub(super) fn luma_shortlist(
     speed: Speed,
     best: usize,
     rank_mpms: bool,
+    mpm_margin_q8: Option<u32>,
     mpm: [u32; 3],
     mut cost: impl FnMut(u32) -> Result<u64>,
 ) -> Result<([u32; LIST], usize)> {
@@ -145,10 +153,22 @@ pub(super) fn luma_shortlist(
     if rank_mpms {
         return Ok((list, len));
     }
+    let worst = len.checked_sub(1).and_then(|i| list.get(i));
+    let bound = match (mpm_margin_q8, worst.and_then(|&m| cost_of(&costs, m))) {
+        (Some(q8), Some(c)) => Some(c.saturating_add(c.saturating_mul(u64::from(q8)) >> 8)),
+        _ => None,
+    };
     for m in mpm {
-        if !list.get(..len).unwrap_or(&[]).contains(&m) {
-            push(&mut list, &mut len, m);
+        if list.get(..len).unwrap_or(&[]).contains(&m) {
+            continue;
         }
+        if let Some(bound) = bound {
+            eval(&mut costs, &mut cost, m)?;
+            if cost_of(&costs, m).is_none_or(|c| c > bound) {
+                continue;
+            }
+        }
+        push(&mut list, &mut len, m);
     }
     Ok((list, len))
 }
@@ -181,9 +201,22 @@ mod tests {
         f: impl Fn(u32) -> u64,
     ) -> (Vec<u32>, Vec<u32>) {
         let mut calls = Vec::new();
-        let (list, len) = luma_shortlist(speed, best, rank_mpms, mpm, |m| {
+        let (list, len) = luma_shortlist(speed, best, rank_mpms, None, mpm, |m| {
             calls.push(m);
             Ok(f(m))
+        })
+        .unwrap();
+        (list[..len].to_vec(), calls)
+    }
+
+    /// The shortlist of the best 3 at `Default`, the MPMs 0, 1 and 19 appended under `margin`,
+    /// and the modes evaluated, in order.
+    fn run_margin(margin: Option<u32>) -> (Vec<u32>, Vec<u32>) {
+        let mut calls = Vec::new();
+        let mpm = [0, 1, 19];
+        let (list, len) = luma_shortlist(Speed::Default, 3, false, margin, mpm, |m| {
+            calls.push(m);
+            Ok(u64::from(m.abs_diff(17)) * 10)
         })
         .unwrap();
         (list[..len].to_vec(), calls)
@@ -246,6 +279,23 @@ mod tests {
         // A cheap MPM takes a place by its cost.
         let (list, _) = run_with(Speed::Fast, 2, true, [0, 1, 17], |m| u64::from(m != 1));
         assert_eq!(list, [1, 0]);
+    }
+
+    #[test]
+    fn shortlist_mpm_margin() {
+        let mut want = COARSE.to_vec();
+        want.extend([16, 20, 15, 17]);
+        // No margin: every MPM is appended, uncosted.
+        let (list, calls) = run_margin(None);
+        assert_eq!(calls, want);
+        assert_eq!(list, [17, 16, 18, 0, 1, 19]);
+        // The last of the best (18) costs 10; 0 and 1 cost 170 and 160, 19 is costed at 20.
+        want.push(19);
+        for (q8, n) in [(0, 3), (255, 3), (256, 4)] {
+            let (list, calls) = run_margin(Some(q8));
+            assert_eq!(calls, want, "{q8}");
+            assert_eq!(list, [17, 16, 18, 19][..n], "{q8}");
+        }
     }
 
     #[test]
