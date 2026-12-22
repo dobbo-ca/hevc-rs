@@ -8,6 +8,7 @@
 //! logical shift equals the scalar arithmetic one on a value that is not negative, for every
 //! i32 input (`tests::tiers_match_scalar`).
 
+use super::rdoq::Rd;
 use crate::error::{Error, Result};
 use crate::simd::{self, Tier};
 
@@ -21,6 +22,42 @@ const QUANT_SCALE: [i64; 6] = [26214, 23302, 20560, 18396, 16384, 14564];
 /// of one step (about 1/3: the dead zone of HM for intra blocks, xQuant in TComTrQuant.cpp).
 pub(crate) fn quantize(coeffs: &mut [i32], qp: i32, log2: u32, bit_depth: u32) -> Result<bool> {
     quantize_in(simd::tier(), coeffs, qp, log2, bit_depth)
+}
+
+/// The distortion of the `1 << (2 * log2)` coefficients `coef` (the output of
+/// `fdct::forward`) coded as `levels` at qP `qp` (QpBdOffset included) and `bit_depth`, in the
+/// unit of the spatial SSE of the reconstruction: sum((c - dq(level))^2) >> 2s, dq the
+/// decoder's scaled coefficient (8.6.3, flat scaling list; `rdoq::Rd`), s = 15 - bitDepth -
+/// log2. A level of 0 gives c^2.
+///
+/// Units. The rows of the DCT and DST matrices have a norm of 64 * 2^(log2 / 2) (`fdct`), so
+/// each 1D pass has a gain of 2^(6 + log2 / 2) over the orthonormal transform, 2^(12 + log2)
+/// for the two. `forward` shifts by log2 + bitDepth - 9 and log2 + 6, in all 2 * log2 +
+/// bitDepth - 3, so a coefficient is 2^(15 - bitDepth - log2) = 2^s times the orthonormal one.
+/// The decoder's inverse (shifts 7 and 20 - bitDepth) has the gain 2^-s, so dq is on the
+/// scale of `coef`. By Parseval the sum of the squared errors of the orthonormal coefficients is
+/// the SSE of the residual, and that of `coef` is 2^(2s) times it: the shift by 2s gives the
+/// SSE of the samples (the same scale that RDOQ-light keeps by multiplying lambda by 2^(2s)
+/// instead). It leaves out the rounding of the integer transforms, the matrices' small departure
+/// from orthogonality and the clipping of the reconstruction to the sample range.
+pub(crate) fn dist_coef(
+    coef: &[i32],
+    levels: &[i32],
+    qp: i32,
+    log2: u32,
+    bit_depth: u32,
+) -> Result<u64> {
+    const BAD: Error = Error::InvalidInput("dist_coef");
+    let rd = Rd::new(0, 0, qp, bit_depth, log2)?;
+    let s = 15u32.checked_sub(bit_depth + log2).ok_or(BAD)?;
+    let n = 1usize << (2 * log2);
+    let coef = coef.get(..n).ok_or(BAD)?;
+    let levels = levels.get(..n).ok_or(BAD)?;
+    let mut sum = 0u64;
+    for (&c, &l) in coef.iter().zip(levels) {
+        sum = sum.saturating_add(rd.d(c, i64::from(l)));
+    }
+    Ok(sum >> (2 * s))
 }
 
 /// [`quantize`] on an explicit tier.
@@ -125,7 +162,8 @@ pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transform::LEVEL_SCALE;
+    use crate::enc::fdct::forward;
+    use crate::transform::{LEVEL_SCALE, TuParams, residual_full};
 
     fn q(c: i32, qp: i32, log2: u32, bit_depth: u32) -> i32 {
         let mut b = vec![0; 1usize << (2 * log2)];
@@ -280,6 +318,59 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// [`dist_coef`] against the SSE of the residual that the decoder rebuilds from the same
+    /// levels (`forward`, `quantize`, `residual_full`), for random residuals of every size (4x4
+    /// DST and DCT), 8 and 10 bits, qP 22, 32 and 42 and three amplitudes. They differ by the
+    /// rounding of the integer transforms and the matrices' small departure from orthogonality:
+    /// within a quarter of the SSE plus one per sample. Prints the range of the ratio.
+    #[test]
+    fn dist_coef_is_near_the_sse() {
+        let mut s = 13u64;
+        let (mut lo, mut hi) = (f64::MAX, 0.0f64);
+        for bit_depth in [8u32, 10] {
+            for (log2, dst) in [(2, true), (2, false), (3, false), (4, false), (5, false)] {
+                let n2 = 1usize << (2 * log2);
+                for qp in [22, 32, 42] {
+                    for amp in [4u64, 32, (1 << bit_depth) - 1] {
+                        for _ in 0..8 {
+                            let res: Vec<i32> = (0..n2)
+                                .map(|_| (lcg(&mut s) % (2 * amp + 1)) as i32 - amp as i32)
+                                .collect();
+                            let mut coef = vec![0; n2];
+                            forward(&res, log2, bit_depth, dst, &mut coef).unwrap();
+                            let mut levels = coef.clone();
+                            quantize(&mut levels, qp, log2, bit_depth).unwrap();
+                            let d = dist_coef(&coef, &levels, qp, log2, bit_depth).unwrap();
+                            let p = TuParams {
+                                qp,
+                                bit_depth,
+                                transform_skip: false,
+                                bypass: false,
+                                dst,
+                                matrix_id: 0,
+                                log2_size: log2,
+                            };
+                            let back = residual_full(&mut levels, None, &p).unwrap();
+                            let sse: u64 = back
+                                .iter()
+                                .zip(&res)
+                                .map(|(&a, &b)| (i64::from(a) - i64::from(b)).pow(2) as u64)
+                                .sum();
+                            let what = format!("B {bit_depth} log2 {log2} dst {dst} qP {qp}");
+                            let tol = sse / 4 + n2 as u64;
+                            assert!(d.abs_diff(sse) <= tol, "{what} amp {amp}: {d}, {sse}");
+                            if sse > 0 {
+                                let r = d as f64 / sse as f64;
+                                (lo, hi) = (lo.min(r), hi.max(r));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        println!("dist_coef / SSE from {lo:.4} to {hi:.4}");
     }
 
     /// [`fuzz_tiers`] on random bytes of several lengths (every header, short and full blocks).
