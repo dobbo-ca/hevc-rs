@@ -177,18 +177,21 @@ push(frame) --> input checks --> look-ahead queue (mini-GOP, section 6)
             intra: luma mode search --> TU split --> quantize (RDOQ-light) --> recon (decoder code)
                    chroma mode search --> same
             inter: merge / skip candidates, AMVP + motion search --> inter TU tree --> same
-        decisions stored in the decoder's Frame (grids, MVs, QP) + per-CTU syntax records
+        decisions stored in the decoder's Frame (grids, MVs, QP) + the bins of each CTU on a tape
      picture filters: deblock (decoder code) --> SAO decision per CTB --> SAO (decoder code)
-     pass 2, CTU rows: write the stored decisions with CABAC (WPP substreams, entry points)
+     pass 2, CTU rows: code sao() and the stored bins with CABAC (WPP substreams, entry points)
      assemble the access unit: prefix SEI, slice NAL units (VPS/SPS/PPS only in hvcC)
      rate check on the exact bytes: CPB and access-unit size (section 7);
         on a fail, pass 1, filters and pass 2 again at a higher QP
 ```
 
 Two passes, as in av1-rs: the SAO syntax is inside each CTU's data, but the SAO decision needs the
-deblocked picture, and deblocking needs the whole picture's decisions. Pass 2 makes no decision.
-Pass 1 estimates rates with its own CABAC context states (the same initial states and the same
-update rule); only pass 2's states reach the bitstream.
+deblocked picture, and deblocking needs the whole picture's decisions. Pass 2 makes no CU decision.
+Pass 1 keeps the CABAC context states and writes each context-coded bin with the state of its
+context to the bin tape (`cabac.rs`), 1 byte, and up to 7 bypass bins in 2 bytes; pass 2 gives
+them to the arithmetic encoder. No other syntax uses the contexts of `sao()`, so what pass 2
+writes there changes no state on the tape. The tape does not depend on the syntax, and is smaller
+than a record of the CUs and levels of the picture except on near-lossless noise.
 
 Modules (`src/enc/`):
 
@@ -201,7 +204,7 @@ Modules (`src/enc/`):
 | `ps.rs` | VPS, SPS (with VUI), PPS writers; `hvcC` builder |
 | `slice.rs` | slice segment header writer, entry points |
 | `sei.rs` | prefix SEI NAL units from the caller's items |
-| `cabac.rs` | CABAC encoder engine (low, range, outstanding bits), bypass, terminate; the shared `Ctx` update |
+| `cabac.rs` | CABAC encoder engine (low, range, outstanding bits), bypass, terminate; the shared `Ctx` update; the bin tape between the passes and its replay |
 | `cost.rs` | bin costs from the context state, in 1/256 bit |
 | `fdct.rs` | forward DCT 4..32 and DST 4x4 (integer, the transpose of the spec's inverse); the DCT uses HM's partial butterflies, bit-identical to the matrix form and tested against it |
 | `quant.rs` | dead-zone quantization, RDOQ-light |
@@ -214,7 +217,6 @@ Modules (`src/enc/`):
 | `rate.rs` | QP per picture, CPB model, access-unit size check, re-encode |
 | `level.rs` | level table and `choose_level` |
 | `gop.rs` | mini-GOP, RPS, reference lists, POC |
-| `write.rs` | pass 2: CTU syntax writer |
 
 Outside `src/enc/`, task E1 moves the deblocking bS derivation and the per-CU grid writes out of
 `ctu.rs` into functions that the decoder and the encoder both call (no behaviour change; the
@@ -962,8 +964,7 @@ Global rules for every task:
     With the kernels and the trials without reconstruction, the time against the same search
     with the switches off is 0.914 / 0.900 at `Default` and 0.946 / 0.946 at `Fast` (x86_64 /
     arm64, 1 thread; 4 threads within 0.005), with the same bytes as the switches alone.
-  - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
-    section 4.
+  - The search and the record writer are in `pic.rs` for now, not in `cu.rs` of section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
     with cbf 1); a unit test asserts that each is taken (NxN and 4x4 chroma at `Slow` and
@@ -1032,8 +1033,10 @@ Global rules for every task:
 ### E8 Filters and Main 10
 
 - Deblocking on (decoder code over the encoder's grids); `filters.rs` SAO decision (band offset
-  and the 4 edge classes, merge left and up, RD); the two-pass writer `write.rs`; 10-bit inputs
+  and the 4 edge classes, merge left and up, RD); the two-pass writer; 10-bit inputs
   through the whole path.
+- Done so far: the two passes over the bin tape (section 4), `PicCoder::write_slice` in `pic.rs`
+  for the second; the bytes are those of the single pass.
 
 ### E9 Intra quality gate
 

@@ -1,7 +1,8 @@
 //! One IDR picture: the slice segment data, the reconstruction and the access unit.
 //!
-//! Each CTU is searched into a record of its CUs and their levels, then written from the record
-//! (docs/encoder.md section 4). The search tries, per quadtree block, the CU (2Nx2N, and NxN at
+//! Each CTU is searched into a record of its CUs and their levels, then written from the record to
+//! a tape of bins; after the deblocking a second pass codes the tape (docs/encoder.md section 4).
+//! The search tries, per quadtree block, the CU (2Nx2N, and NxN at
 //! 8x8) with its transform tree and the split into four, by RD cost (`intra`, `rdo`); in each
 //! CU the luma and chroma modes and the transform tree are chosen by RD cost as well: for each
 //! candidate the residual of the source is transformed, quantized with the QP of the picture,
@@ -19,7 +20,7 @@
 //! are filled by the writer, in the order of the decoder's CU loop.
 
 use super::api::{Image, Speed, plane_size};
-use super::cabac::{Bins, Enc};
+use super::cabac::{Bins, Enc, Tape};
 use super::cost::Cost;
 use super::fdct::forward;
 use super::intra::{
@@ -55,25 +56,28 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Most slice data bytes of one CTB without residual. An NxN CU of 8x8 has 12 context-coded
-/// bins of at most 6 bits (part_mode, 4 prev_intra_luma_pred_flag, intra_chroma_pred_mode,
-/// cbf_cb, cbf_cr and 4 cbf_luma; split_transform_flag is inferred, and nothing else is coded
-/// at 4x4) and at most 22 bypass bins (4 times 5 of rem_intra_luma_pred_mode, 2 of
-/// intra_chroma_pred_mode): 94 bits. With 64 of them, 21 split flags, 4 SAO flags and the end
-/// flag of at most 6 bits each, a CTB has at most 6172 bits, 772 bytes. Every other CU and
-/// transform tree has fewer bits per 8x8 area: a 2Nx2N 8x8 CU split into four 4x4 transform
-/// blocks 67 (10 context-coded and 7 bypass bins), a 16x16 CU at transform depth 2 about 51
-/// (33 and 7 per 16x16), an unsplit 8x8 CU 49, larger CUs less.
-const CTB_BYTES: usize = 1024;
-/// Most slice data bytes that the residual data of one CTB adds. Per coefficient (6144 in a
-/// CTB): significance and greater1 flags of at most 6 bits each (a context-coded bin costs at
-/// most 6 renormalization shifts), a sign bit and at most 32 bins of coeff_abs_level_remaining,
-/// 45 bits. Per sub-block (at most 384 in a CTB): coded_sub_block_flag and greater2 flag, 12
-/// bits. Per transform block (at most 384): 18 context-coded last position prefix bins of 6
-/// bits and 6 suffix bits, 114 bits.
-const RESIDUAL_CTB_BYTES: usize = (6144 * 45 + 384 * (12 + 114)) / 8;
-/// Most slice data bytes of one CTB.
-const CTB_MAX: usize = CTB_BYTES + RESIDUAL_CTB_BYTES;
+/// Most tape bytes of one CTB without residual. A context-coded bin takes 1 byte, a run of `n`
+/// bypass bins 2 bytes per 7 bins, rounded up. An NxN CU of 8x8 has 12 context-coded bins
+/// (part_mode, 4 prev_intra_luma_pred_flag, intra_chroma_pred_mode, cbf_cb, cbf_cr and 4
+/// cbf_luma; split_transform_flag is inferred, and nothing else is coded at 4x4) and bypass runs
+/// of at most 20 (4 times 5 of rem_intra_luma_pred_mode) and 2 bins (intra_chroma_pred_mode), 6
+/// and 2 bytes. To 64 of them come 21 split flags and the end byte. Every other CU and transform
+/// tree has fewer bytes per 8x8 area: a 2Nx2N 8x8 CU split into four 4x4 transform blocks 14 (10
+/// context-coded bins, runs of 5 and 2), a 16x16 CU at transform depth 2 about 9 (33 and the
+/// same runs per 16x16), larger CUs less.
+const CTB_BYTES: usize = 64 * (12 + 6 + 2) + 21 + 1;
+/// Most tape bytes that the residual data of one CTB adds. Per sub-block (at most 384 in a CTB):
+/// 26 context-coded bins (16 significance, 8 greater1 and a greater2 flag, coded_sub_block_flag)
+/// and one run of at most 16 sign bins and 16 times 32 bins of coeff_abs_level_remaining, 76
+/// times 2 bytes. Per transform block (at most 384): 18 context-coded last position prefix bins
+/// and one run of at most 6 suffix bins.
+const RESIDUAL_CTB_BYTES: usize = 384 * (26 + 76 * 2) + 384 * (18 + 2);
+/// Most tape bytes of one CTB.
+const TAPE_CTB: usize = CTB_BYTES + RESIDUAL_CTB_BYTES;
+/// Most slice data bytes of the sao() of one CTB: 2 merge flags of at most 6 bits, for luma and
+/// for chroma a type of at most 7 bits (a context-coded and a bypass bin), and for each component
+/// at most 4 offsets of 31 bins, 4 signs and a band position of 5 bins, 425 bits, 54 bytes.
+const SAO_CTB_BYTES: usize = 64;
 /// Room for the flush, and for the slice segment header.
 const SLACK: usize = 64;
 
@@ -186,17 +190,21 @@ impl PicCoder {
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
-        // The SEI NAL units: the slice data books its own growth and the slice NAL unit is
-        // booked when its size is known.
+        // The SEI NAL units: the tape and the slice data book their own memory and the slice NAL
+        // unit is booked when its size is known.
         let mut bytes = sei.len().saturating_mul(size_of::<Vec<u8>>());
         for s in sei {
             bytes = bytes.saturating_add(sei_bound(s.payload.len())?);
         }
         let _scratch = ledger.charge(bytes)?;
-        let (data, booked) = self.code_slice(frame, src, qp, ledger, cancel)?;
-        let _data = Booked(ledger, booked);
+        let (tape, booked) = self.code_slice(frame, src, qp, ledger, cancel)?;
+        let tape_held = Booked(ledger, booked);
         let workers = filter_workers(threads, &self.act);
         deblock::deblock(frame, &self.act, cancel, workers)?;
+        let (data, booked) = self.write_slice(&tape, qp, ledger, cancel)?;
+        let _data = Booked(ledger, booked);
+        drop(tape);
+        drop(tape_held);
         sao::sao(frame, &self.act, ledger, cancel, workers)?;
         let mut sei_nals = Vec::new();
         if sei_nals.try_reserve_exact(sei.len()).is_err() {
@@ -224,9 +232,9 @@ impl PicCoder {
         w.checked_mul(h).ok_or(Error::AllocLimit)
     }
 
-    /// The slice segment data and the bytes of its capacity that stay booked in `ledger`, and
-    /// the grids and samples of `frame` before the in-loop filters. Reads `cancel` before each
-    /// CTU. On an error nothing stays booked.
+    /// The first pass: the tape of the CTUs without their sao() and the bytes of its capacity
+    /// that stay booked in `ledger`, and the grids and samples of `frame` before the in-loop
+    /// filters. Reads `cancel` before each CTU. On an error nothing stays booked.
     fn code_slice(
         &self,
         frame: &mut Frame,
@@ -265,7 +273,7 @@ impl PicCoder {
             eager_recon: self.eager_recon,
             #[cfg(test)]
             pend,
-            enc: Enc::new(),
+            tape: Tape::new(),
             ctx: Contexts::init(qp, init_type(2, false)),
             pred: Scratch::default(),
             cache: RefCache::default(),
@@ -295,13 +303,58 @@ impl PicCoder {
             tally::add_n(tally::CACHE + i, n as usize);
         }
         let booked = c.booked;
-        match done.and_then(|()| c.enc.into_bytes()) {
-            Ok(data) => Ok((data, booked)),
+        match done.and_then(|()| c.tape.into_bytes()) {
+            Ok(tape) => Ok((tape, booked)),
             Err(e) => {
                 ledger.release(booked);
                 Err(e)
             }
         }
+    }
+
+    /// The second pass: the slice segment data of the CTUs on `tape`, each after its sao(), and
+    /// the bytes of its capacity that stay booked in `ledger`. Reads `cancel` before each CTU. On
+    /// an error nothing stays booked.
+    fn write_slice(
+        &self,
+        tape: &[u8],
+        qp: i32,
+        ledger: &Ledger,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<u8>, usize)> {
+        let ctbs = self.ctbs()?;
+        // The coded bins never take more bytes than the tape: a context-coded bin is 1 byte there
+        // and at most 6 bits here, a run of 1 to 7 bypass bins 2 bytes and as many bits, and the
+        // end of the CTU 1 byte and at most 1 bit (the flush at the end is in `SLACK`).
+        let n = ctbs
+            .checked_mul(SAO_CTB_BYTES)
+            .and_then(|n| n.checked_add(tape.len()))
+            .and_then(|n| n.checked_add(SLACK))
+            .ok_or(Error::AllocLimit)?;
+        let held = ledger.charge(n)?;
+        let mut enc = Enc::new();
+        enc.grow(n)?;
+        // Only the contexts of sao() are used: the tape has the states of the others.
+        let mut ctx = Contexts::init(qp, init_type(2, false));
+        let w = self.act.sps.pic_width_in_ctbs_y as usize;
+        let mut bins = tape.iter().copied();
+        for rs in 0..ctbs {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Error::Cancelled);
+            }
+            // sao() (7.3.8.3): no merge, sao_type_idx 0 for luma and for chroma.
+            if !rs.is_multiple_of(w) {
+                enc.decision(&mut ctx.sao_merge, false);
+            }
+            if rs >= w {
+                enc.decision(&mut ctx.sao_merge, false);
+            }
+            enc.decision(&mut ctx.sao_type_idx, false);
+            enc.decision(&mut ctx.sao_type_idx, false);
+            enc.replay(&mut bins)?;
+            enc.terminate(rs + 1 == ctbs);
+        }
+        Ok((enc.into_bytes()?, held.keep()))
     }
 }
 
@@ -1122,7 +1175,8 @@ struct Coder<'a> {
     /// The samples whose residual is not added yet.
     #[cfg(test)]
     pend: Pending,
-    enc: Enc,
+    /// The bins of the CTUs written so far.
+    tape: Tape,
     /// The contexts of the writer; during the search of a CTU, the search's own.
     ctx: Contexts,
     pred: Scratch,
@@ -1150,13 +1204,13 @@ struct Coder<'a> {
     sqrt_lambda: u64,
     /// The distortion weights in Q8 of Y, Cb and Cr.
     w: [u64; 3],
-    /// Bytes booked for the capacity of the output.
+    /// Bytes booked for the capacity of the tape.
     booked: usize,
 }
 
 impl Coder<'_> {
     /// The CTUs of the slice segment: each is searched into the record, from the writer's
-    /// contexts, then written from the record.
+    /// contexts, then written from the record to the tape.
     fn ctus(
         &mut self,
         slice: u32,
@@ -1172,7 +1226,6 @@ impl Coder<'_> {
             self.rs = rs;
             self.room(ledger)?;
             self.frame.start_ctb(rs, slice)?;
-            self.sao();
             let (x0, y0) = ((rs % w) << LOG2_CTB, (rs / w) << LOG2_CTB);
             let start = self.ctx.clone();
             self.work.n = 0;
@@ -1192,41 +1245,26 @@ impl Coder<'_> {
             }
             #[cfg(test)]
             tally::ctx(&searched, &self.ctx);
-            self.enc.terminate(rs + 1 == ctbs);
+            self.tape.end_ctu();
         }
         Ok(())
     }
 
-    /// Makes room in the output for the next CTU: the bytes of a CTB, the flush, and the bits
-    /// that are not in the output yet. The growth is booked first, and is at least the capacity.
+    /// Makes room on the tape for the next CTU. The growth is booked first, and is at least the
+    /// capacity.
     fn room(&mut self, ledger: &Ledger) -> Result<()> {
-        let pending = self.enc.pending_bits().div_ceil(8);
-        let need = (CTB_MAX + SLACK).saturating_add(pending);
-        let spare = self.enc.spare();
-        if spare >= need {
+        let spare = self.tape.spare();
+        if spare >= TAPE_CTB {
             return Ok(());
         }
-        let grow = (need - spare).max(self.booked);
+        let grow = (TAPE_CTB - spare).max(self.booked);
         ledger.reserve(grow)?;
-        if let Err(e) = self.enc.grow(grow) {
+        if let Err(e) = self.tape.grow(grow) {
             ledger.release(grow);
             return Err(e);
         }
         self.booked = self.booked.saturating_add(grow);
         Ok(())
-    }
-
-    /// sao() (7.3.8.3): no merge, sao_type_idx 0 for luma and for chroma.
-    fn sao(&mut self) {
-        let w = self.act.sps.pic_width_in_ctbs_y as usize;
-        if !self.rs.is_multiple_of(w) {
-            self.enc.decision(&mut self.ctx.sao_merge, false);
-        }
-        if self.rs >= w {
-            self.enc.decision(&mut self.ctx.sao_merge, false);
-        }
-        self.enc.decision(&mut self.ctx.sao_type_idx, false);
-        self.enc.decision(&mut self.ctx.sao_type_idx, false);
     }
 
     /// coding_quadtree (7.3.8.4) search of the block of `log2` at (x0, y0) at CtDepth `depth`:
@@ -2368,7 +2406,7 @@ impl Coder<'_> {
         if x0 + size <= pw && y0 + size <= ph && log2 > 3 {
             let inc = split_cu_inc(self.frame, self.act, x0, y0, depth);
             let ctx = ctx_at(&mut self.ctx.split_cu_flag, inc)?;
-            self.enc.decision(ctx, split);
+            self.tape.decision(ctx, split);
         }
         if !split {
             if (cu.x0, cu.y0, cu.log2) != (x0, y0, log2) {
@@ -2462,7 +2500,7 @@ impl Coder<'_> {
             filter_top,
         };
         write_cu(
-            &mut self.enc,
+            &mut self.tape,
             &mut self.ctx,
             cu,
             Part::All,
@@ -3381,9 +3419,10 @@ mod tests {
             let mut f = Frame::new(&coder.act, &ledger).unwrap();
             let planes = noise(&cfg, 7);
             let img = image(&cfg, &planes);
-            let (data, _) = coder
+            let (tape, _) = coder
                 .code_slice(&mut f, &img, qp, &ledger, &cancel)
                 .unwrap();
+            let (data, _) = coder.write_slice(&tape, qp, &ledger, &cancel).unwrap();
             if qp == 0 {
                 let pixels = (cfg.width * cfg.height) as usize;
                 assert!(data.len() > pixels / 2, "{what} {} bytes", data.len());
@@ -3511,8 +3550,10 @@ mod tests {
         }
     }
 
+    /// The tape and the slice data stay within the room that is booked for them: a capacity that
+    /// is not the booking has grown past it.
     #[test]
-    fn slice_data_fits_the_bound() {
+    fn tape_and_slice_data_fit_the_bound() {
         let cancel = AtomicBool::new(false);
         for cfg in configs() {
             for speed in SPEEDS {
@@ -3522,9 +3563,12 @@ mod tests {
                 let mut f = Frame::new(&coder.act, &ledger).unwrap();
                 let planes = noise(&cfg, 5);
                 let img = image(&cfg, &planes);
-                let max = coder.ctbs().unwrap() * CTB_MAX + SLACK;
-                let (data, booked) = coder.code_slice(&mut f, &img, 0, &ledger, &cancel).unwrap();
-                assert!(data.len() <= max, "{what}");
+                let max = coder.ctbs().unwrap() * TAPE_CTB;
+                let (tape, booked) = coder.code_slice(&mut f, &img, 0, &ledger, &cancel).unwrap();
+                assert!(tape.len() <= max, "{what}");
+                assert_eq!(tape.capacity(), booked, "{what}");
+                let (data, booked) = coder.write_slice(&tape, 0, &ledger, &cancel).unwrap();
+                assert!(data.len() <= booked, "{what}");
                 assert_eq!(data.capacity(), booked, "{what}");
             }
         }
@@ -3665,7 +3709,7 @@ mod tests {
             .unwrap();
     }
 
-    /// The slice data and the samples are the same with every trial reconstructed, at the speeds
+    /// The tape and the samples are the same with every trial reconstructed, at the speeds
     /// where [`lazy_recon`], also with CUs of up to 64x64 (`cu_log2_cap`).
     #[test]
     fn lazy_recon_equals_eager() {
@@ -3688,10 +3732,10 @@ mod tests {
                 let mut coder = new_coder(&cfg, speed, &ledger);
                 (coder.cu_log2_cap, coder.eager_recon) = (cap, eager);
                 let mut f = Frame::new(&coder.act, &ledger).unwrap();
-                let (data, _) = coder
+                let (tape, _) = coder
                     .code_slice(&mut f, &img, qp, &ledger, &cancel)
                     .unwrap();
-                (data, f.planes.clone())
+                (tape, f.planes.clone())
             });
             let what = what(&cfg);
             assert!(lazy == eager, "{what} qp {qp} {speed:?} cap {cap:?}");
