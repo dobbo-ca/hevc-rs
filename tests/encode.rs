@@ -541,14 +541,16 @@ fn invalid_input_is_an_error() {
             ("matrix 0", |a| a.color.matrix_coeffs = 0),
             ("location 6", |a| a.color.chroma_sample_loc = Some(6)),
             ("quality 101", |a| a.opts.quality = 101),
-            ("intra_only false", |a| a.opts.intra_only = false),
             ("timescale 0", |a| a.timing.timescale = 0),
             ("min_gap 0", |a| a.timing.min_gap = Some(0)),
         ];
         for (name, edit) in edits {
-            let mut a = base();
-            edit(&mut a);
-            v.push((*name, a));
+            for intra_only in [true, false] {
+                let mut a = base();
+                a.opts.intra_only = intra_only;
+                edit(&mut a);
+                v.push((*name, a));
+            }
         }
         v
     };
@@ -640,11 +642,14 @@ fn invalid_input_is_an_error() {
     }
 }
 
-/// `new` must fail with `want` before it allocates anything.
-fn refused(what: &str, args: &NewArgs, limits: &Limits, want: Error) {
-    let (r, stats) = measure(|| args.build(limits));
-    assert_eq!(r.err(), Some(want), "{what}");
-    assert_eq!(stats.count, 0, "{what}");
+/// `new` must fail with `want` before it allocates anything, with and without `intra_only`.
+fn refused(what: &str, mut args: NewArgs, limits: &Limits, want: Error) {
+    for intra_only in [true, false] {
+        args.opts.intra_only = intra_only;
+        let (r, stats) = measure(|| args.build(limits));
+        assert_eq!(r.err().as_ref(), Some(&want), "{what}");
+        assert_eq!(stats.count, 0, "{what}");
+    }
 }
 
 #[test]
@@ -669,19 +674,19 @@ fn limits_checked_before_alloc() {
         ("max_alloc", |l| l.max_alloc = 65535, Error::AllocLimit),
     ];
     for (what, edit, want) in by_limit {
-        refused(what, &base(), &lim(*edit), want.clone());
+        refused(what, base(), &lim(*edit), want.clone());
     }
     let mut fast = base();
     (fast.w, fast.h) = (1920, 1080);
     fast.timing.timescale = 60;
     fast.timing.min_gap = Some(1);
     fast.opts.max_level_idc = 120;
-    refused("1080p60", &fast, &Limits::default(), Error::LevelLimit);
+    refused("1080p60", fast, &Limits::default(), Error::LevelLimit);
     let mut quick = base();
     (quick.w, quick.h) = (8, 8);
     quick.timing.timescale = 301;
     quick.timing.min_gap = Some(1);
-    refused("301 fps", &quick, &Limits::default(), Error::LevelLimit);
+    refused("301 fps", quick, &Limits::default(), Error::LevelLimit);
 
     // The SEI bytes of a frame: one over `max_metadata` is refused, the limit itself passes.
     let tight = lim(|l| l.max_metadata = 20 + size_of::<Sei>() - 1);
@@ -733,6 +738,40 @@ fn limits_checked_before_alloc() {
         }
     }
     assert!(passed && failed);
+
+    // The same for an IDR picture and a whole mini-GOP: frames that wait, reference pictures and
+    // units that are not pulled, without SEI messages and with many on every frame.
+    for messages in [0, 200] {
+        let mut frames = Vec::new();
+        for n in 0..5 {
+            let pic = quarters("noise", 64, 64, 8, n);
+            let mut input = Input::new(pic, 100 + 40 * n as u64);
+            input.sei = vec![sei_of(5, &BYTES); messages];
+            frames.push(input);
+        }
+        let (mut passed, mut failed) = (false, false);
+        for step in 0..48 {
+            let max_alloc = 60_000 + step * 16_000;
+            let limits = Limits {
+                max_alloc,
+                max_threads: 1,
+                ..Limits::default()
+            };
+            let (r, stats) = measure(|| {
+                let mut enc = inter(64, 64, 8, Speed::Fast).build(&limits)?;
+                frames.iter().try_for_each(|f| f.push(&mut enc, &cancel))
+            });
+            assert!(stats.peak <= max_alloc, "{stats:?} over {max_alloc}");
+            match r {
+                Ok(()) => passed = true,
+                Err(e) => {
+                    assert_eq!(e, Error::AllocLimit, "{max_alloc}");
+                    failed = true;
+                }
+            }
+        }
+        assert!(passed && failed, "{messages}");
+    }
 
     // Access units that are not pulled count against `max_alloc`; a pull gives the room back.
     let mut need = 0;
@@ -840,8 +879,6 @@ fn speeds_same_hvcc_other_bytes() {
 
 #[test]
 fn idr_after_flush() {
-    // Every picture of this version is an IDR, so only the tag order can fail here until E10,
-    // which pushes a picture after the flush that would otherwise not be an IDR.
     let cancel = AtomicBool::new(false);
     let mut enc = plain(64, 64, 8);
     for tag in TAGS {
@@ -857,6 +894,27 @@ fn idr_after_flush() {
     let late = Input::new(gradient(64, 64, 8), TAGS[0]);
     let r = late.push(&mut enc, &cancel);
     assert!(matches!(r, Err(Error::InvalidInput(_))));
+
+    // With inter pictures every second frame waits, and the one after a flush does not.
+    let args = inter(64, 64, 8, Speed::Fast);
+    let mut enc = args.build(&Limits::default()).unwrap();
+    for n in 0..6 {
+        let tag = 100 + 40 * n as u64;
+        let input = Input::new(quarters("noise", 64, 64, 8, n), tag);
+        input.push(&mut enc, &cancel).unwrap();
+        let waits = n % 2 == 1;
+        if waits {
+            assert!(enc.pull().is_none(), "tag {tag}");
+            enc.flush(&cancel).unwrap();
+        }
+        let unit = enc.pull().unwrap();
+        assert!(enc.pull().is_none(), "tag {tag}");
+        assert_eq!((unit.tag, unit.idr), (tag, !waits));
+        assert!(unit.referenced, "tag {tag}");
+    }
+    // A flush with nothing waiting codes nothing.
+    enc.flush(&cancel).unwrap();
+    assert!(enc.pull().is_none());
 }
 
 /// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes, at every speed.
@@ -898,6 +956,257 @@ fn same_bytes_on_every_architecture() {
     let got = [8, 10].map(stream_hash);
     let want = [STREAM_HASH, STREAM_HASH_10];
     assert_eq!(got, want, "8 and 10 bit stream hash {got:#018x?}");
+}
+
+/// The arguments of an encoder of P and B pictures.
+fn inter(w: u32, h: u32, depth: u8, speed: Speed) -> NewArgs {
+    let mut a = base();
+    (a.w, a.h, a.depth) = (w, h, depth);
+    a.opts.speed = speed;
+    a.opts.intra_only = false;
+    a
+}
+
+/// Picture `n` of a sequence of the pattern `p` that is half still and half moving.
+fn quarters(p: &str, w: usize, h: usize, depth: u8, n: usize) -> Pic {
+    let planes = synth::quarters(p, w, h, n);
+    let f = |c: usize, x: usize, y: usize| {
+        let (pw, _) = plane_size(c, w, h);
+        planes[c][y * pw + x] << (depth - 8)
+    };
+    make(w, h, depth, f)
+}
+
+/// Encodes `pics`, 40 ticks apart from tag 100 on, with an IDR picture forced at each index of
+/// `forced`.
+fn debug_inter(enc: &mut Encoder, pics: &[Pic], forced: &[usize]) -> Out {
+    let images: Vec<Image> = pics.iter().map(Pic::image).collect();
+    let mut frames = Vec::new();
+    for (n, image) in images.iter().enumerate() {
+        frames.push(FrameIn {
+            image,
+            tag: 100 + 40 * n as u64,
+            force_idr: forced.contains(&n),
+            sei: &[],
+            rpu: None,
+        });
+    }
+    let cancel = AtomicBool::new(false);
+    hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap()
+}
+
+/// Both container forms of the stream `out` decode to the encoder's own pictures in presentation
+/// order. The units have the NAL unit types and flags of their pictures and the decode times of a
+/// delay of 80 ticks, none after its tag, and at most two pictures are coded before an earlier one.
+fn check_inter(enc: &Encoder, out: &[(AccessUnit, Vec<Samples>)], what: &str) {
+    let (limits, opts) = (Limits::default(), Options::default());
+    let cancel = AtomicBool::new(false);
+    let mut joined = Vec::new();
+    let mut samples = Vec::new();
+    for (unit, _) in out {
+        joined.extend_from_slice(&unit.data);
+        samples.push(unit.data.as_slice());
+    }
+    let mut shown: Vec<_> = out.iter().collect();
+    shown.sort_by_key(|(unit, _)| unit.tag);
+    let by_hvcc = hevc::decode_hvcc(enc.hvcc(), &joined, &opts, &limits, &cancel);
+    let stream = annex_b(enc.hvcc(), &samples);
+    let by_annex_b = hevc::decode(&stream, &opts, &limits, &cancel);
+    for decoded in [by_hvcc.unwrap(), by_annex_b.unwrap()] {
+        assert_eq!(decoded.len(), out.len(), "{what}");
+        for (p, (unit, recon)) in decoded.iter().zip(&shown) {
+            let got: Vec<&Samples> = p.planes.iter().map(|pl| &pl.samples).collect();
+            let want: Vec<&Samples> = recon.iter().collect();
+            assert!(got == want, "{what}: tag {}", unit.tag);
+        }
+    }
+
+    for (i, (unit, _)) in out.iter().enumerate() {
+        let what = format!("{what}: tag {}", unit.tag);
+        let kind: u8 = match (unit.idr, unit.referenced) {
+            (true, _) => 20,
+            (false, true) => 1,
+            (false, false) => 0,
+        };
+        assert_eq!(kinds(&unit.data), [kind], "{what}");
+        assert_eq!(unit.intra, unit.idr, "{what}");
+        assert_eq!(unit.decode_time, shown[i].0.tag as i64 - 80, "{what}");
+        assert!(unit.decode_time <= unit.tag as i64, "{what}");
+        let before = out[..i].iter().filter(|(u, _)| u.tag > unit.tag).count();
+        assert!(before <= 2, "{what}: {before}");
+        if unit.idr {
+            // Closed groups: nothing is coded on the other side of an IDR picture.
+            assert_eq!(before, 0, "{what}");
+            let after = &out[i + 1..];
+            assert!(after.iter().all(|(u, _)| u.tag > unit.tag), "{what}");
+        }
+    }
+}
+
+/// The IDR pictures forced in 17 pictures so that the groups between the IDR pictures have 4, 4,
+/// then 2, then 3 and then 1 pictures.
+const FORCED: [usize; 2] = [11, 15];
+
+#[test]
+fn round_trip_inter() {
+    for (w, h) in [(8, 8), (62, 66), (64, 64), (130, 70)] {
+        for depth in [8u8, 10] {
+            let pic = |n| quarters("noise", w, h, depth, n);
+            let pics: Vec<Pic> = (0..17).map(pic).collect();
+            for speed in SPEEDS {
+                let what = format!("{w}x{h} {depth} bit {speed:?}");
+                let args = inter(w as u32, h as u32, depth, speed);
+                let mut enc = args.build(&Limits::default()).unwrap();
+                let out = debug_inter(&mut enc, &pics, &FORCED);
+                assert_eq!(out.len(), 17, "{what}");
+                check_inter(&enc, &out, &what);
+            }
+        }
+    }
+}
+
+#[test]
+fn threads_same_bytes_inter() {
+    // Large enough that the filters use every thread.
+    let pic = |n| quarters("mix", 512, 512, 8, n);
+    let pics: Vec<Pic> = (0..6).map(pic).collect();
+    let mut first: Option<Out> = None;
+    for max_threads in [1, 4] {
+        let limits = Limits {
+            max_threads,
+            ..Limits::default()
+        };
+        let args = inter(512, 512, 8, Speed::Fast);
+        let mut enc = args.build(&limits).unwrap();
+        let out = debug_inter(&mut enc, &pics, &[]);
+        check_inter(&enc, &out, "512x512");
+        let want = first.get_or_insert_with(|| out.clone());
+        assert!(out == *want, "t{max_threads}");
+    }
+}
+
+#[test]
+fn forced_idr_at_every_position() {
+    let pic = |n| quarters("noise", 64, 64, 8, n);
+    let pics: Vec<Pic> = (0..9).map(pic).collect();
+    for at in 0..9 {
+        let args = inter(64, 64, 8, Speed::Fast);
+        let mut enc = args.build(&Limits::default()).unwrap();
+        let out = debug_inter(&mut enc, &pics, &[at]);
+        check_inter(&enc, &out, &format!("forced at {at}"));
+        let idrs = out.iter().filter(|(u, _)| u.idr);
+        let tags: Vec<u64> = idrs.map(|(u, _)| u.tag).collect();
+        let mut want = vec![100, 100 + 40 * at as u64];
+        want.dedup();
+        assert_eq!(tags, want, "forced at {at}");
+    }
+}
+
+#[test]
+fn decode_order_and_tags() {
+    let cancel = AtomicBool::new(false);
+    // Uneven gaps, and the smallest delay by the formula of docs/encoder.md section 3.
+    let tags = [0u64, 40, 100, 145, 230, 270, 390, 431, 480];
+    let gap = |i: usize| tags[i] - tags[i.saturating_sub(2)];
+    let delay = (0..tags.len()).map(gap).max().unwrap();
+    assert_eq!(delay, 161);
+    let frame = |n: usize| Input::new(quarters("noise", 64, 64, 8, n), tags[n]);
+    let build = |decode_delay| {
+        let mut args = inter(64, 64, 8, Speed::Fast);
+        args.timing.decode_delay = decode_delay;
+        args.build(&Limits::default()).unwrap()
+    };
+    let mut enc = build(delay);
+    let mut units = Vec::new();
+    for n in 0..tags.len() {
+        frame(n).push(&mut enc, &cancel).unwrap();
+        let before = units.len();
+        units.extend(std::iter::from_fn(|| enc.pull()));
+        let want = [1, 0, 0, 0, 4, 0, 0, 0, 4][n];
+        assert_eq!(units.len() - before, want, "frame {n}");
+    }
+    let order: Vec<u64> = units.iter().map(|u| u.tag).collect();
+    assert_eq!(order, [0, 4, 2, 1, 3, 8, 6, 5, 7].map(|n: usize| tags[n]));
+    for (unit, tag) in units.iter().zip(tags) {
+        assert_eq!(unit.decode_time, tag as i64 - 161);
+        assert!(unit.decode_time <= unit.tag as i64, "tag {}", unit.tag);
+    }
+
+    // One tick less: the frame whose decode time would be after an earlier tag is refused, with no
+    // allocation and no change. A tag one tick earlier is accepted.
+    let (mut enc, mut want) = (build(160), build(160));
+    for n in 0..7 {
+        frame(n).push(&mut enc, &cancel).unwrap();
+        frame(n).push(&mut want, &cancel).unwrap();
+    }
+    let mut next = frame(7);
+    let (r, stats) = measure(|| next.push(&mut enc, &cancel));
+    assert_eq!(r, Err(Error::InvalidInput("decode delay")));
+    assert_eq!(stats.count, 0);
+    next.tag = 430;
+    for enc in [&mut enc, &mut want] {
+        next.push(enc, &cancel).unwrap();
+        enc.flush(&cancel).unwrap();
+    }
+    for n in 0..8 {
+        let unit = enc.pull();
+        assert!(unit.is_some(), "unit {n}");
+        assert_eq!(unit, want.pull(), "unit {n}");
+    }
+    assert!(enc.pull().is_none());
+}
+
+#[test]
+fn first_unit_does_not_depend_on_intra_only() {
+    let cancel = AtomicBool::new(false);
+    let first = |intra_only| {
+        let mut args = inter(130, 70, 8, Speed::Default);
+        args.opts.intra_only = intra_only;
+        let mut enc = args.build(&Limits::default()).unwrap();
+        let input = Input::new(noise(1, 130, 70, 8), 100);
+        input.push(&mut enc, &cancel).unwrap();
+        enc.pull().unwrap()
+    };
+    assert_eq!(first(true), first(false));
+}
+
+/// FNV-1a over the `hvcC` and every access unit of 17 pictures with P and B pictures, at two sizes
+/// and at every speed.
+fn inter_hash(depth: u8) -> u64 {
+    let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for &b in bytes {
+            acc = (acc ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for (w, h) in [(130, 70), (202, 118)] {
+        let pic = |n| quarters("mix", w, h, depth, n);
+        let pics: Vec<Pic> = (0..17).map(pic).collect();
+        for speed in SPEEDS {
+            let args = inter(w as u32, h as u32, depth, speed);
+            let mut enc = args.build(&Limits::default()).unwrap();
+            eat(enc.hvcc());
+            for (unit, _) in debug_inter(&mut enc, &pics, &FORCED) {
+                eat(&unit.data);
+                eat(&unit.tag.to_le_bytes());
+                eat(&unit.decode_time.to_le_bytes());
+            }
+        }
+    }
+    acc
+}
+
+/// The bytes of a stream with P and B pictures, on every architecture and SIMD tier, at 8 and at
+/// 10 bit.
+const INTER_HASH: u64 = 0x27cc_2dc9_150c_5f65;
+const INTER_HASH_10: u64 = 0x8c0d_e6e0_ccba_644d;
+
+#[test]
+fn same_inter_bytes_on_every_architecture() {
+    // Both are printed when one is wrong.
+    let got = [8, 10].map(inter_hash);
+    let want = [INTER_HASH, INTER_HASH_10];
+    assert_eq!(got, want, "8 and 10 bit inter hash {got:#018x?}");
 }
 
 /// Lambda of the rate-distortion cost in Q8 at qP 26.

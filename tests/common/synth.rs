@@ -38,7 +38,6 @@ pub fn picture(p: &str, w: usize, h: usize, k: usize) -> [Vec<u16>; 3] {
 /// Picture `n` of a sequence that is half still: each plane is cut at half its width and half its
 /// height; the top left and bottom right parts are those of `picture` `n / 2`, the other two those
 /// of `picture` 0.
-#[allow(dead_code)] // Not every includer uses it.
 pub fn quarters(p: &str, w: usize, h: usize, n: usize) -> [Vec<u16>; 3] {
     let mut out = picture(p, w, h, 0);
     for (c, (plane, moving)) in out.iter_mut().zip(picture(p, w, h, n / 2)).enumerate() {

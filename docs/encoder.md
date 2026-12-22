@@ -1,6 +1,7 @@
 # Encoder design and plan
 
-Status: E4 is in: the API of section 3, the first IDR and the levels. This file is the design
+Status: E10 is in: intra pictures, and P and B pictures with skipped and intra CUs behind
+`EncodeOptions { intra_only: false, .. }` (the default is `true` until E14). This file is the design
 note (sections 1 to 11) and the implementation plan (section 12) of an HEVC encoder in this crate;
 each plan task is one PR.
 
@@ -88,7 +89,7 @@ pub const MAX_NUM_REORDER_PICS: u32 = 2;   // sps_max_num_reorder_pics of every 
 pub struct EncodeOptions {
     pub quality: u8,                       // 0..=100, default 85 (default QP set in E9)
     pub speed: Speed,
-    pub intra_only: bool,                  // every picture an IDR (default true; false: InvalidInput until E10)
+    pub intra_only: bool,                  // every picture an IDR (default true until E14); false: P and B too
     pub max_level_idc: u8,                 // highest level the caller accepts (default 153 = 5.1)
 }
 pub struct Sei<'a> { pub payload_type: u32, pub payload: &'a [u8] }   // prefix SEI, as given
@@ -129,15 +130,20 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   `MAX_NUM_REORDER_PICS` (L), so `decode_delay = max_i (q[i] - q[max(0, i - L)])` makes every
   decode time at most its tag. A caller that knows all tags in advance (a timestamp pass) computes
   this value before the first frame and writes the edit-list shift from it; a constant frame rate
-  gives `L` frame durations. The encoder checks `decode_time <= tag` for every unit and returns
-  `InvalidInput` if a later gap breaks it. The CPB and access-unit size checks of section 7 use
-  the same decode times. Decode times strictly increase because the tags do. A tag above
-  `i64::MAX`, or a decode time outside `i64`, is `InvalidInput` (checked arithmetic).
+  gives `L` frame durations. With `intra_only` nothing is reordered and 0 is enough. The encoder
+  checks `decode_time <= tag` for every unit before the push that completes it changes anything:
+  a frame of a mini-GOP whose tag is more than `decode_delay` above the tag two frames before it
+  (the second frame: one before it) is `InvalidInput`. The CPB and access-unit size checks of
+  section 7 use the same decode times. Decode times strictly increase because the tags do. A tag
+  above `i64::MAX`, or a decode time outside `i64`, is `InvalidInput` (checked arithmetic).
 - `force_idr` closes the open mini-GOP: every frame pushed before it is coded before it
   (section 6). A caller forces an IDR at each fragment start and where a persisting SEI message
   changes. `flush` also closes it: the first picture pushed after a `flush` is an IDR, as if
   `force_idr` were set, so nothing after a flush refers to a picture before it; the tag order goes
-  on across a flush.
+  on across a flush. With `intra_only`, `force_idr` has no effect.
+- Without `intra_only` the first frame of a sequence gives its unit at once; then three pushes give
+  none and the fourth gives 4. A push or flush that fails or is cancelled changes nothing, also
+  after it has coded some of its pictures, and may be repeated with the same result.
 - `Sei` items are written as prefix SEI NAL units (type 39) before the slices of that access unit,
   one message per item, in the given order. Allowed payload types: 5 (user data unregistered),
   136 (time code), 137 (mastering display colour volume), 144 (content light level), 147
@@ -148,11 +154,10 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   a pass-in of Dolby Vision RPUs as NAL type 62, emulation prevention applied).
 - Errors: the decoder's `Error`, plus three variants: `InvalidInput(&'static str)` (sizes, bit
   depth, a sample above `(1 << bit_depth) - 1`, a short plane, a stride below width, quality above
-  100, `intra_only` false before E10, a tag order, gap or decode delay as above, a timescale or
-  `min_gap` of 0, `matrix_coeffs`
-  0 (it needs 4:4:4), a chroma location above 5, an image whose size or bit depth differs from
-  `new`, a disallowed SEI type or an SEI payload of the wrong size, SEI bytes above
-  `max_metadata`, an `rpu` before its task), `LevelLimit` (no level up to
+  100, a tag order, gap or decode delay as above, more than 2^31 pictures without an IDR, a
+  timescale or `min_gap` of 0, `matrix_coeffs` 0 (it needs 4:4:4), a chroma location above 5, an
+  image whose size or bit depth differs from `new`, a disallowed SEI type or an SEI payload of the
+  wrong size, SEI bytes above `max_metadata`, an `rpu` before its task), `LevelLimit` (no level up to
   `max_level_idc` fits), `RateCap` (a picture breaks the level's CPB or access-unit limit at QP
   51; the variant exists from E4 and E12 returns it). `Error` is `#[non_exhaustive]`, so callers
   that match it do not break.
@@ -165,7 +170,8 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
   plus `size_of::<Sei>()` per item); above it is `InvalidInput`, never a silent drop, so no HDR
   message is lost.
 - A test-only entry point `hevc::fuzzing::encode_debug` (feature `fuzzing`) also returns the
-  encoder's reconstruction of every picture, for the round-trip tests and the oracle job.
+  encoder's reconstruction of every picture, in decode order, for the round-trip tests and the
+  oracle job.
 
 ## 4. Encoder structure
 
@@ -313,7 +319,8 @@ parity jobs prove it).
   picture (the first after an IDR, short mini-GOPs) codes its own set in the slice header
   (`short_term_ref_pic_set_sps_flag` 0), and `num_ref_idx_active_override_flag` sets the list
   sizes per slice. H.265 8.3.2 allows no missing entry in `RefPicSetStCurrBefore` or
-  `StCurrAfter`; a test checks every RPS the encoder writes against the DPB it holds.
+  `StCurrAfter`; the encoder marks its DPB and builds the lists with the decoder's code, so a set
+  that names a missing picture is an error, and a test walks every shape of mini-GOP.
 - **QP.** IDR and P: the base QP. B used as a reference: base + 1. Unreferenced B: base + 2.
   Tuned in E14 against the inter quality gate.
 
@@ -413,13 +420,17 @@ and by browsers. These hold from task E4 and are tested in this crate:
   CTU fractions (sizes that are not multiples of 64 or of 8 before padding), 1 and several threads.
 - **Same bytes.** A hash of the output for fixed inputs, equal for every `max_threads` and both
   SIMD tiers, on x86_64 and aarch64: one constant per bit depth (8 and 10) in `tests/encode.rs`,
-  which the x86_64 and the aarch64 jobs both compare with (from E4; 10 bit from E8).
+  which the x86_64 and the aarch64 jobs both compare with (from E4; 10 bit from E8), and two more
+  for streams with P and B pictures (from E10).
 - **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
   15 synthetic inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
-  pictures each, QP 26) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams.
+  pictures each, QP 26) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
+  and from E10 60 streams with P and B pictures: the five patterns, half still and half moving, at
+  64x64 and 202x118, 17 pictures each (IDR pictures forced so that mini-GOPs of 4, 2, 3 and 1
+  pictures occur).
   `tests/parity/enc-oracle.sh` decodes each with dec265 and ffmpeg (raw yuv420p or yuv420p10le,
-  conformance window) and compares the output byte for byte. Fewer than 90 streams fails
+  conformance window) and compares the output byte for byte. Fewer than 150 streams fails
   the job. From E11, stress streams: MVs at and past the picture edges
   (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
 - **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
@@ -1080,17 +1091,20 @@ Global rules for every task:
 
 - `gop.rs`: mini-GOP of section 6, `force_idr`, RPS in the SPS, POC, reference lists through the
   decoder's `refs.rs`, slice header inter fields, `TRAIL_R` / `TRAIL_N`, the DPB. CUs in P and B
-  pictures: intra or merge (candidate 0 only) for now; `intra_only: false` is accepted (the refusal
-  of E4 goes) and becomes the default. The first picture after a `flush` is an IDR:
-  `idr_after_flush` then pushes a picture that would otherwise not be one.
+  pictures: intra or skipped (2Nx2N, merge candidate 0, no residual) for now. MaxNumMergeCand is 1
+  and `slice_temporal_mvp_enabled_flag` 0, so all motion is zero with the first picture of each
+  list. `intra_only: false` is accepted (the refusal of E4 goes); the default stays `true` until
+  E14, because inter pictures have no gain on moving content before E11 and no cap before E12.
+- `api.rs`: up to 3 frames wait as copies; the push or flush that completes a mini-GOP codes all
+  of it or restores the frames, the DPB and the queue.
 - Tests: round trips with forced IDRs at every mini-GOP position; reorder never above 2; decode
-  order and tags as section 3.
+  order and tags as section 3; an error after each picture of a push or flush changes nothing.
 
 ### E11 Inter search
 
-- `inter.rs`: merge and skip RD over all candidates (the decoder's `mv.rs` derivation), AMVP and
-  the motion search of section 5, 2NxN and Nx2N, inter TU tree, TMVP; the stress streams of
-  section 9 in the oracle job.
+- `inter.rs`: merge and skip RD over all candidates (the decoder's `mv.rs` derivation), merge
+  with a residual, AMVP and the motion search of section 5, 2NxN and Nx2N, inter TU tree, TMVP;
+  the stress streams of section 9 in the oracle job.
 
 ### E12 The cap
 
@@ -1112,7 +1126,8 @@ Global rules for every task:
 ### E14 Inter quality and speed
 
 - The inter quality job of section 10; B-picture QP offsets tuned; the 1080p30 bench in
-  `enc-bench.yml` with the section 11 numbers in the PR.
+  `enc-bench.yml` with the section 11 numbers in the PR. Last, in its own PR: `intra_only: false`
+  becomes the default.
 
 ### E15 Fuzz and docs
 

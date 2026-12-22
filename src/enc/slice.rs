@@ -10,7 +10,6 @@ use crate::ps::StRps;
 
 /// slice_type (7.4.7.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code, reason = "only the tests construct P and B")]
 pub(crate) enum SliceType {
     B = 0,
     P = 1,
@@ -19,7 +18,6 @@ pub(crate) enum SliceType {
 
 /// The short-term reference picture set of a slice that is not IDR (7.3.6.1).
 #[derive(Debug, Clone, Copy)]
-#[allow(dead_code, reason = "only the tests construct a set")]
 pub(crate) enum SliceRps<'a> {
     /// short_term_ref_pic_set_idx: the set of that index in `PsConfig::rps_sets`.
     Sps(usize),

@@ -1,13 +1,15 @@
 //! `encx oracle <out-dir>` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
 //! with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
 //! synthetic input at every speed, and `<pattern>-<speed>-10b-<w>x<h>` for the same inputs at 10
-//! bit (`.yuv` in yuv420p10le). `encx bench [--threads N] [--pictures N] [--speed S] [--yuv F]
-//! [--qp Q] [--depth D]` encodes N (default 8) synthetic 1920x1080 pictures at speed S (`slow`,
-//! `default` or `fast`; default `default`) and QP Q (0 to 51; default 26) and prints `<seconds per
-//! picture> <bytes>`. With `--yuv F` the pictures are the 8-bit 4:2:0 1920x1080 frames of the raw
-//! file F, repeated cyclically to N. With `--depth 10` (default 8) the 8-bit pictures are expanded
-//! to 10 bit and encoded as Main 10. `encx rd` (same options) encodes picture 0 once, not timed,
-//! and prints `<bytes> <psnr_y> <psnr_yuv> <j>` of its reconstruction (PSNR 10 log10(peak^2 / MSE)
+//! bit (`.yuv` in yuv420p10le); and at the two small sizes `<pattern>-inter-<speed>-...`, streams
+//! of 17 pictures with P and B pictures. `encx bench [--threads N] [--pictures N] [--speed S]
+//! [--yuv F] [--qp Q] [--depth D]` encodes N (default 8) synthetic 1920x1080 pictures at speed S
+//! (`slow`, `default` or `fast`; default `default`) and QP Q (0 to 51; default 26) and prints
+//! `<seconds per picture> <bytes>`. With `--yuv F` the pictures are the 8-bit 4:2:0 1920x1080
+//! frames of the raw file F, repeated cyclically to N. With `--depth 10` (default 8) the 8-bit
+//! pictures are expanded to 10 bit and encoded as Main 10. All its pictures are IDR pictures.
+//! `encx rd` (same options) encodes picture 0 once, not timed, and prints `<bytes> <psnr_y>
+//! <psnr_yuv> <j>` of its reconstruction (PSNR 10 log10(peak^2 / MSE)
 //! per plane with peak 255 or 1023, 99.9999 for MSE 0; psnr_yuv weighs Y, Cb and Cr 6:1:1). J is
 //! the RD cost in integers, (SSE_Y + SSE_Cb + SSE_Cr) * 256 + lambda_q8 * 8 * bytes with lambda_q8
 //! = round(256 * 0.57 * 2^((Q - 12) / 3)), 3706 at QP 26, and 16 times that at 10 bit. With the
@@ -33,7 +35,12 @@ const SPEEDS: [(Speed, &str); 3] = [
 
 #[path = "../tests/common/synth.rs"]
 mod synth;
-use synth::{PATTERNS, picture};
+use synth::{PATTERNS, picture, quarters};
+
+/// Pictures of an inter stream, and those where an IDR picture is forced: the groups between the
+/// IDR pictures are 4, 4, then 2, then 3 and then 1 pictures long.
+const INTER_PICTURES: usize = 17;
+const FORCED: [usize; 2] = [11, 15];
 
 /// The 8-bit picture `planes` at `depth` (8 or 10) bits: 0 stays 0 and 255 becomes 1023. Here and
 /// not in `synth`, since an A/B base builds this file with its own `synth`.
@@ -80,6 +87,7 @@ fn encoder(
     threads: Option<usize>,
     speed: Speed,
     quality: Option<u8>,
+    intra_only: bool,
 ) -> Result<Encoder, hevc::Error> {
     let color = ColorInfo {
         colour_primaries: 1,
@@ -91,7 +99,7 @@ fn encoder(
     let timing = VideoTiming {
         timescale: 25,
         min_gap: Some(1),
-        decode_delay: 0,
+        decode_delay: if intra_only { 0 } else { 2 },
     };
     let mut limits = Limits::default();
     if let Some(n) = threads {
@@ -99,7 +107,7 @@ fn encoder(
     }
     let mut opts = EncodeOptions {
         speed,
-        intra_only: true,
+        intra_only,
         ..EncodeOptions::default()
     };
     if let Some(q) = quality {
@@ -144,34 +152,58 @@ fn annex_b(hvcc: &[u8], samples: &[&[u8]]) -> Vec<u8> {
 }
 
 fn oracle(dir: &str) {
-    let cancel = AtomicBool::new(false);
     let sizes = [8u8, 10].into_iter().flat_map(|d| SIZES.map(|s| (d, s)));
     for (depth, (w, h)) in sizes {
         let cases = PATTERNS.into_iter().flat_map(|p| SPEEDS.map(|s| (p, s)));
         for (p, (speed, name)) in cases {
+            let tag = if depth == 8 { "" } else { "10b-" };
+            let file = format!("{name}-{tag}{w}x{h}");
             let pics: Vec<_> = (0..3).map(|k| deep(picture(p, w, h, k), depth)).collect();
-            let images: Vec<_> = pics.iter().map(|q| image(q, w, h, depth)).collect();
-            let mut frames = Vec::new();
-            for (k, img) in images.iter().enumerate() {
-                frames.push(frame(img, k as u64));
+            let enc = encoder(w, h, depth, None, speed, None, true).unwrap();
+            stream(format!("{dir}/{p}-{file}"), enc, &pics, (w, h), depth);
+            if w < 1920 {
+                let pics: Vec<_> = (0..INTER_PICTURES)
+                    .map(|n| deep(quarters(p, w, h, n), depth))
+                    .collect();
+                let enc = encoder(w, h, depth, None, speed, None, false).unwrap();
+                let base = format!("{dir}/{p}-inter-{file}");
+                stream(base, enc, &pics, (w, h), depth);
             }
-            let mut enc = encoder(w, h, depth, None, speed, None).unwrap();
-            let out = encode_debug(&mut enc, &frames, &cancel).unwrap();
-            let units: Vec<&[u8]> = out.iter().map(|(u, _)| &u.data[..]).collect();
-            // One byte per sample at 8 bit, two (little endian) at 10.
-            let (size, tag) = if depth == 8 { (1, "") } else { (2, "10b-") };
-            let mut yuv = Vec::new();
-            for (_, planes) in &out {
-                for s in planes.iter().flat_map(wide) {
-                    yuv.extend_from_slice(&s.to_le_bytes()[..size]);
-                }
-            }
-            let base = format!("{dir}/{p}-{name}-{tag}{w}x{h}");
-            let (bin, raw) = (format!("{base}.265"), format!("{base}.yuv"));
-            std::fs::write(bin, annex_b(enc.hvcc(), &units)).unwrap();
-            std::fs::write(raw, yuv).unwrap();
         }
     }
+}
+
+/// Writes the stream of `pics` to `<base>.265` and the encoder's pictures, in presentation order,
+/// to `<base>.yuv`. An IDR picture is forced at each index of `FORCED` (it has no effect on the
+/// intra streams).
+fn stream(
+    base: String,
+    mut enc: Encoder,
+    pics: &[[Vec<u16>; 3]],
+    (w, h): (usize, usize),
+    depth: u8,
+) {
+    let images: Vec<_> = pics.iter().map(|q| image(q, w, h, depth)).collect();
+    let mut frames = Vec::new();
+    for (k, img) in images.iter().enumerate() {
+        frames.push(FrameIn {
+            force_idr: FORCED.contains(&k),
+            ..frame(img, k as u64)
+        });
+    }
+    let mut out = encode_debug(&mut enc, &frames, &AtomicBool::new(false)).unwrap();
+    let units: Vec<&[u8]> = out.iter().map(|(u, _)| &u.data[..]).collect();
+    std::fs::write(format!("{base}.265"), annex_b(enc.hvcc(), &units)).unwrap();
+    out.sort_by_key(|(u, _)| u.tag);
+    // One byte per sample at 8 bit, two (little endian) at 10.
+    let size = if depth == 8 { 1 } else { 2 };
+    let mut yuv = Vec::new();
+    for (_, planes) in &out {
+        for s in planes.iter().flat_map(wide) {
+            yuv.extend_from_slice(&s.to_le_bytes()[..size]);
+        }
+    }
+    std::fs::write(format!("{base}.yuv"), yuv).unwrap();
 }
 
 /// The options of `bench` and `rd`: threads, pictures, speed, raw file, QP and bit depth.
@@ -227,7 +259,7 @@ fn bench(args: impl Iterator<Item = String>) {
     let (w, h) = (1920, 1080);
     let pics = pictures(yuv.as_deref(), n, depth);
     let images: Vec<_> = pics.iter().map(|q| image(q, w, h, depth)).collect();
-    let mut enc = encoder(w, h, depth, threads, speed, None).unwrap();
+    let mut enc = encoder(w, h, depth, threads, speed, None, true).unwrap();
     set_qp(&mut enc, qp).unwrap();
     let cancel = AtomicBool::new(false);
     let mut bytes = 0;
@@ -247,7 +279,7 @@ fn rd(args: impl Iterator<Item = String>) {
     let (w, h) = (1920, 1080);
     let pics = pictures(yuv.as_deref(), 1, depth);
     let img = image(&pics[0], w, h, depth);
-    let mut enc = encoder(w, h, depth, threads, speed, None).unwrap();
+    let mut enc = encoder(w, h, depth, threads, speed, None, true).unwrap();
     set_qp(&mut enc, qp).unwrap();
     let cancel = AtomicBool::new(false);
     let out = encode_debug(&mut enc, &[frame(&img, 0)], &cancel).unwrap();
@@ -304,7 +336,7 @@ fn encode(args: impl Iterator<Item = String>) {
     let (cb, cr) = c.split_at(w * h / 4);
     let planes = [y, cb, cr].map(<[u16]>::to_vec);
     let img = image(&planes, w, h, depth);
-    let mut enc = encoder(w, h, depth, Some(1), Speed::Default, quality).unwrap();
+    let mut enc = encoder(w, h, depth, Some(1), Speed::Default, quality, true).unwrap();
     let cancel = AtomicBool::new(false);
     enc.push(&frame(&img, 0), &cancel).unwrap();
     let unit = enc.pull().unwrap();

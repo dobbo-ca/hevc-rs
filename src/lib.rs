@@ -1,5 +1,5 @@
-//! HEVC (ITU-T H.265) decoding of I, P and B pictures, bit-exact, and encoding of IDR pictures,
-//! under strict resource limits.
+//! HEVC (ITU-T H.265) decoding of I, P and B pictures, bit-exact, and encoding of IDR pictures
+//! (P and B pictures on request), under strict resource limits.
 //!
 //! The crate decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12
 //! bits) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record. A P or B
@@ -84,13 +84,18 @@
 //! # Encoding
 //!
 //! [`Encoder`] takes frames in presentation order and gives access units (MP4 samples) in decode
-//! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). Every push codes one IDR
-//! picture, of the size and bit depth that were asked for, with the colour values and SEI
-//! messages that were given. The image is coded with DC prediction and a quantized residual at a
-//! QP that follows `quality`; the picture is checked in full. The encoder shares the decoder's
-//! `Limits`: `max_alloc` is its peak over its whole life, the access units not pulled yet
-//! included, and a frame over `max_metadata` is [`Error::InvalidInput`]. `force_idr` has no
-//! effect yet; `intra_only` false is [`Error::InvalidInput`] in this version.
+//! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). The pictures have the size and
+//! bit depth that were asked for, with the colour values and SEI messages that were given; the
+//! picture QP follows `quality`, and each picture is checked in full. By default
+//! ([`EncodeOptions::intra_only`]) every push codes one IDR picture and `force_idr` has no effect.
+//! With `intra_only: false` up to 3 frames wait and are coded as P and B pictures: a push gives
+//! no access unit or several, in decode order, [`FrameIn::force_idr`] starts a new sequence,
+//! [`Encoder::flush`] codes the last frames, and [`VideoTiming::decode_delay`] must cover two
+//! frames ([`MAX_NUM_REORDER_PICS`]). In this version P and B pictures have no motion search and
+//! no inter residual: they save bytes only where the content does not move. The encoder shares
+//! the decoder's `Limits`: `max_alloc` is its peak over its whole life, with the frames that wait,
+//! the reference pictures and the access units not pulled yet, and a frame over `max_metadata` is
+//! [`Error::InvalidInput`].
 //!
 //! ```
 //! use hevc::{ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, Options};

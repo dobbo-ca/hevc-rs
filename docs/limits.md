@@ -123,22 +123,35 @@ and `choose_level`, after the size itself is checked (even, 8 to 8192, else `Inv
 Nothing is allocated before these checks and the ones of `push` (`InvalidInput`, `Cancelled`)
 have passed.
 
+A `push` with `EncodeOptions::intra_only` codes one picture. Without it a `push` codes none (the
+frame waits) or up to 4, one after the other, and `flush` up to 3; "coding" in the table is the
+`push` or `flush` that codes the picture.
+
 | Buffer | Booked | Released |
 |---|---|---|
-| parameter sets, `hvcC`, small state | the small reserve of 64 KiB, by `Encoder::new` | never |
+| parameter sets, `hvcC`, small state (the records of the frames that wait and of the reference pictures too) | the small reserve of 64 KiB, by `Encoder::new` | never |
 | the tables of the active parameter sets | `Encoder::new` | never |
-| the picture being coded | `push` | the end of the `push` |
-| the slice data (the length of the bin tape, 64 bytes per CTB and 64 bytes), NAL unit and SEI scratch | `push` | the end of the `push` |
-| the search scratch (CTU record, kept candidates; 61,056 bytes on 64-bit targets) | `push` | the end of the first pass of the `push` |
-| the bin tape (its capacity: before each CTU, room for the 77,462 bytes that a CTB can take) | `push` | when the slice data is written |
-| the copy of one deblocked plane that SAO reads, for each component that uses it | `push` | when the plane is filtered |
-| the data of a coded access unit | `push` | `pull` |
-| the queue of access units (its capacity) | `push` | the `pull` that empties the queue |
+| the copy of a frame that waits, at most 3: its planes, its SEI payloads and 16 bytes per SEI message | `push` | the end of the `push` or `flush` that codes it |
+| the list of the SEI messages of such a frame, `size_of::<Sei>()` each | coding | the end of the picture |
+| the picture being coded; for a P or B picture also its motion (11 bytes per 4x4 luma cell) | coding | the end of the picture, but the planes of a reference picture stay |
+| the planes of a reference picture | with the picture | when no later picture can refer to it, but not before the end of the `push` or `flush` that finds this |
+| the slice data (the length of the bin tape, 64 bytes per CTB and 64 bytes), NAL unit and SEI scratch | coding | the end of the picture |
+| the search scratch (CTU record, kept candidates; 61,056 bytes on 64-bit targets; 12,288 more for a P or B picture) | coding | the end of the first pass of the picture |
+| the bin tape (its capacity: before each CTU, room for the 77,462 bytes that a CTB can take) | coding | when the slice data is written |
+| the copy of one deblocked plane that SAO reads, for each component that uses it | coding | when the plane is filtered |
+| the data of a coded access unit | coding | `pull` |
+| the queue of access units (its capacity) | coding | the `pull` that empties the queue |
+
+With P and B pictures at most 2 reference pictures stay between two calls. At the peak there are 3
+frames that wait and 5 pictures (4 references and the one being coded): at 1920x1080 about 52 MB,
+beside the tape and the access units, against about 7 MB with `intra_only`.
 
 A `max_alloc` below the small reserve is `AllocLimit` from `Encoder::new`; one below the tables
 or a picture is `AllocLimit` from `new` or from the push. A caller that never pulls gets
-`Error::AllocLimit`. A failed `push` changes nothing a caller can see: no access unit is queued
-and the same tag may be pushed again.
+`Error::AllocLimit`. A failed `push` or `flush` changes nothing a caller can see, also when it has
+coded some of its pictures: no access unit is queued, the same frames wait, and the call may be
+repeated with the same tag. One booking can stay: the capacity that the queue has gained, when
+older access units are still in it.
 
 `max_metadata` has two meanings. The decoder drops an SEI message that would pass it, with no
 error. The encoder counts the payload bytes plus `size_of::<Sei>()` of each SEI message of a

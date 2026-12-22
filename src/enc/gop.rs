@@ -2,14 +2,15 @@
 //! picture set of each and the reference picture lists. The marking of the pictures and the lists
 //! are the decoder's own (`refs`), so every set is checked against the DPB.
 
-#![allow(dead_code, reason = "the encoder writes only IDR pictures so far")]
-
 use super::ps::LOG2_MAX_POC_LSB;
 use super::slice::SliceRps;
 use crate::error::{Error, Result};
+use crate::frame::Frame;
+use crate::ledger::Ledger;
 use crate::ps::StRps;
-use crate::refs::{DpbEntry, Marking, SliceRefs, apply_rps, ref_lists};
+use crate::refs::{DpbEntry, Marking, RefPic, SliceRefs, apply_rps, ref_lists};
 use crate::slice::Rps;
+use std::sync::Arc;
 
 /// Pictures of a reference picture set: the POC distance from the current picture, and whether
 /// the current picture uses it (false: it is only kept for a later picture).
@@ -128,6 +129,28 @@ pub(crate) fn slice_refs(set: &StRps, poc: i32, dpb: &mut Vec<DpbEntry>) -> Resu
         let slot = slot.and_then(|i| u8::try_from(i).ok());
         slot.ok_or(Error::InvalidData("reference slot"))
     })
+}
+
+/// The finished picture `frame` with POC `poc` as a short-term reference picture. The bytes booked
+/// for its planes stay booked in `ledger` until the last holder drops it, the others are released.
+pub(crate) fn reference(mut frame: Frame, poc: i32, ledger: &Arc<Ledger>) -> DpbEntry {
+    let planes = std::mem::take(&mut frame.planes);
+    let samples: usize = planes.iter().map(Vec::len).sum();
+    let n = samples.saturating_mul(size_of::<u16>());
+    let (w, h, stride) = (frame.width, frame.height, frame.stride);
+    let rest = frame.charged.saturating_sub(n);
+    drop(frame);
+    ledger.release(rest);
+    let booked = Arc::clone(ledger);
+    DpbEntry {
+        ticket: poc.unsigned_abs() as usize,
+        poc,
+        marking: Marking::ShortTerm,
+        output: false,
+        latency: 0,
+        tag: 0,
+        pic: Some(RefPic::new(planes, Vec::new(), w, h, stride, booked, n)),
+    }
 }
 
 #[cfg(test)]
