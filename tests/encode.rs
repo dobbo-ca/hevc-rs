@@ -323,12 +323,6 @@ fn lim(edit: fn(&mut Limits)) -> Limits {
     l
 }
 
-fn opts(edit: fn(&mut EncodeOptions)) -> EncodeOptions {
-    let mut o = EncodeOptions::default();
-    edit(&mut o);
-    o
-}
-
 type Out = Vec<(AccessUnit, Vec<Samples>)>;
 
 /// Encodes `pics` with the tags of `TAGS`, `first` as the SEI messages of the first frame.
