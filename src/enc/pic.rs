@@ -645,6 +645,10 @@ impl Shared {
     }
 }
 
+/// The chroma of a transform tree search that compared chroma: its weighted SSE and the rate of
+/// its transform tree syntax.
+type ChromaRd = (u64, u64);
+
 /// The DM chroma (intra_chroma_pred_mode 4) of a 16x16 or 32x32 CU at `Default` and `Fast`, as
 /// the transform tree search of its chosen luma mode left it in the frame and the record
 /// (docs/enc-chroma-reuse.md): its weighted SSE, the rate of its transform tree syntax from the
@@ -1424,7 +1428,7 @@ impl Coder<'_> {
         ctx: &mut Contexts,
         cctx: &mut Contexts,
         tried: Option<Tried>,
-    ) -> Result<(u64, u64, Option<(u64, u64)>)> {
+    ) -> Result<(u64, u64, Option<ChromaRd>)> {
         let coded = split_coded(cu.nxn, t);
         let below = t.bit() | t.below();
         let mut unsplit = None;

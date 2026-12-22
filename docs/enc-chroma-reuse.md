@@ -1,11 +1,11 @@
-# Encoder speed item 8: chroma reuse
+# Encoder speed item: chroma reuse
 
 An 8x8 CU at `Default` searches its chroma modes twice: once for the 2Nx2N CU and once for the
 NxN CU. Both searches code the same 4x4 Cb and Cr block from the same neighbours, so most of
 the second search repeats the first. A 16x16 or 32x32 CU codes its DM chroma in the luma
 transform tree search (`chroma_j`), and then `search_chroma` codes the same DM chroma on the
 same tree again. This item keeps those results instead of computing them again. The output
-bytes do not change. docs/encoder.md section 11 has the summary and the decision; section 13
+bytes do not change. docs/encoder.md section 11 has the summary and the decision; section 12
 below describes the change as built.
 
 Baseline: `main` 6d99c50 = ae1add8, enc-profile run 50892261529. That run has the reference
@@ -26,7 +26,8 @@ Sources and abbreviations:
 ## 1. Verdict
 
 **Go, for `Default` and `Fast`.** The design has two parts:
-- part (a), NxN chroma from the 2Nx2N search, runs at `Default` only (`Fast` has no NxN);
+- part (a), NxN chroma from the 2Nx2N search, runs at `Default` and `Slow` (`Fast` has no NxN;
+  the estimate below covers `Default` only);
 - part (b), DM chroma from the tree search, runs at `Default` and `Fast`.
 
 The output stays identical. The save is a share of total x86_64 instructions, net of the new
@@ -59,6 +60,9 @@ costs. It is *inferred* from the measured costs in sections 4 and 5:
   code every reused result again and compare.
 
 ## 2. What changes
+
+This section is the plan. Where the built code differs (a table local to the CU search with 10
+entries, full cbf masks in the DM result), section 12 describes what was built and why.
 
 ### 2.1 Part (a): the 8x8 CU's chroma, shared between 2Nx2N and NxN (`Default`, and `Slow`)
 
@@ -435,7 +439,7 @@ Instructions are not time.
 ## 10. Main risks
 
 - **A stale table entry used for another CU.** The table is filled and read inside one
-  `search_cu` call; as built it is a local of that call (section 13), so it cannot outlive the
+  `search_cu` call; as built it is a local of that call (section 12), so it cannot outlive the
   CU, and check (a) catches any slip.
 - **A future change that breaks an input condition.**
   - 4:4:4 or 4:2:2: the chroma of an 8x8 CU would follow the luma split.
@@ -468,16 +472,7 @@ Instructions are not time.
 - **arm64:** no instruction figures (unreliable inclusive cost and edges).
 - **The estimate rests on no local build or run.** Every number is from the files cited.
 
-## 12. Corrections after an independent verification
-
-A second review recomputed every number and found no case where a reused result differs from
-the full path. No floor, central or ceiling value moved by 0.1 point. Its corrections are folded
-in above: the memcpy and self figures of 4.2, the robustness bound of part (a) in 5.3 (P >= 987M,
-about 37-40% of the measured NxN edge, not "below a third"), the cost of an uncached 4x4 pair in
-4.3 and 5.2 (about 8,120, about 3,300 above the cached pair), and the two risks of section 10
-that the floor does not cover.
-
-## 13. As built
+## 12. As built
 
 All in `src/enc/pic.rs`; no other file of `src/` changes.
 

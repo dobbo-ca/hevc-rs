@@ -544,7 +544,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   about 8.1% and B about 5.1% at `Default`, each above the 1% bar. Time gains less than
   instructions (time save = k x instruction save, k judged at 0.3-0.8); k is not estimated
   further but measured by the A/B of change A.
-- **Pixel loops, change B (measured, not merged).** B (SIMD residual, level narrowing, level
+- **Pixel loops, change B (measured 2026-12-22, not merged).** B (SIMD residual, level narrowing, level
   copy and extent) was built after A and measured by A/B, time ratio new/old, row `all`, at 1 / 4
   threads: `Default` x86_64 0.995 / 0.997, arm64 0.991 / 0.997; `Fast` x86_64 0.988 / 0.991,
   arm64 0.991 / 0.990. At `Default` on x86_64 the photographs alone gave 0.988-0.994 and the
