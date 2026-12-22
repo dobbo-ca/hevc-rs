@@ -137,3 +137,17 @@ least 67% go. At `Fast` the same count gives no useful bound, but the number can
 block completed in the pass replaces one left out in the search. The column "TUs reconstructed" of
 `trial_counts` shows the number after the change. The time is measured by the A/B of the encoder
 bench.
+
+Measured, on the three photographs:
+
+- Reconstructions: 2,251,691 to 511,521 at `Default` (-77%), 781,891 to 479,928 at `Fast`
+  (-39%), unchanged at `Slow`.
+- Time per picture, this change against the parent, row `all`:
+
+| speed | x86_64 1t | x86_64 4t | arm64 1t | arm64 4t |
+|---|---|---|---|---|
+| Default | 0.914 | 0.911 | 0.900 | 0.900 |
+| Fast | 0.946 | 0.949 | 0.946 | 0.943 |
+
+- Bytes: equal to the search with every trial reconstructed, at both speeds on both
+  architectures; `Slow` equal to the parent.

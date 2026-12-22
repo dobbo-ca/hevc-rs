@@ -536,9 +536,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   (children 0 to 2 of a luma and of a chroma transform split, the chosen NxN PBs 0 to 2), and
   for the rest of the chosen CU in the `Winner` pass, before anything outside the CU reads it.
   The output is byte for byte that of the same search with every trial reconstructed. From the
-  trial counts of the search on the three photographs, at least 67% of the reconstructions at
-  `Default` go. Test builds track every sample whose residual is not added yet and fail where
-  one is read. Design: [enc-recon-skip.md](enc-recon-skip.md).
+  trial counts of the search on the three photographs, 77% of the reconstructions at `Default` and
+  39% at `Fast` go (time about 0.91 and 0.95 of the parent). Test builds track every sample
+  whose residual is not added yet and fail where one is read. Design:
+  [enc-recon-skip.md](enc-recon-skip.md).
 - **RDOQ pass reuse (accepted 2026-12-21).** Bit-identical output; estimated save on x86_64 at
   `Default` 1.8-3.1% (central 2.4%) on the photographs and at `Fast` 2.5-4.7% (central 3.6%);
   no effect at `Slow`, which has no such pass. Reusing the forward transform coefficients of the
@@ -951,11 +952,12 @@ Global rules for every task:
     the bound of that test (`PREV_DEFAULT_SUM`) moves to the new sum: the lever rule decides on
     BD-rate, and the J at QP 26 is a diagnostic.
     `TRIAL_DIST_COEF_DEFAULT` and `TRIAL_DIST_COEF_FAST` true: BD-rate +0.07% at `Default` and
-    -0.05% at `Fast`. The `Default` sum of the RD test rises by 0.19% (to 4,921,907,280), and
-    `PREV_DEFAULT_SUM` moves with it, for the same reason. The switches alone, with a scalar
-    `dist_coef` and every trial still reconstructed, took 3-5% more time; the kernels and the
-    trials without reconstruction change the time and not the bytes, and are measured by the
-    A/B of the change that adds them.
+    -0.05% at `Fast`, bytes -0.10% and -0.02%. The `Default` sum of the RD test rises by 0.19%
+    (to 4,921,907,280), and `PREV_DEFAULT_SUM` moves with it, for the same reason. The switches
+    alone, with a scalar `dist_coef` and every trial still reconstructed, took 3-5% more time.
+    With the kernels and the trials without reconstruction, the time against the same search
+    with the switches off is 0.914 / 0.900 at `Default` and 0.946 / 0.946 at `Fast` (x86_64 /
+    arm64, 1 thread; 4 threads within 0.005), with the same bytes as the switches alone.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` and `write.rs` of
     section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
