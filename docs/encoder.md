@@ -860,6 +860,12 @@ Global rules for every task:
       `Slow` keeps 5, `Fast` DM only.
     - `RANK_MPMS_DEFAULT`, `RANK_MPMS_FAST` (false): true costs the MPMs by SATD and mode bits
       like the other modes and keeps the best K overall, with no MPM appended.
+    - `MPM_MARGIN_Q8_DEFAULT`, `MPM_MARGIN_Q8_FAST` (None; 64 in this build): with a margin,
+      an MPM that is not among the best K is costed by SATD and mode bits like the other modes,
+      and is appended (and gets its RD trial) only if its cost is at most c + (c * margin >> 8),
+      where c is the cost of the K-th mode; 0 keeps only the MPMs no costlier than the K-th,
+      64 allows 25% more. None appends every such MPM uncosted. No effect with `RANK_MPMS_*` on;
+      `Slow` keeps None.
     - `LUMA_LIST_DEFAULT` (3), `LUMA_LIST_FAST` (1): K of the luma shortlist (`Slow` keeps 8 or
       4).
     - `RDOQ_DEFAULT`, `RDOQ_FAST` (`Winner`): `Winner` codes the chosen CU of every searched CU

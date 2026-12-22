@@ -457,15 +457,24 @@ fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
     }
 }
 
-/// K of the luma shortlist at `speed` for a PB of `log2`, and whether the MPMs compete in its
-/// ranking (`intra::luma_shortlist`, docs/encoder.md section 5): `Slow` the best 8 for an 8x8 or
-/// 4x4 PB and 4 for a larger one, `Default` 3 and `Fast` 1 (`gate`).
-fn shortlist(speed: Speed, log2: u32) -> (usize, bool) {
+/// K of the luma shortlist at `speed` for a PB of `log2`, whether the MPMs compete in its
+/// ranking, and the margin (Q8) of an appended MPM (`intra::luma_shortlist`, docs/encoder.md
+/// section 5): `Slow` the best 8 for an 8x8 or 4x4 PB and 4 for a larger one, `Default` 3 and
+/// `Fast` 1 (`gate`).
+fn shortlist(speed: Speed, log2: u32) -> (usize, bool, Option<u32>) {
     match speed {
-        Speed::Slow if log2 <= 3 => (8, false),
-        Speed::Slow => (4, false),
-        Speed::Default => (gate::LUMA_LIST_DEFAULT, gate::RANK_MPMS_DEFAULT),
-        Speed::Fast => (gate::LUMA_LIST_FAST, gate::RANK_MPMS_FAST),
+        Speed::Slow if log2 <= 3 => (8, false, None),
+        Speed::Slow => (4, false, None),
+        Speed::Default => (
+            gate::LUMA_LIST_DEFAULT,
+            gate::RANK_MPMS_DEFAULT,
+            gate::MPM_MARGIN_Q8_DEFAULT,
+        ),
+        Speed::Fast => (
+            gate::LUMA_LIST_FAST,
+            gate::RANK_MPMS_FAST,
+            gate::MPM_MARGIN_Q8_FAST,
+        ),
     }
 }
 
@@ -774,6 +783,13 @@ mod gate {
     pub(super) const RANK_MPMS_DEFAULT: bool = false;
     /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
     pub(super) const RANK_MPMS_FAST: bool = false;
+    /// At `Default`, an MPM not among the best K of the luma shortlist is costed by SATD and
+    /// mode bits and gets its RD trial only if that cost is at most c + (c * margin >> 8), c the
+    /// cost of the K-th mode (0: no costlier than it); None (the earlier behaviour) appends
+    /// every such MPM.
+    pub(super) const MPM_MARGIN_Q8_DEFAULT: Option<u32> = Some(64);
+    /// As [`MPM_MARGIN_Q8_DEFAULT`], at `Fast`.
+    pub(super) const MPM_MARGIN_Q8_FAST: Option<u32> = Some(64);
     /// K of the luma shortlist at `Default` (3 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
@@ -1295,8 +1311,8 @@ impl Coder<'_> {
         let units = all.get(..count).ok_or(BAD)?;
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let [mpm, ..] = cu.mpm;
-        let (best, rank) = shortlist(speed, cu.log2);
-        let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
+        let (best, rank, margin) = shortlist(speed, cu.log2);
+        let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
             let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
             let sad = self.pred_satd(0, units, tl, m)?;
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
@@ -1657,8 +1673,8 @@ impl Coder<'_> {
             let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
             let mpm = mpm_list::<true>(a, above);
             *cu.mpm.get_mut(k).ok_or(BAD)? = mpm;
-            let (best, rank) = shortlist(speed, t.log2);
-            let (list, len) = luma_shortlist(speed, best, rank, mpm, |m| {
+            let (best, rank, margin) = shortlist(speed, t.log2);
+            let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
                 let bits = luma_mode_bits_q8(&ctx, m, mpm);
                 let sad = self.pred_satd(0, &[(t.x, t.y)], t.log2, m)?;
                 let rate = sqrt_lambda.saturating_mul(bits) >> 8;
@@ -3241,8 +3257,10 @@ mod tests {
             let t = COUNTS.with(std::cell::Cell::get);
             println!("{speed:?} cap {cap:?}: {t:?}");
             let what = format!("{speed:?} cap {cap:?} {t:?}");
-            // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist.
-            let mpms = if shortlist(speed, 3).1 { 0 } else { 3 };
+            // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist
+            // (not where they are ranked, nor where a margin can keep them off).
+            let (_, rank, margin) = shortlist(speed, 3);
+            let mpms = if rank || margin.is_some() { 0 } else { 3 };
             let first = t.iter().enumerate().take(MPM + mpms);
             for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1).take(3)) {
                 assert!(n > 0, "{what}: path {i}");
