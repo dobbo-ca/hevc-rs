@@ -855,6 +855,9 @@ Global rules for every task:
       does (no 64x64 CU, a CTB always splits).
     - `NXN_NEEDS_CBF` (false): true searches NxN at `Slow` and `Default` only where the 2Nx2N
       CU has a luma cbf 1.
+    - `NXN_NEEDS_SPLIT_DEFAULT` (false): true searches NxN at `Default` only where the transform
+      tree of the 2Nx2N CU splits at depth 0 (four 4x4 luma blocks), in addition to
+      `NXN_NEEDS_CBF`. `Slow` keeps the earlier behaviour.
     - `CHROMA_RD_MODES` (5): the chroma modes with a full RD trial at `Default`; fewer gives DM
       and the other modes of the lowest SATD of the Cb plus the Cr prediction (2: DM and one).
       `Slow` keeps 5, `Fast` DM only.

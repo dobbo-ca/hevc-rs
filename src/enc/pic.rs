@@ -764,6 +764,10 @@ mod gate {
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
     pub(super) const NXN_NEEDS_CBF: bool = true;
+    /// At `Default`, an 8x8 CU also searches NxN only when the transform tree of its 2Nx2N CU
+    /// splits at depth 0 (into four 4x4 luma blocks); false (the earlier behaviour) leaves it to
+    /// [`NXN_NEEDS_CBF`]. `Slow` keeps the earlier behaviour.
+    pub(super) const NXN_NEEDS_SPLIT_DEFAULT: bool = true;
     /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
     /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
     /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
@@ -1151,8 +1155,9 @@ impl Coder<'_> {
 
     /// The CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag` (its
     /// ctxInc) says it is coded: 2Nx2N, then NxN for an 8x8 CU at `Slow` and `Default` (a tie
-    /// keeps 2Nx2N; `gate::NXN_NEEDS_CBF`), each with the modes and the transform tree of the
-    /// lowest RD cost; at the RDOQ-light pass `Winner`, the winner is then coded again with it.
+    /// keeps 2Nx2N; `gate::NXN_NEEDS_CBF`, `gate::NXN_NEEDS_SPLIT_DEFAULT`), each with the modes
+    /// and the transform tree of the lowest RD cost; at the RDOQ-light pass `Winner`, the winner
+    /// is then coded again with it.
     /// Leaves the winner's reconstruction, CtDepth and IntraPredModeY, its record entry and
     /// levels. The contexts advance over its syntax. Returns its J and whether a cbf is 1.
     ///
@@ -1209,8 +1214,11 @@ impl Coder<'_> {
         let [m0, ..] = cu.mode;
         self.frame.fill_intra_mode(x0, y0, n, n, m0 as u8)?;
         let [cbf_y, ..] = cu.cbf;
-        let try_nxn =
-            log2 == 3 && self.speed != Speed::Fast && (!gate::NXN_NEEDS_CBF || cbf_y != 0);
+        let split_2n = cu.split & Node::root(&cu).bit() != 0;
+        let try_nxn = log2 == 3
+            && self.speed != Speed::Fast
+            && (!gate::NXN_NEEDS_CBF || cbf_y != 0)
+            && (!gate::NXN_NEEDS_SPLIT_DEFAULT || self.speed != Speed::Default || split_2n);
         // The chroma candidates of the 2Nx2N CU, for the NxN CU.
         let mut shared = try_nxn.then(Shared::default);
         let d_c = self.search_chroma(&mut cu, dm, shared.as_mut())?;
