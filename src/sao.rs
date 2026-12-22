@@ -14,7 +14,7 @@ use crate::simd::{self, Tier};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Table 8-13: (hPos[0], vPos[0], hPos[1], vPos[1]) by SaoEoClass.
-const EO_POS: [(isize, isize, isize, isize); 4] =
+pub(crate) const EO_POS: [(isize, isize, isize, isize); 4] =
     [(-1, 0, 1, 0), (0, -1, 0, 1), (-1, -1, 1, 1), (1, -1, -1, 1)];
 
 /// Whether a sample of CTB `addr` may use samples of the CTB at (`nrx`, `nry`) for edge offset.

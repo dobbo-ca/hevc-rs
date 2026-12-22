@@ -1036,7 +1036,23 @@ Global rules for every task:
   and the 4 edge classes, merge left and up, RD); the two-pass writer; 10-bit inputs
   through the whole path.
 - Done so far: the two passes over the bin tape (section 4), `PicCoder::write_slice` in `pic.rs`
-  for the second; the bytes are those of the single pass.
+  for the second.
+- SAO (`filters.rs`), decided per CTB in the second pass, on the deblocked picture:
+  - Statistics per component: the number of samples and the sum of source minus deblocked sample
+    for each of the 4 edge categories of the 4 classes and for each of the 32 bands, over the
+    CTB cut to the size of the source. The change of the SSE by an offset `o` is
+    `n * o^2 - 2 * o * s`: exact where no sample clips, else an upper bound.
+  - J in the unit, and with the lambda and chroma weights, of the CU search. The rate is that of
+    the sao() writer through the cost sink, from the contexts of the second pass.
+  - Offsets: from the rounded mean error, at most cMax (7 at 8 bit, 31 at 10 bit), down to 0,
+    the lowest J. Band position: 0 to 28 (29 to 31 wrap from white to black).
+  - First luma, then Cb and Cr together: off, band, the 4 edge classes. Then the parameters of
+    the left and of the upper CTB by merge. A tie keeps the earlier one.
+  - `SAO_STEP_SLOW`, `SAO_STEP_DEFAULT` and `SAO_STEP_FAST` in `gate`: the sample rows of a CTB
+    that the statistics read, 1 all, n every n-th, 0 no SAO (the earlier bytes). All are 1.
+  - Tests: the computed change of the SSE equals that of the filter; every type, edge class and
+    merge is found again from a source made with it, and parsed by the decoder; with step 0 the
+    second pass writes the earlier bytes.
 
 ### E9 Intra quality gate
 
