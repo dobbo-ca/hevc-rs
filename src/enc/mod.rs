@@ -13,6 +13,7 @@ pub(crate) mod cost;
 pub(crate) mod fdct;
 mod filters;
 mod gop;
+mod inter;
 mod intra;
 mod level;
 mod nal;
