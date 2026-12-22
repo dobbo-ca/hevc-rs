@@ -786,8 +786,13 @@ fn cancel_returns_cancelled() {
 
 #[test]
 fn threads_same_bytes() {
-    for (w, h, speeds) in [(512, 512, &[Speed::Default][..]), (130, 70, &SPEEDS[..])] {
-        let pics = [gradient(w, h, 8), noise(3, w, h, 8)];
+    for (w, h, depth, speeds) in [
+        (512, 512, 8, &[Speed::Default][..]),
+        (130, 70, 8, &SPEEDS[..]),
+        (512, 512, 10, &[Speed::Default][..]),
+        (130, 70, 10, &SPEEDS[..]),
+    ] {
+        let pics = [gradient(w, h, depth), noise(3, w, h, depth)];
         for &speed in speeds {
             let mut first: Option<Out> = None;
             for max_threads in [0, 1, 2, 3, 4, 8] {
@@ -796,12 +801,12 @@ fn threads_same_bytes() {
                     ..Limits::default()
                 };
                 let mut args = base();
-                (args.w, args.h) = (w as u32, h as u32);
+                (args.w, args.h, args.depth) = (w as u32, h as u32, depth);
                 args.opts.speed = speed;
                 let mut enc = args.build(&limits).unwrap();
                 let out = debug(&mut enc, &pics, &[]);
                 let want = first.get_or_insert_with(|| out.clone());
-                assert_eq!(&out, want, "{w}x{h} {speed:?}, {max_threads} threads");
+                assert_eq!(&out, want, "{w}x{h} {depth} bit {speed:?} t{max_threads}");
             }
         }
     }
@@ -848,7 +853,7 @@ fn idr_after_flush() {
 }
 
 /// FNV-1a over the `hvcC` and every access unit of two pictures at two sizes, at every speed.
-fn stream_hash() -> u64 {
+fn stream_hash(depth: u8) -> u64 {
     let mut acc: u64 = 0xcbf2_9ce4_8422_2325;
     let mut eat = |bytes: &[u8]| {
         for &b in bytes {
@@ -858,9 +863,9 @@ fn stream_hash() -> u64 {
     let cancel = AtomicBool::new(false);
     let cases = [(130, 70), (512, 512)].map(|s| SPEEDS.map(|v| (s, v)));
     for ((w, h), speed) in cases.into_iter().flatten() {
-        let mut enc = with_speed(w as u32, h as u32, 8, speed);
+        let mut enc = with_speed(w as u32, h as u32, depth, speed);
         eat(enc.hvcc());
-        let pics = [gradient(w, h, 8), noise(5, w, h, 8)];
+        let pics = [gradient(w, h, depth), noise(5, w, h, depth)];
         for (pic, tag) in pics.into_iter().zip(TAGS) {
             let input = Input::new(pic, tag);
             input.push(&mut enc, &cancel).unwrap();
@@ -877,10 +882,15 @@ fn stream_hash() -> u64 {
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
 const STREAM_HASH: u64 = 0xe08e_8a28_ecf1_299e;
 
+/// The same at 10 bit.
+const STREAM_HASH_10: u64 = 0;
+
 #[test]
 fn same_bytes_on_every_architecture() {
-    let h = stream_hash();
-    assert_eq!(h, STREAM_HASH, "stream hash {h:#018x}");
+    for (depth, want) in [(8, STREAM_HASH), (10, STREAM_HASH_10)] {
+        let h = stream_hash(depth);
+        assert_eq!(h, want, "{depth} bit stream hash {h:#018x}");
+    }
 }
 
 /// Lambda of the rate-distortion cost in Q8 at qP 26.

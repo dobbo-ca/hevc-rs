@@ -409,14 +409,14 @@ and by browsers. These hold from task E4 and are tested in this crate:
   this crate to the encoder's reconstruction, sample for sample, at every speed, 8 and 10 bit, odd
   CTU fractions (sizes that are not multiples of 64 or of 8 before padding), 1 and several threads.
 - **Same bytes.** A hash of the output for fixed inputs, equal for every `max_threads` and both
-  SIMD tiers, on x86_64 and aarch64: one constant in `tests/encode.rs`, which the x86_64 and the
-  aarch64 jobs both compare with (from E4).
+  SIMD tiers, on x86_64 and aarch64: one constant per bit depth (8 and 10) in `tests/encode.rs`,
+  which the x86_64 and the aarch64 jobs both compare with (from E4; 10 bit from E8).
 - **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
-  15 synthetic 8-bit inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
-  pictures each, QP 26) at each of the three speeds, 45 streams. `tests/parity/enc-oracle.sh`
-  decodes each with dec265 and ffmpeg (raw yuv420p, conformance window) and compares the output
-  byte for byte. Fewer than 45 streams fails
+  15 synthetic inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
+  pictures each, QP 26) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams.
+  `tests/parity/enc-oracle.sh` decodes each with dec265 and ffmpeg (raw yuv420p or yuv420p10le,
+  conformance window) and compares the output byte for byte. Fewer than 90 streams fails
   the job. From E11, stress streams: MVs at and past the picture edges
   (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
 - **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
@@ -470,8 +470,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   CPU model is recorded. Inputs: `mix` (8 synthetic 8-bit 1080p pictures) and the three
   photographs of `tests/parity/enc-photos.txt` (CC0 or public domain, from Wikimedia Commons),
   converted in CI to one 1080p 8-bit 4:2:0 picture each and encoded 8 times (`encx bench --yuv`).
-  Dispatch input `speed` (`slow`, `default` or `fast`; push runs use `default`). `encx bench`:
-  seconds per picture, median of 3 runs (8 bit until E8); `tests/parity/bench.sh enc` runs base
+  Dispatch input `speed` (`slow`, `default` or `fast`; push runs use `default`). Dispatch input
+  `depth` (`8` or `10`; push runs use `8`): at `10` the same 8-bit pictures are expanded to 10 bit,
+  which is good for time but weak for quality, PSNR has peak 1023 and lambda is 16 times as large
+  in J. `encx bench`: seconds per picture, median of 3 runs; `tests/parity/bench.sh enc` runs base
   and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,
   PSNR-Y and PSNR-YUV (6:1:1) of picture 0, base and head, and a row `all` sums the times and
   bytes over the inputs. Column J change: the change of J = SSE * 256 + lambda_q8 * 8 * bytes
