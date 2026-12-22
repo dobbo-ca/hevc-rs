@@ -16,6 +16,7 @@ use crate::error::{Error, Result};
 use crate::frame::Frame;
 use crate::ledger::Ledger;
 use crate::limits::Limits;
+use crate::refs::SliceRefs;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -348,6 +349,9 @@ impl Encoder {
         let input = PicIn {
             src: frame.image,
             header: idr(self.qp),
+            poc: 0,
+            refs: SliceRefs::default(),
+            dpb: &[],
             sei: frame.sei,
             threads: self.limits.max_threads,
         };

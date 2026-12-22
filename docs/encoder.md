@@ -845,7 +845,7 @@ Global rules for every task:
     CTB with the split, SAO and end flags.
   - One heap scratch per picture of constant size (the record, the levels of a CTB, the kept
     copies of quadtree depths 0 to 3 and the copies of transform tree nodes of 32x32 and 16x16
-    (Y, Cb, Cr) and 8x8 (Y); 60,032 bytes on 64-bit targets), booked before it is allocated.
+    (Y, Cb, Cr) and 8x8 (Y); 61,056 bytes on 64-bit targets), booked before it is allocated.
   - `Speed`: `Slow` SATD of all 35 luma modes, full RD on the best 8 (8x8 and 4x4 PBs) or 4
     plus the MPMs, transform trees to depth 2, NxN; `Default` transform tree depth 1 in 8x8
     CUs (`TU_SPLIT_DEFAULT`), NxN; `Fast` the `Default` SATD set, full RD on the best 1 plus

@@ -1,4 +1,4 @@
-//! One IDR picture: the slice segment data, the reconstruction and the access unit.
+//! One picture: the slice segment data, the reconstruction and the access unit.
 //!
 //! Each CTU is searched into a record of its CUs and their levels, then written from the record to
 //! a tape of bins; after the deblocking a second pass codes the tape (docs/encoder.md section 4).
@@ -16,14 +16,18 @@
 //! reconstruction is made by the decoder's own code (`intra::predict_cached`, which shares
 //! `gather` and `compute_into` with `intra::predict`; `transform::reconstruct`, `deblock`,
 //! `sao`) over the decoder's `Frame`, so the encoder and the decoder cannot disagree on a
-//! sample. The search writes only the samples, CtDepth and IntraPredModeY; the edges and QpY
-//! are filled by the writer, in the order of the decoder's CU loop.
+//! sample. The search writes only the samples, CtDepth and IntraPredModeY, and in a P or B picture
+//! CuPredMode, cu_skip_flag and the motion; the edges and QpY are filled by the writer, in the
+//! order of the decoder's CU loop.
+//!
+//! In a P or B picture every CU is intra, as above, or skipped (`inter`), by RD cost.
 
 use super::api::{Image, Speed, plane_size};
 use super::cabac::{Bins, Enc, Tape};
 use super::cost::Cost;
 use super::fdct::forward;
 use super::filters::{Merge, Sao};
+use super::inter::{Inter, SAVED_BYTES, skip_inc, write_skip};
 use super::intra::{
     luma_mode_bits_q8, luma_shortlist, write_chroma_mode, write_luma_mode, write_mode_index,
     write_prev_flag,
@@ -44,12 +48,14 @@ use crate::ctu::{cand_mode, chroma_pred_mode, mpm_list, qp_c, split_cu_inc};
 use crate::deblock::{self, CuEdges};
 use crate::decoder::filter_workers;
 use crate::error::{Error, Result};
-use crate::frame::{self, Frame};
+use crate::frame::{self, Frame, PRED_INTER, PRED_SKIP};
 use crate::intra::{self, RefCache, Scratch};
 use crate::ledger::{Ledger, filled};
 use crate::limits::Limits;
+use crate::mv::PuMv;
 use crate::nal::{header, unescape};
 use crate::ps::{Active, activate, parse_pps, parse_sps};
+use crate::refs::{DpbEntry, SliceRefs};
 use crate::residual::{ResidualParams, scan_idx};
 use crate::sao;
 use crate::transform::{TuParams, extent, reconstruct};
@@ -58,15 +64,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Most tape bytes of one CTB without residual. A context-coded bin takes 1 byte, a run of `n`
-/// bypass bins 2 bytes per 7 bins, rounded up. An NxN CU of 8x8 has 12 context-coded bins
-/// (part_mode, 4 prev_intra_luma_pred_flag, intra_chroma_pred_mode, cbf_cb, cbf_cr and 4
-/// cbf_luma; split_transform_flag is inferred, and nothing else is coded at 4x4) and bypass runs
+/// bypass bins 2 bytes per 7 bins, rounded up. An NxN CU of 8x8 has 14 context-coded bins
+/// (cu_skip_flag and pred_mode_flag, both in P and B pictures only, part_mode, 4
+/// prev_intra_luma_pred_flag, intra_chroma_pred_mode, cbf_cb, cbf_cr and 4 cbf_luma;
+/// split_transform_flag is inferred, and nothing else is coded at 4x4) and bypass runs
 /// of at most 20 (4 times 5 of rem_intra_luma_pred_mode) and 2 bins (intra_chroma_pred_mode), 6
 /// and 2 bytes. To 64 of them come 21 split flags and the end byte. Every other CU and transform
-/// tree has fewer bytes per 8x8 area: a 2Nx2N 8x8 CU split into four 4x4 transform blocks 14 (10
-/// context-coded bins, runs of 5 and 2), a 16x16 CU at transform depth 2 about 9 (33 and the
+/// tree has fewer bytes per 8x8 area: a 2Nx2N 8x8 CU split into four 4x4 transform blocks 16 (12
+/// context-coded bins, runs of 5 and 2), a 16x16 CU at transform depth 2 about 10 (35 and the
 /// same runs per 16x16), larger CUs less.
-const CTB_BYTES: usize = 64 * (12 + 6 + 2) + 21 + 1;
+const CTB_BYTES: usize = 64 * (14 + 6 + 2) + 21 + 1;
 /// Most tape bytes that the residual data of one CTB adds. Per sub-block (at most 384 in a CTB):
 /// 26 context-coded bins (16 significance, 8 greater1 and a greater2 flag, coded_sub_block_flag)
 /// and one run of at most 16 sign bins and 16 times 32 bins of coeff_abs_level_remaining, 76
@@ -82,7 +89,7 @@ const SAO_CTB_BYTES: usize = 64;
 /// Room for the flush, and for the slice segment header.
 const SLACK: usize = 64;
 
-/// The slice segment header of every picture: IDR_N_LP, slice type I, both SAO flags 1, and
+/// The slice segment header of an IDR picture: IDR_N_LP, slice type I, both SAO flags 1, and
 /// SliceQpY `qp`.
 pub(super) fn idr(qp: i32) -> SliceParams<'static> {
     SliceParams {
@@ -116,12 +123,31 @@ impl Drop for Booked<'_> {
 pub(crate) struct PicIn<'a> {
     /// The source, of the configured size and bit depth.
     pub src: &'a Image<'a>,
-    /// The slice segment header, for now always that of [`idr`]. SliceQpY is `INIT_QP + qp_delta`.
+    /// The slice segment header. SliceQpY is `INIT_QP + qp_delta`. In a P or B picture
+    /// `temporal_mvp` is false and `max_num_merge_cand` is `inter::MAX_NUM_MERGE_CAND`.
     pub header: SliceParams<'a>,
+    /// PicOrderCntVal.
+    pub poc: i32,
+    /// The reference picture lists; a slot is a position in `dpb`. Empty for an I picture.
+    pub refs: SliceRefs,
+    /// The reference pictures.
+    pub dpb: &'a [DpbEntry],
     /// The prefix SEI messages of the access unit.
     pub sei: &'a [Sei<'a>],
     /// The most threads of the in-loop filters.
     pub threads: usize,
+}
+
+impl PicIn<'_> {
+    /// SliceQpY.
+    fn qp(&self) -> i32 {
+        INIT_QP.saturating_add(self.header.qp_delta)
+    }
+
+    /// The contexts at the start of the slice segment.
+    fn contexts(&self) -> Contexts {
+        Contexts::init(self.qp(), init_type(self.header.slice_type as u8, false))
+    }
 }
 
 /// Codes pictures for one validated configuration.
@@ -178,12 +204,11 @@ impl PicCoder {
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, Frame)> {
-        let qp = INIT_QP.saturating_add(pic.header.qp_delta);
-        if !(0..=51).contains(&qp) {
+        if !(0..=51).contains(&pic.qp()) {
             return Err(Error::InvalidInput("qp"));
         }
         let mut frame = Frame::new(&self.act, ledger)?;
-        match self.code(&mut frame, pic, qp, ledger, cancel) {
+        match self.code(&mut frame, pic, ledger, cancel) {
             Ok(data) => Ok((data, frame)),
             Err(e) => {
                 let n = frame.charged;
@@ -194,16 +219,15 @@ impl PicCoder {
         }
     }
 
-    /// The access unit of `pic` at SliceQpY `qp`, with the reconstruction in `frame`.
+    /// The access unit of `pic`, with the reconstruction in `frame`.
     fn code(
         &self,
         frame: &mut Frame,
         pic: &PicIn<'_>,
-        qp: i32,
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>> {
-        let (src, sei) = (pic.src, pic.sei);
+        let sei = pic.sei;
         // The SEI NAL units: the tape and the slice data book their own memory and the slice NAL
         // unit is booked when its size is known.
         let mut bytes = sei.len().saturating_mul(size_of::<Vec<u8>>());
@@ -211,11 +235,11 @@ impl PicCoder {
             bytes = bytes.saturating_add(sei_bound(s.payload.len())?);
         }
         let _scratch = ledger.charge(bytes)?;
-        let (tape, booked) = self.code_slice(frame, src, qp, ledger, cancel)?;
+        let (tape, booked) = self.code_slice(frame, pic, ledger, cancel)?;
         let tape_held = Booked(ledger, booked);
         let workers = filter_workers(pic.threads, &self.act);
         deblock::deblock(frame, &self.act, cancel, workers)?;
-        let (data, booked) = self.write_slice(frame, src, &tape, qp, ledger, cancel)?;
+        let (data, booked) = self.write_slice(frame, pic, &tape, ledger, cancel)?;
         let _data = Booked(ledger, booked);
         drop(tape);
         drop(tape_held);
@@ -252,11 +276,11 @@ impl PicCoder {
     fn code_slice(
         &self,
         frame: &mut Frame,
-        src: &Image<'_>,
-        qp: i32,
+        pic: &PicIn<'_>,
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, usize)> {
+        let qp = pic.qp();
         let params = frame::SliceParams {
             slice_addr_rs: 0,
             qp_y: qp,
@@ -273,12 +297,21 @@ impl PicCoder {
         let ctbs = self.ctbs()?;
         // The search scratch: booked before it is allocated, released on return.
         let _work = ledger.charge(WORK_BYTES)?;
+        let is_inter = pic.header.slice_type != SliceType::I;
+        let _saved = ledger.charge(if is_inter { SAVED_BYTES } else { 0 })?;
+        let inter = if is_inter {
+            frame.book_inter(ledger)?;
+            frame.set_slice_refs(slice, pic.refs, ledger)?;
+            Some(Inter::new(pic)?)
+        } else {
+            None
+        };
         #[cfg(test)]
         let pend = Pending::new(frame);
         let mut c = Coder {
             frame,
             act: &self.act,
-            src,
+            src: pic.src,
             qp,
             speed: self.speed,
             #[cfg(test)]
@@ -288,7 +321,7 @@ impl PicCoder {
             #[cfg(test)]
             pend,
             tape: Tape::new(),
-            ctx: Contexts::init(qp, init_type(2, false)),
+            ctx: pic.contexts(),
             pred: Scratch::default(),
             cache: RefCache::default(),
             rs: 0,
@@ -303,6 +336,7 @@ impl PicCoder {
             sqrt_lambda: 0,
             w: [256; 3],
             booked: 0,
+            inter,
         };
         (c.lambda, c.w) = lambda_weights(&self.act, qp)?;
         c.sqrt_lambda = sqrt_lambda_q8(comp_qp(&self.act, qp, 0))?;
@@ -328,9 +362,8 @@ impl PicCoder {
     fn write_slice(
         &self,
         frame: &mut Frame,
-        src: &Image<'_>,
+        pic: &PicIn<'_>,
         tape: &[u8],
-        qp: i32,
         ledger: &Ledger,
         cancel: &AtomicBool,
     ) -> Result<(Vec<u8>, usize)> {
@@ -347,12 +380,12 @@ impl PicCoder {
         let mut enc = Enc::new();
         enc.grow(n)?;
         // Only the contexts of sao() are used: the tape has the states of the others.
-        let mut ctx = Contexts::init(qp, init_type(2, false));
+        let mut ctx = pic.contexts();
         let step = sao_step(self.speed);
         #[cfg(test)]
         let step = self.sao_step.unwrap_or(step);
-        let (lambda, weights) = lambda_weights(&self.act, qp)?;
-        let sao = Sao::new(src, step, lambda, weights);
+        let (lambda, weights) = lambda_weights(&self.act, pic.qp())?;
+        let sao = Sao::new(pic.src, step, lambda, weights);
         let w = self.act.sps.pic_width_in_ctbs_y as usize;
         let mut bins = tape.iter().copied();
         for rs in 0..ctbs {
@@ -445,6 +478,9 @@ struct Cu {
     /// cbf_luma (of the leaves), cbf_cb and cbf_cr (of the nodes above 4x4; a 4x4 node takes its
     /// parent's) by [`Node::id`]. The bits of nodes that are not in the tree are 0.
     cbf: [u32; 3],
+    /// The motion of a skipped CU, whose `mode` is 1 (INTRA_DC, what the mode lists of the CUs
+    /// after it read) and whose `split` and `cbf` are 0; None: an intra CU.
+    inter: Option<PuMv>,
 }
 
 impl Cu {
@@ -791,8 +827,8 @@ const KEPT_TU_AT: [usize; 3] = [8160, 8224, 8608];
 const KEPT: usize = 10144;
 /// Heap bytes of [`Work`]: 64 CU records, the 6144 levels (i16) of a CTB, and the kept samples
 /// (u16) and levels (i16) of quadtree depths 0 to 3 and of the transform tree nodes, 10144 of
-/// each. On 64-bit targets a `Cu` is 112 bytes: 64 * 112 + 6144 * 2 + 10144 * (2 + 2) = 7168 +
-/// 12288 + 40576 = 60032 bytes.
+/// each. On 64-bit targets a `Cu` is 128 bytes: 64 * 128 + 6144 * 2 + 10144 * (2 + 2) = 8192 +
+/// 12288 + 40576 = 61056 bytes.
 const WORK_BYTES: usize = MAX_CUS * size_of::<Cu>()
     + CTB_LEVELS * size_of::<i16>()
     + KEPT * (size_of::<u16>() + size_of::<i16>());
@@ -1085,9 +1121,10 @@ mod gate {
     }
 }
 
-/// coding_unit (7.3.8.5) of an intra CU, the syntax of `part`, in syntax order (I slice, no
-/// PCM, no transquant bypass, no cu_qp_delta), with its levels from the record `levels`; `buf`
-/// is scratch. The prev_intra_luma_pred_flags of the PBs come first, then their mpm_idx or
+/// coding_unit (7.3.8.5) of an intra CU after its cu_skip_flag and pred_mode_flag (P and B
+/// slices), the syntax of `part`, in syntax order (no PCM, no transquant bypass, no
+/// cu_qp_delta), with its levels from the record `levels`; `buf` is scratch. The
+/// prev_intra_luma_pred_flags of the PBs come first, then their mpm_idx or
 /// rem_intra_luma_pred_mode.
 fn write_cu<B: Bins>(
     b: &mut B,
@@ -1268,6 +1305,8 @@ struct Coder<'a> {
     w: [u64; 3],
     /// Bytes booked for the capacity of the tape.
     booked: usize,
+    /// None in an I picture.
+    inter: Option<Inter<'a>>,
 }
 
 impl Coder<'_> {
@@ -1408,6 +1447,11 @@ impl Coder<'_> {
                 let [mode, ..] = cu.mode;
                 self.frame.fill_ct_depth(x0, y0, size, size, depth as u8)?;
                 self.frame.fill_intra_mode(x0, y0, size, size, mode as u8)?;
+                self.set_motion(x0, y0, size, cu.inter)?;
+                #[cfg(test)]
+                if cu.inter.is_some() {
+                    tally::add(tally::SKIP_BACK);
+                }
                 self.ctx = after;
                 Ok(j)
             }
@@ -1421,6 +1465,10 @@ impl Coder<'_> {
     /// lowest RD cost; at the RDOQ-light pass `Winner`, the winner is then coded again with it.
     /// Leaves the winner's reconstruction, CtDepth and IntraPredModeY, its record entry and
     /// levels. The contexts advance over its syntax. Returns its J and whether a cbf is 1.
+    ///
+    /// In a P or B picture the CU is skipped where that costs no more. A skipped CU has no
+    /// residual that could repair a small change inside it, so its split is always searched: it is
+    /// returned as if a cbf were 1.
     ///
     /// The search of a CU writes samples only inside the CU, and the reference samples of its
     /// luma, Cb and Cr blocks lie outside it: up to 32x32 they are kept across its predictions
@@ -1461,6 +1509,15 @@ impl Coder<'_> {
             b.decision(ctx_at(&mut self.ctx.split_cu_flag, inc)?, false);
         }
         self.frame.fill_ct_depth(x0, y0, n, n, depth as u8)?;
+        let skip = match self.skip_inc(x0, y0) {
+            Some(inc) => {
+                let skip = self.try_skip(x0, y0, log2, inc, b.q8)?;
+                // The search below is that of the intra CU.
+                write_skip(&mut b, &mut self.ctx, inc, false)?;
+                Some(skip)
+            }
+            None => None,
+        };
         let (xi, yi) = (x0 as i32, y0 as i32);
         let a = cand_mode::<true>(self.frame, self.act, x0, y0, xi - 1, yi, false);
         let above = cand_mode::<true>(self.frame, self.act, x0, y0, xi, yi - 1, true);
@@ -1542,6 +1599,25 @@ impl Coder<'_> {
         } else {
             self.cu_cost(&cu, d, b.q8)?
         };
+        let (j, ctx) = match skip {
+            Some((m, j_skip, after)) if j_skip <= j => {
+                if let Some(inter) = &mut self.inter {
+                    inter.copy_saved(self.frame, x0, y0, n, false)?;
+                }
+                self.frame.fill_intra_mode(x0, y0, n, n, 1)?;
+                cu = Cu {
+                    x0,
+                    y0,
+                    log2,
+                    mode: [1; 4],
+                    inter: Some(m),
+                    ..Cu::default()
+                };
+                (j_skip, after)
+            }
+            _ => (j, ctx),
+        };
+        self.set_motion(x0, y0, n, cu.inter)?;
         self.ctx = ctx;
         *self.work.cus.get_mut(self.work.n).ok_or(BAD)? = cu;
         self.work.n += 1;
@@ -1552,8 +1628,61 @@ impl Coder<'_> {
             let n = self.pend.count(c, x, y, l);
             assert_eq!(n, 0, "pending samples of c {c} in the CU at ({x0}, {y0})");
         }
-        let coded = cu.cbf.iter().any(|&m| m != 0);
+        let coded = cu.inter.is_some() || cu.cbf.iter().any(|&m| m != 0);
         Ok((j, coded))
+    }
+
+    /// In a P or B picture, ctxInc of cu_skip_flag of the CU at (x0, y0).
+    fn skip_inc(&self, x0: usize, y0: usize) -> Option<usize> {
+        let inter = self.inter.as_ref();
+        inter.map(|_| skip_inc(self.frame, self.act, x0, y0))
+    }
+
+    /// The CU of `log2` at (x0, y0) skipped, after syntax of the rate `r` (1/256 bit): its motion,
+    /// its J and the contexts after its cu_skip_flag, whose ctxInc is `inc`. Its prediction is
+    /// left in the frame and saved.
+    fn try_skip(
+        &mut self,
+        x0: usize,
+        y0: usize,
+        log2: u32,
+        inc: usize,
+        r: u64,
+    ) -> Result<(PuMv, u64, Contexts)> {
+        let n = 1usize << log2;
+        let inter = self.inter.as_mut().ok_or(BAD)?;
+        let m = inter.merge(self.frame, self.act, x0, y0, n)?;
+        inter.predict(self.frame, self.act, (x0, y0), n, &m)?;
+        inter.copy_saved(self.frame, x0, y0, n, true)?;
+        let (all, count, tl) = tus(x0, y0, log2);
+        let mut d = 0u64;
+        for &(x, y) in all.get(..count).ok_or(BAD)? {
+            for (c, w) in self.w.into_iter().enumerate() {
+                let (x, y, l) = component(c, x, y, tl);
+                self.load_source(c, x, y, l)?;
+                d = d.saturating_add(self.sse(c, x, y, l)?.saturating_mul(w));
+            }
+        }
+        let (mut ctx, mut b) = (self.ctx.clone(), Cost::default());
+        write_skip(&mut b, &mut ctx, inc, true)?;
+        let j = rd_cost(d, self.lambda, r.saturating_add(b.q8));
+        Ok((m, j, ctx))
+    }
+
+    /// In a P or B picture, CuPredMode, cu_skip_flag and the motion of the CU of side `n` at
+    /// (x0, y0): `inter` as in [`Cu`]. An intra CU clears what a trial left.
+    fn set_motion(&mut self, x0: usize, y0: usize, n: usize, inter: Option<PuMv>) -> Result<()> {
+        if self.inter.is_none() {
+            return Ok(());
+        }
+        let flags = if inter.is_some() {
+            PRED_INTER | PRED_SKIP
+        } else {
+            0
+        };
+        self.frame.fill_pred(x0, y0, n, n, flags)?;
+        let m = inter.unwrap_or(PuMv::NONE);
+        self.frame.fill_mv(x0, y0, n, n, m)
     }
 
     /// The luma mode of the lowest RD cost on the shortlist of the speed for the 2Nx2N `cu`
@@ -2499,7 +2628,7 @@ impl Coder<'_> {
     /// syntax as the writer's will. Each CU, also one without a coded level (the CUs before it
     /// change its prediction), is coded again by [`Self::rdoq_tt`] from the contexts at its
     /// start, its blocks predicted from the new reconstruction of the blocks before them. Its
-    /// record entry (cbfs) and levels are replaced.
+    /// record entry (cbfs) and levels are replaced. A skipped CU stays as it is.
     fn rdoq_tree(
         &mut self,
         x0: usize,
@@ -2519,6 +2648,14 @@ impl Coder<'_> {
             b.decision(ctx_at(&mut self.ctx.split_cu_flag, inc)?, split);
         }
         if !split {
+            let skip = cu.inter.is_some();
+            if let Some(inc) = self.skip_inc(x0, y0) {
+                write_skip(&mut b, &mut self.ctx, inc, skip)?;
+            }
+            if skip {
+                *next += 1;
+                return Ok(());
+            }
             let mut run = self.ctx.clone();
             let root = Node::root(&cu);
             // The CUs before it were coded again: no reuse.
@@ -2549,26 +2686,32 @@ impl Coder<'_> {
 
     /// coding_unit (7.3.8.5) of the record entry `cu`, and the grids that the decoder fills
     /// with its syntax: the deblocking edges of each transform block and QpY. Its samples,
-    /// CtDepth and IntraPredModeY are in the frame since the search.
+    /// CtDepth, IntraPredModeY and motion are in the frame since the search.
     fn put_cu(&mut self, cu: &Cu) -> Result<()> {
         let n = 1usize << cu.log2;
+        let skip = cu.inter.is_some();
         let (filter_left, filter_top) =
             deblock::cu_edge_flags(self.frame, self.act, cu.x0, cu.y0, self.rs, true, 0);
         let edges = CuEdges {
             x0: cu.x0,
             y0: cu.y0,
-            inter: false,
+            inter: skip,
             filter_left,
             filter_top,
         };
-        write_cu(
-            &mut self.tape,
-            &mut self.ctx,
-            cu,
-            Part::All,
-            &self.work.levels,
-            &mut self.blk,
-        )?;
+        if let Some(inc) = self.skip_inc(cu.x0, cu.y0) {
+            write_skip(&mut self.tape, &mut self.ctx, inc, skip)?;
+        }
+        if !skip {
+            write_cu(
+                &mut self.tape,
+                &mut self.ctx,
+                cu,
+                Part::All,
+                &self.work.levels,
+                &mut self.blk,
+            )?;
+        }
         self.mark_tt(&edges, cu, Node::root(cu))?;
         let qp = i8::try_from(self.qp).map_err(|_| Error::InvalidInput("qp"))?;
         self.frame.fill_qp_y(cu.x0, cu.y0, n, n, qp)?;
@@ -3257,7 +3400,9 @@ mod tally {
     pub(super) const LAZY: usize = 66;
     /// Plus 0 for the left, 1 for the upper: CTBs with a sao_merge flag 1.
     pub(super) const SAO_MERGE: usize = 70;
-    pub(super) const N: usize = 72;
+    /// Skipped CUs that came back after their split was searched.
+    pub(super) const SKIP_BACK: usize = 72;
+    pub(super) const N: usize = 73;
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
@@ -3286,6 +3431,9 @@ mod tally {
 
     pub(super) fn cu(cu: &Cu) {
         add(CU + (LOG2_CTB - cu.log2) as usize);
+        if cu.inter.is_some() {
+            return;
+        }
         if cu.nxn {
             add(NXN);
         }
@@ -3356,12 +3504,17 @@ mod tests {
     use crate::Options;
     use crate::ctu::{SliceState, decode_slice_segment};
     use crate::enc::Layout;
+    use crate::enc::gop::{Step, rps, slice_refs, slice_rps, sps_sets, steps};
+    use crate::enc::inter::MAX_NUM_MERGE_CAND;
+    use crate::enc::nal::{TRAIL_N, TRAIL_R};
+    use crate::enc::ps::LOG2_MAX_POC_LSB;
     use crate::enc::ps::tests::config;
     use crate::enc::residual::tests::cases as residual_cases;
     use crate::frame::SaoParams;
     use crate::ledger::SMALL;
     use crate::ps::tests::ledger;
-    use crate::ps::{Pps, Sps};
+    use crate::ps::{Pps, Sps, StRps};
+    use crate::refs::{Marking, RefPic, apply_rps, ref_lists};
     use crate::slice::parse;
 
     const SIZES: [(u32, u32); 7] = [
@@ -3467,17 +3620,85 @@ mod tests {
         out
     }
 
-    /// The picture that the decoder makes of the slice data `data` at SliceQpY `qp`, before the
-    /// in-loop filters: it parses the slice NAL unit and decodes its data into a second frame.
-    fn decoded(coder: &PicCoder, qp: i32, data: &[u8], ledger: &Ledger) -> Frame {
-        let unit = slice_nal(&coder.cfg, &idr(qp), data).unwrap();
+    /// An IDR picture at SliceQpY `qp`.
+    fn idr_pic<'a>(img: &'a Image<'a>, qp: i32) -> PicIn<'a> {
+        PicIn {
+            src: img,
+            header: idr(qp),
+            poc: 0,
+            refs: SliceRefs::default(),
+            dpb: &[],
+            sei: &[],
+            threads: 1,
+        }
+    }
+
+    /// The picture `s` of a mini-GOP after the anchor with POC `base`, at SliceQpY `qp`. `set` is
+    /// its reference picture set.
+    fn trail<'a>(
+        img: &'a Image<'a>,
+        qp: i32,
+        s: &Step,
+        base: i32,
+        set: &'a StRps,
+        dpb: &'a mut Vec<DpbEntry>,
+    ) -> PicIn<'a> {
+        let poc = base + s.at;
+        let refs = slice_refs(set, poc, dpb).unwrap();
+        let header = SliceParams {
+            nal_kind: if s.referenced { TRAIL_R } else { TRAIL_N },
+            slice_type: if s.b { SliceType::B } else { SliceType::P },
+            poc_lsb: (poc & 255) as u32,
+            rps: Some(slice_rps(&sps_sets(), set)),
+            num_ref_idx: refs.len,
+            max_num_merge_cand: MAX_NUM_MERGE_CAND,
+            ..idr(qp)
+        };
+        PicIn {
+            src: img,
+            header,
+            poc,
+            refs,
+            dpb,
+            sei: &[],
+            threads: 1,
+        }
+    }
+
+    /// `f` as a short-term reference picture with POC `poc`; its bytes stay booked.
+    fn reference(f: Frame, poc: i32) -> DpbEntry {
+        let (w, h, stride) = (f.width, f.height, f.stride);
+        let ledger = Arc::new(Ledger::default());
+        DpbEntry {
+            ticket: poc as usize,
+            poc,
+            marking: Marking::ShortTerm,
+            output: false,
+            latency: 0,
+            tag: 0,
+            pic: Some(RefPic::new(f.planes, Vec::new(), w, h, stride, ledger, 0)),
+        }
+    }
+
+    /// A P picture right after an IDR picture, and its DPB: a grey picture.
+    fn first_p(act: &Active) -> (&'static Step, Vec<DpbEntry>) {
+        let grey = Frame::new(act, &ledger()).unwrap();
+        (&steps(1).unwrap()[0], vec![reference(grey, 0)])
+    }
+
+    /// The picture that the decoder makes of the slice data `data` of `pic`, before the in-loop
+    /// filters: it parses the slice NAL unit and decodes its data into a second frame. The
+    /// reference picture lists are those of the parsed header.
+    fn decoded(coder: &PicCoder, pic: &PicIn<'_>, data: &[u8], ledger: &Ledger) -> Frame {
+        let unit = slice_nal(&coder.cfg, &pic.header, data).unwrap();
         let mut rbsp = Vec::new();
         unescape(header(&unit).unwrap().payload, &mut rbsp);
         let mut sps_list: [Option<Arc<Sps>>; 16] = Default::default();
         let mut pps_list: [Option<Arc<Pps>>; 64] = std::array::from_fn(|_| None);
         sps_list[0] = Some(coder.act.sps.clone());
         pps_list[0] = Some(coder.act.pps.clone());
-        let h = parse(&rbsp, IDR_N_LP, &sps_list, &pps_list, None).unwrap();
+        let kind = pic.header.nal_kind;
+        let h = parse(&rbsp, kind, &sps_list, &pps_list, None).unwrap();
         let pps = &coder.act.pps;
         let params = frame::SliceParams {
             slice_addr_rs: h.segment_address,
@@ -3493,6 +3714,17 @@ mod tests {
         };
         let mut g = Frame::new(&coder.act, ledger).unwrap();
         g.push_slice(params, ledger).unwrap();
+        if h.slice_type != 2 {
+            assert_eq!(h.poc_lsb, pic.header.poc_lsb);
+            let mut dpb = pic.dpb.to_vec();
+            let curr = apply_rps(&h.rps, &[], pic.poc, LOG2_MAX_POC_LSB, false, &mut dpb);
+            let lists = ref_lists(&curr, h.num_ref_idx, &h.list_entry, pic.poc).unwrap();
+            let slot = |t: usize| dpb.iter().position(|e| e.ticket == t).unwrap() as u8;
+            let refs = SliceRefs::new(&lists, |t| Ok(slot(t))).unwrap();
+            g.book_inter(ledger).unwrap();
+            g.set_slice_refs(0, refs, ledger).unwrap();
+        }
+        let refs: Vec<_> = pic.dpb.iter().map(|e| e.pic.clone()).collect();
         let mut st = SliceState::default();
         let opts = Options::default();
         decode_slice_segment(
@@ -3504,11 +3736,130 @@ mod tests {
             &mut st,
             &opts,
             &AtomicBool::new(false),
-            &[],
-            0,
+            &refs,
+            pic.poc,
         )
         .unwrap();
         g
+    }
+
+    /// The grids and samples of `f` are those of `g`.
+    fn assert_same(f: &Frame, g: &Frame, what: &str) {
+        assert_eq!(f.slices, g.slices, "{what} slices");
+        assert_eq!(f.slice_idx, g.slice_idx, "{what} slice_idx");
+        assert_eq!(f.slice_refs, g.slice_refs, "{what} slice_refs");
+        assert_eq!(f.sao, g.sao, "{what} sao");
+        assert_eq!(f.qp_y, g.qp_y, "{what} qp_y");
+        assert_eq!(f.pred, g.pred, "{what} pred");
+        assert_eq!(f.mv, g.mv, "{what} mv");
+        assert_eq!(f.intra_mode, g.intra_mode, "{what} intra_mode");
+        assert_eq!(f.ct_depth, g.ct_depth, "{what} ct_depth");
+        assert_eq!(f.edge_v, g.edge_v, "{what} edge_v");
+        assert_eq!(f.edge_h, g.edge_h, "{what} edge_h");
+        assert_eq!(f.no_filter, g.no_filter, "{what} no_filter");
+        assert_eq!(f.planes, g.planes, "{what} planes");
+    }
+
+    /// Codes `pic` and compares it with what the decoder makes of it, before and after the
+    /// in-loop filters. Returns the finished picture.
+    fn coded(coder: &PicCoder, pic: &PicIn<'_>, ledger: &Ledger, what: &str) -> Frame {
+        let cancel = AtomicBool::new(false);
+        let mut f = Frame::new(&coder.act, ledger).unwrap();
+        let (tape, _) = coder.code_slice(&mut f, pic, ledger, &cancel).unwrap();
+        let unfiltered = f.planes.clone();
+        deblock::deblock(&mut f, &coder.act, &cancel, 1).unwrap();
+        let (data, _) = coder
+            .write_slice(&mut f, pic, &tape, ledger, &cancel)
+            .unwrap();
+        let mut g = decoded(coder, pic, &data, ledger);
+        assert_eq!(unfiltered, g.planes, "{what} planes before the filters");
+        deblock::deblock(&mut g, &coder.act, &cancel, 1).unwrap();
+        for f in [&mut f, &mut g] {
+            sao::sao(f, &coder.act, ledger, &cancel, 1).unwrap();
+        }
+        assert_same(&f, &g, what);
+        f
+    }
+
+    /// Codes `pics` through [`coded`] at the base QP `qp`: an IDR picture, then mini-GOPs of 4,
+    /// the last one shorter. `see` gets each picture that is not the IDR picture.
+    fn chain(
+        coder: &PicCoder,
+        qp: i32,
+        pics: &[[Vec<u16>; 3]],
+        what: &str,
+        mut see: impl FnMut(&Step, &Frame),
+    ) {
+        let ledger = ledger();
+        let img = image(&coder.cfg, &pics[0]);
+        let f = coded(coder, &idr_pic(&img, qp), &ledger, what);
+        let mut dpb = vec![reference(f, 0)];
+        let mut base = 0;
+        for gop in pics[1..].chunks(4) {
+            for s in steps(gop.len()).unwrap() {
+                let what = format!("{what} POC {}", base + s.at);
+                let img = image(&coder.cfg, &gop[s.at as usize - 1]);
+                let set = rps(s, base);
+                let pic = trail(&img, qp + s.dqp, s, base, &set, &mut dpb);
+                let f = coded(coder, &pic, &ledger, &what);
+                see(s, &f);
+                if s.referenced {
+                    dpb.push(reference(f, base + s.at));
+                }
+            }
+            base += gop.len() as i32;
+        }
+    }
+
+    /// Pictures that are half still and half moving: P and B pictures have skipped and intra CUs
+    /// side by side, and every grid and sample of the encoder is the decoder's.
+    #[test]
+    fn inter_pictures_equal_the_decoder() {
+        let skipped = PRED_INTER | PRED_SKIP;
+        for (width, height, depth) in [(64, 64, 8), (64, 64, 10), (130, 70, 8), (130, 70, 10)] {
+            let mut cfg = config();
+            cfg.rps_sets = sps_sets();
+            (cfg.width, cfg.height, cfg.bit_depth) = (width, height, depth);
+            let pics: [[Vec<u16>; 3]; 7] = std::array::from_fn(|n| {
+                let p = super::synth::quarters("noise", width as usize, height as usize, n);
+                p.map(|p| p.iter().map(|v| v << (depth - 8)).collect())
+            });
+            for (speed, qp) in SPEEDS.into_iter().flat_map(|s| [(s, 22), (s, 37)]) {
+                let what = format!("{} qp {qp} {speed:?}", what(&cfg));
+                let coder = new_coder(&cfg, speed, &ledger());
+                tally::COUNTS.with(|t| t.set([0; tally::N]));
+                chain(&coder, qp, &pics, &what, |s, f| {
+                    let what = format!("{what} +{} B {}", s.at, s.b);
+                    let t = tally::COUNTS.with(|t| t.replace([0; tally::N]));
+                    assert_eq!(t[tally::CTX_DIFF], 0, "{what}: contexts");
+                    assert!(t[tally::SKIP_BACK] > 0, "{what}: no skipped CU restored");
+                    assert!(f.pred.contains(&skipped), "{what}: no skipped CU");
+                    assert!(f.pred.contains(&0), "{what}: no intra CU");
+                    if width == 64 {
+                        // An intra CU with a skipped CU to its left and one above it in its CTB.
+                        let cells = [(32, 32), (31, 32), (32, 31)].map(|(x, y)| f.pred_at(x, y));
+                        assert_eq!(cells, [0, skipped, skipped].map(Some), "{what}");
+                        assert_eq!(f.edge_v_at(32, 0), Some(2), "{what}: bS");
+                    }
+                });
+            }
+        }
+    }
+
+    /// A still picture is one skipped CU of 64x64.
+    #[test]
+    fn still_picture_is_skipped() {
+        let mut cfg = config();
+        cfg.rps_sets = sps_sets();
+        (cfg.width, cfg.height, cfg.bit_depth) = (64, 64, 8);
+        let mut coder = new_coder(&cfg, Speed::Default, &ledger());
+        coder.cu_log2_cap = Some(LOG2_CTB);
+        let pics = [(); 5].map(|()| noise(&cfg, 7));
+        chain(&coder, 22, &pics, "still", |s, f| {
+            let skipped = f.pred.iter().all(|&p| p == PRED_INTER | PRED_SKIP);
+            assert!(skipped, "+{}: a CU is not skipped", s.at);
+            assert!(f.ct_depth.iter().all(|&d| d == 0), "+{}: split", s.at);
+        });
     }
 
     #[test]
@@ -3524,26 +3875,17 @@ mod tests {
             let planes = noise(&cfg, 7);
             let img = image(&cfg, &planes);
             let (tape, _) = coder
-                .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                 .unwrap();
             let (data, _) = coder
-                .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                .write_slice(&mut f, &idr_pic(&img, qp), &tape, &ledger, &cancel)
                 .unwrap();
             if qp == 0 {
                 let pixels = (cfg.width * cfg.height) as usize;
                 assert!(data.len() > pixels / 2, "{what} {} bytes", data.len());
             }
-            let g = decoded(&coder, qp, &data, &ledger);
-            assert_eq!(f.slices, g.slices, "{what} slices");
-            assert_eq!(f.slice_idx, g.slice_idx, "{what} slice_idx");
-            assert_eq!(f.sao, g.sao, "{what} sao");
-            assert_eq!(f.qp_y, g.qp_y, "{what} qp_y");
-            assert_eq!(f.intra_mode, g.intra_mode, "{what} intra_mode");
-            assert_eq!(f.ct_depth, g.ct_depth, "{what} ct_depth");
-            assert_eq!(f.edge_v, g.edge_v, "{what} edge_v");
-            assert_eq!(f.edge_h, g.edge_h, "{what} edge_h");
-            assert_eq!(f.no_filter, g.no_filter, "{what} no_filter");
-            assert_eq!(f.planes, g.planes, "{what} planes");
+            let g = decoded(&coder, &idr_pic(&img, qp), &data, &ledger);
+            assert_same(&f, &g, &what);
             // The comparison must not be between two empty states.
             if cfg.width == 130 {
                 assert!(f.edge_v.contains(&2), "{what} no edge");
@@ -3570,10 +3912,10 @@ mod tests {
             let planes = noise(&cfg, 7);
             let img = image(&cfg, &planes);
             let (tape, _) = coder
-                .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                 .unwrap();
             let (data, _) = coder
-                .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                .write_slice(&mut f, &idr_pic(&img, qp), &tape, &ledger, &cancel)
                 .unwrap();
             let mut enc = Enc::new();
             let mut ctx = Contexts::init(qp, init_type(2, false));
@@ -3619,11 +3961,11 @@ mod tests {
                     let mut f = Frame::new(&coder.act, &ledger).unwrap();
                     let img = image(&cfg, planes);
                     let (tape, _) = coder
-                        .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                        .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                         .unwrap();
                     deblock::deblock(&mut f, &coder.act, &cancel, 1).unwrap();
                     coder
-                        .write_slice(&mut f, &img, &tape, qp, &ledger, &cancel)
+                        .write_slice(&mut f, &idr_pic(&img, qp), &tape, &ledger, &cancel)
                         .unwrap();
                     // Lambda 0 and weights 1.
                     let sao = Sao::new(&img, 1, 0, [1; 3]);
@@ -3705,7 +4047,7 @@ mod tests {
             // The CTUs of any picture: the second pass does not look at them.
             let any = noise(&cfg, 13);
             let (tape, _) = coder
-                .code_slice(&mut f, &image(&cfg, &any), 0, &ledger, &cancel)
+                .code_slice(&mut f, &idr_pic(&image(&cfg, &any), 0), &ledger, &cancel)
                 .unwrap();
             for (plane, src) in f.planes.iter_mut().zip(noise(&cfg, 17)) {
                 assert_eq!(plane.len(), src.len());
@@ -3718,16 +4060,17 @@ mod tests {
             sao::sao(&mut f, &coder.act, &ledger, &cancel, 1).unwrap();
             let src = std::mem::replace(&mut f.planes, deblocked);
             let src: [Vec<u16>; 3] = src.try_into().unwrap();
+            let img = image(&cfg, &src);
             f.sao.fill(SaoParams::default());
             tally::COUNTS.with(|t| t.set([0; tally::N]));
             let (data, _) = coder
-                .write_slice(&mut f, &image(&cfg, &src), &tape, 0, &ledger, &cancel)
+                .write_slice(&mut f, &idr_pic(&img, 0), &tape, &ledger, &cancel)
                 .unwrap();
             assert_eq!(f.sao, want, "{depth} bit");
             let t = tally::COUNTS.with(std::cell::Cell::get);
             let merges = &t[tally::SAO_MERGE..][..2];
             assert_eq!(merges, [1, 1], "{depth} bit: merges left and up");
-            let g = decoded(&coder, 0, &data, &ledger);
+            let g = decoded(&coder, &idr_pic(&img, 0), &data, &ledger);
             assert_eq!(g.sao, want, "{depth} bit: parsed");
         }
     }
@@ -3786,7 +4129,7 @@ mod tests {
                     // The reconstruction before the in-loop filters.
                     let mut f = Frame::new(&coder.act, &ledger).unwrap();
                     coder
-                        .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                        .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                         .unwrap();
                     db.push(psnr(&cfg, &f, &planes));
                 }
@@ -3797,8 +4140,8 @@ mod tests {
         }
     }
 
-    /// The tape and the slice data stay within the room that is booked for them: a capacity that
-    /// is not the booking has grown past it.
+    /// The tape and the slice data of an I and a P picture stay within the room that is booked for
+    /// them: a capacity that is not the booking has grown past it.
     #[test]
     fn tape_and_slice_data_fit_the_bound() {
         let cancel = AtomicBool::new(false);
@@ -3807,18 +4150,24 @@ mod tests {
                 let what = format!("{} {speed:?}", what(&cfg));
                 let ledger = ledger();
                 let coder = new_coder(&cfg, speed, &ledger);
-                let mut f = Frame::new(&coder.act, &ledger).unwrap();
                 let planes = noise(&cfg, 5);
                 let img = image(&cfg, &planes);
                 let max = coder.ctbs().unwrap() * TAPE_CTB;
-                let (tape, booked) = coder.code_slice(&mut f, &img, 0, &ledger, &cancel).unwrap();
-                assert!(tape.len() <= max, "{what}");
-                assert_eq!(tape.capacity(), booked, "{what}");
-                let (data, booked) = coder
-                    .write_slice(&mut f, &img, &tape, 0, &ledger, &cancel)
-                    .unwrap();
-                assert!(data.len() <= booked, "{what}");
-                assert_eq!(data.capacity(), booked, "{what}");
+                let (s, mut dpb) = first_p(&coder.act);
+                let set = rps(s, 0);
+                let p = trail(&img, 0, s, 0, &set, &mut dpb);
+                for pic in [idr_pic(&img, 0), p] {
+                    let what = format!("{what} {:?}", pic.header.slice_type);
+                    let mut f = Frame::new(&coder.act, &ledger).unwrap();
+                    let (tape, booked) = coder.code_slice(&mut f, &pic, &ledger, &cancel).unwrap();
+                    assert!(tape.len() <= max, "{what}");
+                    assert_eq!(tape.capacity(), booked, "{what}");
+                    let (data, booked) = coder
+                        .write_slice(&mut f, &pic, &tape, &ledger, &cancel)
+                        .unwrap();
+                    assert!(data.len() <= booked, "{what}");
+                    assert_eq!(data.capacity(), booked, "{what}");
+                }
             }
         }
     }
@@ -3850,7 +4199,7 @@ mod tests {
                     let img = image(&cfg, &planes);
                     let mut f = Frame::new(&coder.act, &ledger).unwrap();
                     coder
-                        .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                        .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                         .unwrap();
                 }
             }
@@ -3936,7 +4285,7 @@ mod tests {
         let mut f = Frame::new(&coder.act, &ledger).unwrap();
         tally::SPOIL.with(|s| s.set(true));
         coder
-            .code_slice(&mut f, &img, 22, &ledger, &cancel)
+            .code_slice(&mut f, &idr_pic(&img, 22), &ledger, &cancel)
             .unwrap();
     }
 
@@ -3954,7 +4303,7 @@ mod tests {
         let mut f = Frame::new(&coder.act, &ledger).unwrap();
         tally::NO_SETTLE.with(|s| s.set(true));
         coder
-            .code_slice(&mut f, &img, 22, &ledger, &cancel)
+            .code_slice(&mut f, &idr_pic(&img, 22), &ledger, &cancel)
             .unwrap();
     }
 
@@ -3982,7 +4331,7 @@ mod tests {
                 (coder.cu_log2_cap, coder.eager_recon) = (cap, eager);
                 let mut f = Frame::new(&coder.act, &ledger).unwrap();
                 let (tape, _) = coder
-                    .code_slice(&mut f, &img, qp, &ledger, &cancel)
+                    .code_slice(&mut f, &idr_pic(&img, qp), &ledger, &cancel)
                     .unwrap();
                 (tape, f.planes.clone())
             });
@@ -4051,7 +4400,7 @@ mod tests {
                 let coder = new_coder(&cfg, speed, &ledger);
                 let mut f = Frame::new(&coder.act, &ledger).unwrap();
                 coder
-                    .code_slice(&mut f, &img, INIT_QP, &ledger, &cancel)
+                    .code_slice(&mut f, &idr_pic(&img, INIT_QP), &ledger, &cancel)
                     .unwrap();
                 let t = COUNTS.with(std::cell::Cell::get);
                 if lazy_recon(speed) {
@@ -4171,7 +4520,7 @@ mod tests {
     #[test]
     fn work_bytes() {
         // The arithmetic in the doc comment of WORK_BYTES and in docs/limits.md.
-        assert_eq!(WORK_BYTES, 60_032);
+        assert_eq!(WORK_BYTES, 61_056);
     }
 
     #[test]
@@ -4182,49 +4531,50 @@ mod tests {
             payload: &[7; 20],
         }];
         for cfg in configs() {
-            let what = what(&cfg);
-            // The bookings come back after the caller releases the two it owns.
             let ledger = ledger();
             let coder = new_coder(&cfg, Speed::Default, &ledger);
             let before = ledger.left();
             let planes = noise(&cfg, 9);
             let img = image(&cfg, &planes);
-            let pic = PicIn {
-                src: &img,
-                header: idr(0),
-                sei: &sei,
-                threads: 1,
-            };
-            let (data, frame) = coder.encode(&pic, &ledger, &cancel).unwrap();
-            assert!(ledger.left() < before, "{what}");
-            ledger.release(data.len());
-            ledger.release(frame.charged);
-            assert_eq!(ledger.left(), before, "{what}");
-            // A budget too small fails with AllocLimit and leaves nothing booked.
-            let mut done = false;
-            let limits = Limits::default();
-            for budget in (SMALL..SMALL + (16 << 10) * 200).step_by(16 << 10) {
-                let ledger = Ledger::default();
-                ledger.reset(budget, 0).unwrap();
-                let Ok(coder) = PicCoder::new(cfg.clone(), Speed::Default, &limits, &ledger) else {
-                    continue;
-                };
-                let before = ledger.left();
-                match coder.encode(&pic, &ledger, &cancel) {
-                    Ok((data, frame)) => {
-                        ledger.release(data.len());
-                        ledger.release(frame.charged);
-                        assert_eq!(ledger.left(), before, "{what} budget {budget}");
-                        done = true;
-                        break;
-                    }
-                    Err(e) => {
-                        assert_eq!(e, Error::AllocLimit, "{what} budget {budget}");
-                        assert_eq!(ledger.left(), before, "{what} budget {budget}");
+            let (s, mut dpb) = first_p(&coder.act);
+            let set = rps(s, 0);
+            let p = trail(&img, 0, s, 0, &set, &mut dpb);
+            for mut pic in [idr_pic(&img, 0), p] {
+                pic.sei = &sei;
+                let what = format!("{} {:?}", what(&cfg), pic.header.slice_type);
+                // The bookings come back after the caller releases the two it owns.
+                let (data, frame) = coder.encode(&pic, &ledger, &cancel).unwrap();
+                assert!(ledger.left() < before, "{what}");
+                ledger.release(data.len());
+                ledger.release(frame.charged);
+                assert_eq!(ledger.left(), before, "{what}");
+                // A budget too small fails with AllocLimit and leaves nothing booked.
+                let mut done = false;
+                let limits = Limits::default();
+                for budget in (SMALL..SMALL + (16 << 10) * 200).step_by(16 << 10) {
+                    let ledger = Ledger::default();
+                    ledger.reset(budget, 0).unwrap();
+                    let coder = PicCoder::new(cfg.clone(), Speed::Default, &limits, &ledger);
+                    let Ok(coder) = coder else {
+                        continue;
+                    };
+                    let before = ledger.left();
+                    match coder.encode(&pic, &ledger, &cancel) {
+                        Ok((data, frame)) => {
+                            ledger.release(data.len());
+                            ledger.release(frame.charged);
+                            assert_eq!(ledger.left(), before, "{what} budget {budget}");
+                            done = true;
+                            break;
+                        }
+                        Err(e) => {
+                            assert_eq!(e, Error::AllocLimit, "{what} budget {budget}");
+                            assert_eq!(ledger.left(), before, "{what} budget {budget}");
+                        }
                     }
                 }
+                assert!(done, "{what}: no budget was enough");
             }
-            assert!(done, "{what}: no budget was enough");
         }
     }
 
@@ -4238,19 +4588,14 @@ mod tests {
         let mut f = Frame::new(&coder.act, &ledger).unwrap();
         let planes = noise(&cfg, 1);
         let img = image(&cfg, &planes);
-        let err = coder.code_slice(&mut f, &img, 26, &ledger, &cancel).err();
+        let pic = idr_pic(&img, 26);
+        let err = coder.code_slice(&mut f, &pic, &ledger, &cancel).err();
         assert_eq!(err, Some(Error::Cancelled));
         assert!(!f.ctb_started(0));
         let n = f.charged;
         drop(f);
         ledger.release(n);
         assert_eq!(ledger.left(), before);
-        let pic = PicIn {
-            src: &img,
-            header: idr(26),
-            sei: &[],
-            threads: 1,
-        };
         let err = coder.encode(&pic, &ledger, &cancel).err();
         assert_eq!(err, Some(Error::Cancelled));
         assert_eq!(ledger.left(), before);
