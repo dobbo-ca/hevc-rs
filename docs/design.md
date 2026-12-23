@@ -9,7 +9,7 @@ compensation, weighted prediction, deblocking bS from motion) is specified in `d
 ## Hard rules
 
 - No local builds: never run cargo build/test/check/clippy/bench/run/miri/fuzz, rustc, cc, gcc,
-  python, perl, ffmpeg, dec265 or any other analysis tool on the owner's Mac. Only edit,
+  python, perl, ffmpeg, dec265 or any other analysis tool on a developer machine. Only edit,
   `cargo fmt`, `cargo generate-lockfile`, git, gh. CI on ARC is the only build.
 - No C dependency in the crate. libde265 and ffmpeg are CI-only oracle tools.
 - Never panic on hostile input. Non-test code denies `clippy::unwrap_used`, `expect_used`,
@@ -641,7 +641,7 @@ the shared deblocked copy. Details and the deviation from the pool convention: t
   files. Fetched in CI once per corpus version into the Actions cache
   (`.github/workflows/corpus.yml`), never committed.
 
-## Metadata (owner rule, 2026-11-19)
+## Metadata (rule of 2026-11-19)
 
 Keep metadata by default and expose it raw: SEI messages (for example mastering display colour
 volume, content light level) and the colour information of the VUI. An option may drop them.
@@ -717,7 +717,7 @@ pub enum Transform { Clap(Clap), Rotate(u16), Mirror(Axis) }   // own types, sam
 - Not applied by default: `irot`, `imir`, `clap` come back raw and in file order in `transforms`
   (the metadata rule: they are never dropped). `Options::apply_transforms` (default false)
   applies them; see "Transforms" below.
-- Metadata is kept raw (the owner rule above): `image.sei`, `image.info.vui` and `poc` are the
+- Metadata is kept raw (the metadata rule above): `image.sei`, `image.info.vui` and `poc` are the
   first tile's; `hash_ok` is `Some(true)` only if every tile's hash was checked and passed (so `None` unless `Options::check_hash` is true).
   `Options::metadata` false drops them.
 - `alpha` is the luma plane of the auxiliary alpha item (`Image::alpha` of isobmff:
