@@ -41,6 +41,9 @@ COPY . .
 # cache is shared by every branch and cargo compares mtimes: another branch's newer build would be
 # reused as this one's, so every RUN touches the .rs files itself, just before cargo starts.
 FROM src AS ci
+# No crate joins the build without a line in ci/allowed-crates.txt.
+RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
+    sh ci/check-deps.sh
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo fmt --check
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
