@@ -13,10 +13,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  # Not a required check, and no gate on the score: bytes and SSIMULACRA2 (mean, p5, min) of the
-  # intra encoder over a quality sweep, 8 and 10 bit, with x265 beside it (docs/encoder.md section
-  # 10, tests/parity/enc-quality.sh). It fails when a photograph is missing or has a wrong sha256, or
-  # when an encode, a decode or a score fails.
+  # Not a required check: bytes and SSIMULACRA2 (mean, p5, min) of the intra encoder over a quality
+  # sweep, 8 and 10 bit, with x265 beside it (docs/encoder.md section 10,
+  # tests/parity/enc-quality.sh). It fails when p5 at the default quality is below 80 at 8 or 10 bit,
+  # when a photograph is missing or has a wrong sha256, or when an encode, a decode or a score fails.
   enc-quality:
     if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04

@@ -2,7 +2,7 @@
 
 HEVC (H.265) decoding of I, P and B pictures under strict resource limits, in Rust. It decodes Main, Main 10 and Main Still Picture streams (4:2:0 and 4:0:0, 8 to 12 bits per component) from an Annex B byte stream or from HEIF/MP4 samples plus an `hvcC` record, bit-exact with the spec and with libde265 and ffmpeg on the JCT-VC conformance streams in CI (whole streams, docs/parity.md). Every picture is decoded (CABAC, intra and inter prediction, residual, deblocking, SAO). It is a new crate written from the H.265 spec, not a port. Pure Rust, one dependency (isobmff-rs, for HEIC), `unsafe` only in the SIMD dispatch and load/store helpers (docs/safety.md). Apache-2.0; see `NOTICE`.
 
-Encoding (`hevc::Encoder`, docs/encoder.md) is in progress. By default it codes one IDR picture per frame. With `EncodeOptions { intra_only: false, .. }` it also codes P and B pictures, in groups of up to 4 frames: frames wait for the group (`flush` ends the input), `force_idr` starts a new sequence, and the access units come out in decode order. P and B pictures have no motion search yet, so they save bytes only where the content does not move.
+Encoding (`hevc::Encoder`, 4:2:0 at 8 and 10 bit, docs/encoder.md) is in progress: intra coding is done, inter coding and the bitrate cap are not. By default it codes one IDR picture per frame. With `EncodeOptions { intra_only: false, .. }` it also codes P and B pictures, in groups of up to 4 frames: frames wait for the group (`flush` ends the input), `force_idr` starts a new sequence, and the access units come out in decode order. P and B pictures have no motion search yet, so they save bytes only where the content does not move.
 
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 
@@ -40,6 +40,44 @@ while let Some((tag, picture)) = d.pull() { /* the rest */ }
 ```
 
 Memory is the DPB plus the pictures not pulled yet, charged to `max_alloc` over the decoder's life; `max_pictures` counts the pictures of one `push`. Each picture is decoded inside its push, on the calling thread, with the filters in up to `max_threads` bands. A failing push drops its access unit and the decoder goes on (docs/inter.md, "Streaming decoder (A0)").
+
+## Encoder quick start
+
+The `rev` above is older than the encoder: use a later commit.
+
+```rust
+use hevc::{ColorInfo, EncodeOptions, Encoder, FrameIn, Image, Layout, Limits, VideoTiming};
+use std::sync::atomic::AtomicBool;
+
+let color = ColorInfo { // BT.709, limited range
+    colour_primaries: 1,
+    transfer_characteristics: 1,
+    matrix_coeffs: 1,
+    full_range: false,
+    chroma_sample_loc: None,
+};
+let timing = VideoTiming { timescale: 30, min_gap: Some(1), decode_delay: 0 }; // 30 frames per second; 2 with `intra_only: false`
+let opts = EncodeOptions::default(); // quality 85, every picture an IDR
+let mut enc = Encoder::new(1920, 1080, 8, &color, &timing, &opts, &Limits::default())?;
+let cancel = AtomicBool::new(false);
+for (i, [y, cb, cr]) in frames.iter().enumerate() { // Vec<u16> planes
+    let image = Image {
+        width: 1920,
+        height: 1080,
+        bit_depth: 8,
+        layout: Layout::Yuv420,
+        planes: [y, cb, cr],
+        strides: [1920, 960, 960],
+    };
+    let frame = FrameIn { image: &image, tag: i as u64, force_idr: false, sei: &[], rpu: None };
+    enc.push(&frame, &cancel)?;
+    while let Some(unit) = enc.pull() { /* unit.data: an MP4 sample (4-byte NAL lengths) */ }
+}
+enc.flush(&cancel)?; // needed with `intra_only: false`; then pull the rest
+let config = enc.hvcc(); // the `hvcC` payload
+```
+
+`quality` (0 to 100, default 85) sets the QP: 51 at 0, 19 at 85, 12 at 100. On the photographs of the quality job the default scores SSIMULACRA2 80 or more at the 5th percentile, at 8 and 10 bit (docs/encoder.md section 10).
 
 ## Resource limits
 

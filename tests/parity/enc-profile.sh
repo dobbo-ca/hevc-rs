@@ -65,7 +65,7 @@ for f in /photos/yuv/*.yuv; do
 done
 [ $np -gt 0 ] || bad=1
 {
-  echo "## hevc-rs encoder profile, $ARCH: 1920x1080 8-bit synthetic pictures and photographs, QP 26, 1 thread"; echo
+  echo "## hevc-rs encoder profile, $ARCH: 1920x1080 8-bit synthetic pictures and photographs, QP 19 (trial counts: QP 26), 1 thread"; echo
   cpu=$(lscpu 2> /dev/null | sed -n 's/^Model name: *//p' | head -n1)
   echo "CPU: ${cpu:-unknown}, $(nproc) CPUs. SIMD tier of the callgrind runs: $TIER."; echo
   for s in default fast; do

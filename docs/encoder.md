@@ -87,7 +87,7 @@ pub struct VideoTiming {
 }
 pub const MAX_NUM_REORDER_PICS: u32 = 2;   // sps_max_num_reorder_pics of every stream (section 6)
 pub struct EncodeOptions {
-    pub quality: u8,                       // 0..=100, default 85 (default QP set in E9)
+    pub quality: u8,                       // 0..=100, default 85 (QP 19)
     pub speed: Speed,
     pub intra_only: bool,                  // every picture an IDR (default true until E14); false: P and B too
     pub max_level_idc: u8,                 // highest level the caller accepts (default 153 = 5.1)
@@ -252,7 +252,6 @@ parity jobs prove it).
   `rangeTabLps`. Bypass bins cost 256.
 - **Lambda.** From QP by the usual intra and inter weights (`lambda = c * 2^((QP - 12) / 3)`),
   stored as a fixed-point table per slice type; chroma SSE weighted by the luma/chroma QP gap.
-  E9 tunes the constants against the quality gate.
 - **Mode search (intra, `Default`).** SATD (Hadamard 4x4 / 8x8) of a coarse set of luma modes,
   refined around the best; the 3 most probable modes join the shortlist where their SATD cost is
   close to it (`MPM_MARGIN_Q8_*`, section 12); full RD on a shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,
@@ -266,11 +265,11 @@ parity jobs prove it).
   decoder's own interpolation. Every MV is clipped so that the reference block lies within the
   picture plus a margin of 64 + 8 samples. The decoder pads beyond that anyway; the clip keeps
   the stream away from extreme MVs that we cannot test on every player.
-- **Quality knob.** `quality` maps to the picture QP by a piecewise linear table per bit depth.
-  The default value 85 maps to the highest QP whose SSIMULACRA2 p5 on the intra corpus is at least
-  80 (set in E9). B pictures use QP offsets by hierarchy level (section 6).
-  Until E9, the table is the same for both bit depths: QP 51 at 0, 26 at 85 and 12 at 100,
-  linear between those points.
+- **Quality knob.** `quality` maps to the picture QP by a piecewise linear table, the same for both
+  bit depths: QP 51 at 0, 19 at 85 (the default) and 12 at 100, linear between those points. At QP
+  19 the SSIMULACRA2 p5 on the intra corpus is 80.7 at 8 bit and 81.4 at 10 bit (E9; the bar is
+  80, section 10). B pictures use QP offsets by hierarchy level (section 6). The PPS keeps
+  init_qp 26; `slice_qp_delta` carries the difference.
 - **Speed presets.** `Slow`, `Default`, `Fast` change search depth only (CU depth, modes tried,
   search range, TU depth), never the coding tools in the SPS/PPS, so every preset gives the same
   parameter sets for the same input size and options.
@@ -425,7 +424,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
   15 synthetic inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
-  pictures each, QP 26) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
+  pictures each, QP 19) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
   and from E10 60 streams with P and B pictures: the five patterns, half still and half moving, at
   64x64 and 202x118, 17 pictures each (IDR pictures forced so that mini-GOPs of 4, 2, 3 and 1
   pictures occur).
@@ -455,8 +454,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
   quality, 8 bit and 10 bit. x265 (`--preset medium`, all-intra, a CRF sweep) runs beside it for
   bytes at equal score, as information only. Job: `enc-quality.yml` (dispatch, and pull requests
   that change `src/enc/`, the script or the corpus list), `tests/parity/enc-quality.sh` with
-  `encx encode`; every photograph is encoded at both bit depths. Until the default is decided the
-  job reports the scores and does not fail on them.
+  `encx encode`; every photograph is encoded at both bit depths. The job fails when p5 at the
+  default quality is below the bar at either bit depth.
 - **Inter (E14).** Openly licensed clips (Blender open movies, CC BY, attribution in the README;
   synthetic ffmpeg sources) at 1080p and 640x360, 8 and 10 bit, at the default quality. Per frame
   against the source: SSIMULACRA2 minimum >= 60 and 1st percentile >= 70; mean reported; bytes
@@ -494,10 +493,12 @@ and by browsers. These hold from task E4 and are tested in this crate:
   and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,
   PSNR-Y and PSNR-YUV (6:1:1) of picture 0, base and head, and a row `all` sums the times and
   bytes over the inputs. Column J change: the change of J = SSE * 256 + lambda_q8 * 8 * bytes
-  (SSE of Y, Cb and Cr, QP 26), head vs base, summed in row `all`; column BD-rate: the
+  (SSE of Y, Cb and Cr, QP 19), head vs base, summed in row `all`; column BD-rate: the
   Bjontegaard rate of head vs base, bytes at equal PSNR-YUV from `encx rd --qp` at QP 22, 27, 32
   and 37 (cubic fit of log bytes), and in row `all` the mean over the inputs. A change of the
   encoder's decisions is judged on all inputs, not on `mix` alone. No gate on speed or bytes.
+  Times, bytes and J are at QP 19, the default quality, from E9 on; those recorded before E9 are
+  at QP 26 and not comparable.
   Check `photo-streams`: each cell writes the sha256 of the `encx rd` stream of every photograph
   at `slow`, `default` and `fast` (`ENCX_OUT`), and the job fails on any difference between
   x86_64 and arm64 at 1 or 4 threads; it runs on such pull requests, so it catches an
@@ -739,8 +740,7 @@ Global rules for every task:
 - Recon through `transform::reconstruct`. Tests: round trip on noise images at QP 0, 22, 37, 51.
 - Done in E5:
   - CUs are at most 32x32 until E7, so each CU is one transform unit (a 64x64 block splits).
-  - `PicCoder` takes the QP as a parameter. The API stays at QP 26 until E9 owns the quality
-    to QP table.
+  - `PicCoder` takes the QP as a parameter; the API maps `quality` to it (section 5).
   - The slice output is booked per CTU, from a worst-case bound for the bytes of one CTB with
     residual data.
   - The context helpers (`residual::last_ctx`, `csbf_inc`, `g1_ctx_set`, `g1_inc`, `g2_inc`)
@@ -755,7 +755,6 @@ Global rules for every task:
     helpers (`residual::sig_pattern`, `sig_offset`, `scan_idx`, `ctu::qp_c`, the new context
     helpers) got `#[inline(always)]`.
 - Later tuning items (E5 defaults, each to be measured against the quality gate of section 10):
-  - QP fixed at 26 in the public API (E9 maps quality to QP).
   - CUs at most 32x32 with one transform unit each (E7 adds 64x64 CUs and the RQT search).
   - Intra dead-zone rounding offset 171/512 (1/3); inter gets its own offset in E10.
   - Flat scaling lists (`scaling_list_enabled_flag` 0).
@@ -1077,15 +1076,15 @@ Global rules for every task:
 
 ### E9 Intra quality gate
 
-- `tests/parity/enc-quality.sh`, `examples/encq.rs`, the corpus list with licences. Sets the
+- `tests/parity/enc-quality.sh`, `encx encode`, the corpus list with licences. Sets the
   quality-to-QP table and its default. The README gets the encoder quick start. The x265
   Dockerfile stage for the byte comparison of section 10 (moved here from E6).
 - Natural content: the synthetic inputs of the oracle miss the paths that natural images take,
   so the quality job also encodes openly licensed photographs, as in av1-rs: a corpus list with
   the licence, page and SHA-256 of each file, fetched once into the Actions cache, a hash check
   after each restore, and a failed job if fewer files than listed are present.
-- Done: p5 >= 80 at the default, 8 and 10 bit, in the job summary. The intra part ends here: the
-  API can give an all-intra HEVC track.
+- Done: p5 >= 80 at the default (quality 85, QP 19), 8 and 10 bit, in the job summary, and the job
+  fails below it. The intra part ends here: the API can give an all-intra HEVC track.
 
 ### E10 Inter structure
 
