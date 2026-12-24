@@ -34,6 +34,7 @@ const RASTER4: [[u8; 16]; 3] = [
 ];
 
 /// The 16 coefficients of sub-block (xs, ys) in scan order; `raster` is a row of RASTER4.
+/// An error when one is above 32768 in magnitude.
 fn sub_block(
     coeffs: &[i32],
     raster: &[u8; 16],
@@ -47,6 +48,12 @@ fn sub_block(
         for (d, &c) in row.iter_mut().zip(src) {
             *d = c;
         }
+    }
+    let bad = blk
+        .iter()
+        .fold(false, |b, c| b | (c.unsigned_abs() > 32768));
+    if bad {
+        return Err(BAD);
     }
     let mut sub = [0; 16];
     for (d, &r) in sub.iter_mut().zip(raster) {
@@ -119,14 +126,12 @@ pub(crate) fn residual_coding<B: Bins>(
     let coeffs = coeffs.get(..n_tb * n_tb).ok_or(BAD)?;
     let sb_dim = 1usize << (log2 - 2);
     // The non-zero sub-blocks, bit yS * 8 + xS: chunk k is row k >> (log2 - 2) of the block,
-    // columns 4 * xS to 4 * xS + 3 with xS = k % sb_dim.
+    // columns 4 * xS to 4 * xS + 3 with xS = k % sb_dim. `sub_block` checks the range of the
+    // coefficients: every non-zero sub-block goes through it.
     let mut nz = 0u64;
     for (k, row) in coeffs.as_chunks::<4>().0.iter().enumerate() {
-        let max = row.iter().fold(0, |m, c| c.unsigned_abs().max(m));
-        if max > 32768 {
-            return Err(BAD);
-        }
-        nz |= u64::from(max != 0) << ((k >> log2) * 8 + (k & (sb_dim - 1)));
+        let any = *row != [0; 4];
+        nz |= u64::from(any) << ((k >> log2) * 8 + (k & (sb_dim - 1)));
     }
     let chroma = p.c_idx > 0;
     let sb_scan = scan(log2 - 2, p.scan_idx)?;
@@ -654,6 +659,10 @@ pub(crate) mod tests {
         assert!(run(&params(6, 0, 0), &one).is_err());
         one[3] = 32769;
         assert!(run(&params(3, 0, 0), &one).is_err());
+        // Also in a sub-block before the last.
+        one[63] = 1;
+        assert!(run(&params(3, 0, 0), &one).is_err());
+        one[63] = 0;
         one[3] = 1;
         for set in 0..3 {
             let mut p = params(3, 0, 0);
