@@ -945,10 +945,10 @@ fn stream_hash(depth: u8) -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0;
+const STREAM_HASH: u64 = 0x1eef_3d3a_56c1_2a95;
 
 /// The same at 10 bit.
-const STREAM_HASH_10: u64 = 0;
+const STREAM_HASH_10: u64 = 0x42d6_e132_2e94_d934;
 
 #[test]
 fn same_bytes_on_every_architecture() {
@@ -1198,8 +1198,8 @@ fn inter_hash(depth: u8) -> u64 {
 
 /// The bytes of a stream with P and B pictures, on every architecture and SIMD tier, at 8 and at
 /// 10 bit.
-const INTER_HASH: u64 = 0;
-const INTER_HASH_10: u64 = 0;
+const INTER_HASH: u64 = 0xedf7_bc61_860e_0126;
+const INTER_HASH_10: u64 = 0x2991_d12c_2c5f_e201;
 
 #[test]
 fn same_inter_bytes_on_every_architecture() {

@@ -252,7 +252,6 @@ parity jobs prove it).
   `rangeTabLps`. Bypass bins cost 256.
 - **Lambda.** From QP by the usual intra and inter weights (`lambda = c * 2^((QP - 12) / 3)`),
   stored as a fixed-point table per slice type; chroma SSE weighted by the luma/chroma QP gap.
-  E9 tunes the constants against the quality gate.
 - **Mode search (intra, `Default`).** SATD (Hadamard 4x4 / 8x8) of a coarse set of luma modes,
   refined around the best; the 3 most probable modes join the shortlist where their SATD cost is
   close to it (`MPM_MARGIN_Q8_*`, section 12); full RD on a shortlist of up to 3 plus the MPMs. Chroma: full RD on the 5 modes. `Slow` widens the shortlist,

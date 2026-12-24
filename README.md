@@ -56,7 +56,7 @@ let color = ColorInfo { // BT.709, limited range
     full_range: false,
     chroma_sample_loc: None,
 };
-let timing = VideoTiming { timescale: 30, min_gap: Some(1), decode_delay: 0 }; // 30 frames per second
+let timing = VideoTiming { timescale: 30, min_gap: Some(1), decode_delay: 0 }; // 30 frames per second; 2 with `intra_only: false`
 let opts = EncodeOptions::default(); // quality 85, every picture an IDR
 let mut enc = Encoder::new(1920, 1080, 8, &color, &timing, &opts, &Limits::default())?;
 let cancel = AtomicBool::new(false);
