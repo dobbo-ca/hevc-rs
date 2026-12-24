@@ -6,7 +6,7 @@ Encoding (`hevc::Encoder`, docs/encoder.md) is in progress. By default it codes 
 
 Dependency: `hevc = { git = "https://github.com/dobbo-ca/hevc-rs", rev = "55ea54ab68623d50c10362b537dcb16b11ac74e2" }`
 
-**PATENT CAUTION:** HEVC is covered by patent pools. Users must check the licensing that applies to their use.
+**Patents and use.** HEVC (H.265) is covered by patents that third parties hold, some of them in patent pools. The licence of this repository covers the code only and grants no rights under those patents. Whoever uses or distributes it, and in particular uses or distributes it commercially, is responsible for getting the patent licences that they need. The author uses it for personal, non-commercial purposes; this does not mean that any use is free of patent obligations.
 
 ## Quick start
 
