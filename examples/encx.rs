@@ -4,7 +4,7 @@
 //! bit (`.yuv` in yuv420p10le); and at the two small sizes `<pattern>-inter-<speed>-...`, streams
 //! of 17 pictures with P and B pictures. `encx bench [--threads N] [--pictures N] [--speed S]
 //! [--yuv F] [--qp Q] [--depth D]` encodes N (default 8) synthetic 1920x1080 pictures at speed S
-//! (`slow`, `default` or `fast`; default `default`) and QP Q (0 to 51; default 26) and prints
+//! (`slow`, `default` or `fast`; default `default`) and QP Q (0 to 51; default 19) and prints
 //! `<seconds per picture> <bytes>`. With `--yuv F` the pictures are the 8-bit 4:2:0 1920x1080
 //! frames of the raw file F, repeated cyclically to N. With `--depth 10` (default 8) the 8-bit
 //! pictures are expanded to 10 bit and encoded as Main 10. All its pictures are IDR pictures.
@@ -12,7 +12,7 @@
 //! <psnr_yuv> <j>` of its reconstruction (PSNR 10 log10(peak^2 / MSE)
 //! per plane with peak 255 or 1023, 99.9999 for MSE 0; psnr_yuv weighs Y, Cb and Cr 6:1:1). J is
 //! the RD cost in integers, (SSE_Y + SSE_Cb + SSE_Cr) * 256 + lambda_q8 * 8 * bytes with lambda_q8
-//! = round(256 * 0.57 * 2^((Q - 12) / 3)), 3706 at QP 26, and 16 times that at 10 bit. With the
+//! = round(256 * 0.57 * 2^((Q - 12) / 3)), 735 at QP 19, and 16 times that at 10 bit. With the
 //! environment variable `ENCX_OUT` set to a path, `encx rd` also writes its stream there (Annex B).
 //! `encx encode <w> <h> <8|10> <quality|default> <in.yuv> <out.265>` encodes one raw 4:2:0 picture
 //! (16-bit little endian samples at 10 bit) at a quality of 0 to 100, or that of
@@ -206,11 +206,12 @@ fn stream(
     std::fs::write(format!("{base}.yuv"), yuv).unwrap();
 }
 
-/// The options of `bench` and `rd`: threads, pictures, speed, raw file, QP and bit depth.
+/// The options of `bench` and `rd`: threads, pictures, speed, raw file, QP (default: that of the
+/// default quality) and bit depth.
 fn options(
     mut args: impl Iterator<Item = String>,
 ) -> (Option<usize>, usize, Speed, Option<String>, i32, u8) {
-    let (mut threads, mut n, mut speed, mut yuv, mut qp) = (None, 8, Speed::Default, None, 26);
+    let (mut threads, mut n, mut speed, mut yuv, mut qp) = (None, 8, Speed::Default, None, 19);
     let mut depth = 8;
     while let Some(a) = args.next() {
         let v = args.next().unwrap_or_default();

@@ -86,8 +86,9 @@
 //! [`Encoder`] takes frames in presentation order and gives access units (MP4 samples) in decode
 //! order, with the `hvcC` record of the stream ([`Encoder::hvcc`]). The pictures have the size and
 //! bit depth that were asked for, with the colour values and SEI messages that were given; the
-//! picture QP follows `quality`, and each picture is checked in full. By default
-//! ([`EncodeOptions::intra_only`]) every push codes one IDR picture and `force_idr` has no effect.
+//! picture QP follows `quality` (QP 19 at the default, 85), and each picture is checked in full.
+//! By default ([`EncodeOptions::intra_only`]) every push codes one IDR picture and `force_idr` has
+//! no effect.
 //! With `intra_only: false` up to 3 frames wait and are coded as P and B pictures: a push gives
 //! no access unit or several, in decode order, [`FrameIn::force_idr`] starts a new sequence,
 //! [`Encoder::flush`] codes the last frames, and [`VideoTiming::decode_delay`] must cover two

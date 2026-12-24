@@ -7,7 +7,7 @@
 use super::gop::{self, Step};
 use super::level::{VideoTiming, choose_level};
 use super::pic::{PicCoder, PicIn, idr, trail};
-use super::ps::{INIT_QP, PsConfig, hvcc_record};
+use super::ps::{PsConfig, hvcc_record};
 use super::sei::{self, Sei};
 #[cfg(feature = "fuzzing")]
 use crate::Samples;
@@ -89,8 +89,9 @@ pub enum Speed {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EncodeOptions {
     /// 0 to 100 (default 85); above 100 is `Error::InvalidInput`. A higher value codes at a lower
-    /// picture QP, so more bytes and less error. QP is 51 at 0, 26 (the default) at 85 and 12
-    /// at 100, linear between those points, the same at 8 and 10 bit.
+    /// picture QP, so more bytes and less error. QP is 51 at 0, 19 (the default) at 85 and 12
+    /// at 100, linear between those points, the same at 8 and 10 bit. The default is set for a
+    /// SSIMULACRA2 score of at least 80 on 95% of a photograph corpus (docs/encoder.md section 10).
     pub quality: u8,
     /// The search effort (default `Speed::Default`).
     pub speed: Speed,
@@ -117,14 +118,14 @@ impl Default for EncodeOptions {
     }
 }
 
-/// The picture QP of `quality` (0 to 100): 51 at 0, `INIT_QP` at 85, 12 at 100, each segment
-/// linear and rounded to the nearest QP.
+/// The picture QP of `quality` (0 to 100): 51 at 0, 19 at 85, 12 at 100, each segment linear and
+/// rounded to the nearest QP.
 fn quality_qp(quality: u8) -> i32 {
     let q = i32::from(quality.min(100));
     if q <= 85 {
-        51 - (q * (51 - INIT_QP) + 42) / 85
+        51 - (q * (51 - 19) + 42) / 85
     } else {
-        INIT_QP - ((q - 85) * (INIT_QP - 12) + 7) / 15
+        19 - ((q - 85) * (19 - 12) + 7) / 15
     }
 }
 
@@ -710,9 +711,9 @@ pub fn encode_debug(
     Ok(out)
 }
 
-/// Sets the QP of the pictures coded after this call (0 to 51; default 26); other values are
-/// `Error::InvalidInput("qp")`. For measurement only (rate-distortion curves); the public options
-/// do not set the QP yet.
+/// Sets the QP of the pictures coded after this call (0 to 51; default: that of
+/// `EncodeOptions::quality`); other values are `Error::InvalidInput("qp")`. For measurement only
+/// (rate-distortion curves).
 #[cfg(feature = "fuzzing")]
 pub fn set_qp(enc: &mut Encoder, qp: i32) -> Result<()> {
     if !(0..=51).contains(&qp) {
@@ -729,6 +730,14 @@ mod tests {
     use crate::frame::PRED_SKIP;
 
     static GO: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn quality_to_qp() {
+        let qps: Vec<i32> = (0..=100).map(quality_qp).collect();
+        assert_eq!([qps[0], qps[85], qps[100]], [51, 19, 12]);
+        assert!(qps.is_sorted_by(|a, b| a >= b), "{qps:?}");
+        assert_eq!(quality_qp(EncodeOptions::default().quality), 19);
+    }
 
     /// An encoder of P and B pictures whose tags are one tick apart.
     fn encoder(w: usize, h: usize) -> Encoder {

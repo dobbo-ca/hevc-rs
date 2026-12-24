@@ -1,5 +1,5 @@
 #!/bin/sh
-# Intra quality of the encoder (docs/encoder.md section 10), report only: no gate on a score.
+# Intra quality of the encoder (docs/encoder.md section 10). Gate: p5 >= 80 at the default quality.
 # enc-quality.sh fetch <list> <dir>: download every photograph of <list> (enc-corpus.txt) into <dir>
 # (3 tries for a failed download or a wrong sha256, then fail).
 # enc-quality.sh check <list> <dir>: every line has a CC0-1.0 or public-domain licence and a source
@@ -10,7 +10,8 @@
 # ffmpeg decodes each stream to 16-bit RGB and ssimulacra2 scores it against the RGB source. `source`
 # is the 4:2:0 picture itself, not coded: the ceiling of the scores. Writes summary.md and results.txt
 # (<encoder> <bit depth> <quality or CRF> <photograph> <bytes> <score>). Fails when a conversion, an
-# encode, a decode or a score fails. p5 is the nearest rank: the ceil(n / 20)-th lowest.
+# encode, a decode or a score fails, or when p5 of ours at the default quality is below 80 at 8 or at
+# 10 bit. p5 is the nearest rank: the ceil(n / 20)-th lowest.
 # CI only (.github/ci/Dockerfile, enc-quality).
 set -eu
 export LC_ALL=C
@@ -107,6 +108,10 @@ sort -k1,1 -k2,2n -k3,3n -k6,6g $W/ok | awk '
 function flush() { if (n) printf "%s %d %d %.2f %.2f %.2f\n", key, n, b, s / n, v[int((n * 5 + 99) / 100)], v[1]; n = b = s = 0 }
 { k = $1 " " $2 " " $3; if (k != key) { flush(); key = k } v[++n] = $6; b += $5; s += $6 }
 END { flush() }' > $W/stats
+# The gate; no result at a bit depth fails too.
+awk '$1 == "ours" && $3 == "default" { p[$2] = $7 }
+  END { for (d = 8; d <= 10; d += 2) if (p[d] + 0 < 80) printf "FAIL ours %d bit default: p5 \"%s\", want at least 80\n", d, p[d] }' \
+  $W/stats >> $W/failed
 
 # Our bytes over x265 bytes at the same score, per photograph: the bytes of x265 interpolated between
 # its two CRFs whose scores are nearest below and above ours; then the median per setting.
@@ -131,7 +136,7 @@ function flush() { if (n) printf "%s %.3f %d\n", key, v[int((n + 1) / 2)], n; n 
 END { flush() }' > $W/ratio
 
 {
-  echo "## Encoder quality, intra (report only)"; echo
+  echo "## Encoder quality, intra (gate: p5 >= 80 at the default quality)"; echo
   echo "$count photographs, the central ${N}x$N of each, 4:2:0, every one at 8 and at 10 bit. SSIMULACRA2 of the ffmpeg decode"
   echo "against the RGB source; bytes: all photographs. \`not coded\`: the 4:2:0 picture itself. Last column: median over"
   echo "the photographs whose score lies within those of the x265 sweep (their number). $(($(date +%s) - t0)) s."

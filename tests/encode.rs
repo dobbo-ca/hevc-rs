@@ -945,10 +945,10 @@ fn stream_hash(depth: u8) -> u64 {
 
 /// The bytes of the stream on every architecture and SIMD tier (CI runs this file on x86_64 and
 /// aarch64, with the default tier and with HEVC_SIMD=scalar).
-const STREAM_HASH: u64 = 0x4c4e_d26e_a5d7_46c9;
+const STREAM_HASH: u64 = 0;
 
 /// The same at 10 bit.
-const STREAM_HASH_10: u64 = 0x3639_1447_e35c_321c;
+const STREAM_HASH_10: u64 = 0;
 
 #[test]
 fn same_bytes_on_every_architecture() {
@@ -1198,8 +1198,8 @@ fn inter_hash(depth: u8) -> u64 {
 
 /// The bytes of a stream with P and B pictures, on every architecture and SIMD tier, at 8 and at
 /// 10 bit.
-const INTER_HASH: u64 = 0x27cc_2dc9_150c_5f65;
-const INTER_HASH_10: u64 = 0x8c0d_e6e0_ccba_644d;
+const INTER_HASH: u64 = 0;
+const INTER_HASH_10: u64 = 0;
 
 #[test]
 fn same_inter_bytes_on_every_architecture() {
@@ -1287,6 +1287,8 @@ fn rd_cost_not_above_e5() {
                 }
                 let new = Encoder::new(w as u32, h as u32, 8, &color, &timing, &opts, &limits);
                 let mut enc = new.unwrap();
+                // The QP of E5_RD and LAMBDA_Q8.
+                hevc::fuzzing::set_qp(&mut enc, 26).unwrap();
                 let out = hevc::fuzzing::encode_debug(&mut enc, &frames, &cancel);
                 let out = out.unwrap();
                 let mut bytes = 0;
