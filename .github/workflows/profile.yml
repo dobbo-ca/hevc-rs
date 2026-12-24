@@ -52,20 +52,9 @@ jobs:
           path: ${{ runner.temp }}/parity-corpus
           key: ${{ needs.corpus.outputs.key }}
           fail-on-cache-miss: true
-      - id: app
-        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
-        with:
-          app-id: ${{ vars.CI_READ_APP_ID }}
-          private-key: ${{ secrets.CI_READ_APP_KEY }}
-          owner: dobbo-ca
-          repositories: isobmff-rs
-          permission-contents: read
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
-          buildkitd-config-inline: |
-            [registry."docker.io"]
-              mirrors = ["mirror.gcr.io"]
       - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -77,8 +66,6 @@ jobs:
           tags: hevc-profile:local
           cache-from: type=gha,scope=hevc-rs-profile
           cache-to: type=gha,mode=max,scope=hevc-rs-profile
-          secrets: |
-            gh_token=${{ steps.app.outputs.token }}
       # The hosted runners default to perf_event_paranoid=4 (no perf events, even in a privileged
       # container), so profile.sh would fall back to callgrind, which cannot run AVX-512 code.
       - run: sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0

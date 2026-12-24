@@ -632,13 +632,10 @@ fn dist_coef_in_search(speed: Speed) -> bool {
     }
 }
 
-/// The RDOQ-light pass at `speed` (`gate::Rdoq`); none at `Slow`, where the search uses it.
-fn rdoq_pass(speed: Speed) -> Option<gate::Rdoq> {
-    match speed {
-        Speed::Slow => None,
-        Speed::Default => Some(gate::RDOQ_DEFAULT),
-        Speed::Fast => Some(gate::RDOQ_FAST),
-    }
+/// The chosen CU is coded again with RDOQ-light at `speed`; not at `Slow`, where the search
+/// uses it.
+fn rdoq_pass(speed: Speed) -> bool {
+    speed != Speed::Slow
 }
 
 /// The rows of the SAO statistics at `speed` (`gate::SAO_STEP_DEFAULT`).
@@ -652,41 +649,30 @@ fn sao_step(speed: Speed) -> usize {
 
 /// The trials of the search at `speed` do not add the residual to the prediction
 /// (docs/enc-recon-skip.md): their distortion does not read the samples, they do not run
-/// RDOQ-light, and the `Winner` pass, which visits every block of the chosen CU in decoding order
-/// right after its search, completes the blocks. Without that pass nothing would.
+/// RDOQ-light, and the RDOQ-light pass, which visits every block of the chosen CU in decoding
+/// order right after its search, completes the blocks. Without that pass nothing would.
 fn lazy_recon(speed: Speed) -> bool {
-    dist_coef_in_search(speed)
-        && !rdoq_in_search(speed)
-        && matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner))
+    dist_coef_in_search(speed) && rdoq_pass(speed)
 }
 
 /// Where [`lazy_recon`]: whether the search itself completes the block of node `t` once its
 /// levels are chosen ([`Coder::settle`]), because the blocks after it in the CU are predicted
 /// from it: children 0 to 2 of a split and NxN PBs 0 to 2. Nothing is predicted from the last
-/// one before the `Winner` pass. The trees of these speeds end at trafoDepth 1 (`tt_depth`); in a
+/// one before the RDOQ-light pass. The trees of these speeds end at trafoDepth 1 (`tt_depth`); in a
 /// deeper one, a child 0 to 2 that splits would have to complete its own last child too.
 fn settled(t: Node) -> bool {
     t.depth > 0 && t.blk < 3
 }
 
-/// K of the luma shortlist at `speed` for a PB of `log2`, whether the MPMs compete in its
-/// ranking, and the margin (Q8) of an appended MPM (`intra::luma_shortlist`, docs/encoder.md
-/// section 5): `Slow` the best 8 for an 8x8 or 4x4 PB and 4 for a larger one, `Default` 3 and
-/// `Fast` 1 (`gate`).
-fn shortlist(speed: Speed, log2: u32) -> (usize, bool, Option<u32>) {
+/// K of the luma shortlist at `speed` for a PB of `log2` and the margin (Q8) of an appended MPM
+/// (`intra::luma_shortlist`, docs/encoder.md section 5): `Slow` the best 8 for an 8x8 or 4x4 PB
+/// and 4 for a larger one, `Default` 3 and `Fast` 1 (`gate`).
+fn shortlist(speed: Speed, log2: u32) -> (usize, Option<u32>) {
     match speed {
-        Speed::Slow if log2 <= 3 => (8, false, None),
-        Speed::Slow => (4, false, None),
-        Speed::Default => (
-            gate::LUMA_LIST_DEFAULT,
-            gate::RANK_MPMS_DEFAULT,
-            gate::MPM_MARGIN_Q8_DEFAULT,
-        ),
-        Speed::Fast => (
-            gate::LUMA_LIST_FAST,
-            gate::RANK_MPMS_FAST,
-            gate::MPM_MARGIN_Q8_FAST,
-        ),
+        Speed::Slow if log2 <= 3 => (8, None),
+        Speed::Slow => (4, None),
+        Speed::Default => (gate::LUMA_LIST_DEFAULT, gate::MPM_MARGIN_Q8_DEFAULT),
+        Speed::Fast => (gate::LUMA_LIST_FAST, gate::MPM_MARGIN_Q8_FAST),
     }
 }
 
@@ -747,7 +733,7 @@ fn count_recon() {
     tally::add(tally::TU_TRY);
 }
 
-/// The trial counts of the search (test builds): a block of the `Winner` pass, `_k` from
+/// The trial counts of the search (test builds): a block of the RDOQ-light pass, `_k` from
 /// `tally::REUSE` on (cbf 0 reused, cbf 1 reused, coded in full after a change, every block).
 fn count_reuse(_k: usize) {
     #[cfg(test)]
@@ -764,7 +750,7 @@ fn count_chroma(_k: usize) {
 
 /// The trial counts of the search (test builds): a block of cbf 1 where [`lazy_recon`], `_k` from
 /// `tally::LAZY` on (left without its samples by a trial, completed in the search, completed as
-/// it is in the `Winner` pass).
+/// it is in the RDOQ-light pass).
 fn count_lazy(_k: usize) {
     #[cfg(test)]
     tally::add(tally::LAZY + _k);
@@ -886,7 +872,7 @@ struct Tried {
     kept: bool,
 }
 
-/// The search's result of the CU that the `Winner` pass codes again ([`Coder::rdoq_tt`],
+/// The search's result of the CU that the RDOQ-light pass codes again ([`Coder::rdoq_tt`],
 /// docs/enc-rdoq-reuse.md): its cbfs after the search, and per component (Y, Cb, Cr) whether
 /// the pass has changed the levels of a block of it, after which the blocks of that component
 /// are coded in full.
@@ -1032,24 +1018,15 @@ enum Part {
     All,
 }
 
-/// Early exits of the CU quadtree search, on after an ablation against the full search
-/// (docs/encoder.md section 12 has the numbers). Each is turned off by its `const`; with both
-/// off, no split search is cut short. Then the levers of the search, each measured on its own
-/// against the earlier behaviour that its doc names; section 12 lists which are on and why.
+/// The early exit of the CU quadtree search, on after an ablation against the full search
+/// (docs/encoder.md section 12 has the numbers); turned off by its `const`. Then the levers of
+/// the search, each measured on its own against the earlier behaviour that its doc names;
+/// section 12 lists which are on and why.
 mod gate {
     use super::Speed;
 
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
     pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
-    /// Do not search the split of a block whose 2Nx2N J is at most [`bound`]. Off: on BD-rate
-    /// it costs more than it saves at every K measured (docs/encoder.md section 12).
-    pub(super) const SKIP_SPLIT_J_BOUND: bool = false;
-    /// K of [`bound`] in Q8 at `Slow`: the bound is K_Q8 / 256 times lambda per luma sample.
-    pub(super) const K_Q8_SLOW: u64 = 256;
-    /// K of [`bound`] in Q8 at `Default`; 256 keeps the earlier behaviour.
-    pub(super) const K_Q8_DEFAULT: u64 = 256;
-    /// K of [`bound`] in Q8 at `Fast`; 256 keeps the earlier behaviour.
-    pub(super) const K_Q8_FAST: u64 = 256;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
     /// start at 32x32 as `Fast` does (a CTB then always splits).
     pub(super) const MAX_CU_LOG2_DEFAULT: u32 = 5;
@@ -1058,16 +1035,6 @@ mod gate {
     /// At `Slow` and `Default`, an 8x8 CU searches NxN only when its 2Nx2N CU has a luma cbf 1;
     /// false (the earlier behaviour) searches NxN after every 2Nx2N.
     pub(super) const NXN_NEEDS_CBF: bool = true;
-    /// The intra_chroma_pred_mode values that get a full RD trial at `Default`: 5 (all, the
-    /// earlier behaviour), or DM and the `CHROMA_RD_MODES - 1` other modes of the lowest SATD
-    /// of the Cb plus the Cr prediction. `Slow` tries all 5, `Fast` DM only.
-    pub(super) const CHROMA_RD_MODES: usize = 5;
-    /// The MPMs compete in the ranking of the luma shortlist at `Default`, costed by SATD and
-    /// mode bits like the other modes, and the list is the best K overall; false (the earlier
-    /// behaviour) appends the MPMs that are not among the best K.
-    pub(super) const RANK_MPMS_DEFAULT: bool = false;
-    /// As [`RANK_MPMS_DEFAULT`], at `Fast`.
-    pub(super) const RANK_MPMS_FAST: bool = false;
     /// At `Default`, an MPM not among the best K of the luma shortlist is costed by SATD and
     /// mode bits and gets its RD trial only if that cost is at most c + (c * margin >> 8), c the
     /// cost of the K-th mode (0: no costlier than it); None (the earlier behaviour) appends
@@ -1079,36 +1046,15 @@ mod gate {
     pub(super) const LUMA_LIST_DEFAULT: usize = 3;
     /// K of the luma shortlist at `Fast` (1 keeps the earlier behaviour).
     pub(super) const LUMA_LIST_FAST: usize = 1;
-    /// The RDOQ-light pass at `Default` and at `Fast` (`Slow` uses RDOQ-light in every candidate
-    /// and has no pass).
-    #[allow(dead_code)] // Only `Winner` is set today; the others are for measurement.
-    #[derive(Clone, Copy)]
-    pub(super) enum Rdoq {
-        /// The chosen CU of every searched CU is coded again with RDOQ-light, and that J goes
-        /// to the split comparison (the earlier behaviour).
-        Winner,
-        /// No RDOQ-light in the search; after a CTU is decided, each of its CUs is coded again
-        /// with RDOQ-light in decoding order before the CTU is written.
-        Final,
-        /// No RDOQ-light.
-        Off,
-    }
-    /// The RDOQ-light pass at `Default`.
-    pub(super) const RDOQ_DEFAULT: Rdoq = Rdoq::Winner;
-    /// The RDOQ-light pass at `Fast`.
-    pub(super) const RDOQ_FAST: Rdoq = Rdoq::Winner;
     /// The search of the luma transform split at trafoDepth 0 of a 16x16 or 32x32 CU at
     /// `Default` and at `Fast` (`Slow` and 8x8 CUs search it always; the split of a 64x64 CU
     /// is inferred, not searched).
-    #[allow(dead_code)] // `IfCbf` is not set today; it is for measurement.
     #[derive(Clone, Copy)]
     pub(super) enum TuSplit {
         /// Searched (the earlier behaviour).
         All,
         /// Not searched: the CU keeps its transform unit at trafoDepth 0.
         Cu8Only,
-        /// Searched only where the transform unit at trafoDepth 0 has cbf_luma 1.
-        IfCbf,
     }
     /// The transform split search at `Default`.
     pub(super) const TU_SPLIT_DEFAULT: TuSplit = TuSplit::Cu8Only;
@@ -1117,8 +1063,8 @@ mod gate {
     /// At `Default`, the distortion of every RD trial of the search (the luma modes, the
     /// transform split and the chroma modes) is measured on the coefficients
     /// (`quant::dist_coef`) instead of as the SSE of the reconstruction, which is then made only
-    /// where it is read (`lazy_recon`; with the `Final` RDOQ-light pass or none, in every
-    /// trial). false is the earlier behaviour. The RDOQ-light pass keeps the SSE.
+    /// where it is read (`lazy_recon`). false is the earlier behaviour. The RDOQ-light pass
+    /// keeps the SSE.
     pub(super) const TRIAL_DIST_COEF_DEFAULT: bool = true;
     /// As [`TRIAL_DIST_COEF_DEFAULT`], at `Fast`.
     pub(super) const TRIAL_DIST_COEF_FAST: bool = true;
@@ -1129,18 +1075,6 @@ mod gate {
     pub(super) const SAO_STEP_DEFAULT: usize = 1;
     /// As [`SAO_STEP_SLOW`], at `Fast`.
     pub(super) const SAO_STEP_FAST: usize = 1;
-
-    /// (K_Q8 * lambda_q8 * area) >> 8 with K_Q8 of `speed` and area = 4^log2 luma samples:
-    /// K * lambda * area in the Q8 of J (`rdo::rd_cost`).
-    pub(super) fn bound(speed: Speed, lambda_q8: u64, log2: u32) -> u64 {
-        let k_q8 = match speed {
-            Speed::Slow => K_Q8_SLOW,
-            Speed::Default => K_Q8_DEFAULT,
-            Speed::Fast => K_Q8_FAST,
-        };
-        let area = 1u64 << (2 * log2);
-        k_q8.saturating_mul(lambda_q8).saturating_mul(area) >> 8
-    }
 }
 
 /// coding_unit (7.3.8.5) of an intra CU after its cu_skip_flag and pred_mode_flag (P and B
@@ -1353,11 +1287,6 @@ impl Coder<'_> {
             let start = self.ctx.clone();
             self.work.n = 0;
             self.search_tree(x0, y0, LOG2_CTB, 0)?;
-            if matches!(rdoq_pass(self.speed), Some(gate::Rdoq::Final)) {
-                // The contexts after the pass are the writer's, as the search's are otherwise.
-                self.ctx = start.clone();
-                self.rdoq_tree(x0, y0, LOG2_CTB, 0, &mut 0)?;
-            }
             #[cfg(test)]
             let searched = self.ctx.clone();
             self.ctx = start;
@@ -1420,9 +1349,7 @@ impl Coder<'_> {
             }
             let start = self.ctx.clone();
             let (j, coded) = self.search_cu(x0, y0, log2, depth, flag)?;
-            if (gate::SKIP_SPLIT_IF_CBF0 && !coded)
-                || (gate::SKIP_SPLIT_J_BOUND && j <= gate::bound(self.speed, self.lambda, log2))
-            {
+            if gate::SKIP_SPLIT_IF_CBF0 && !coded {
                 return Ok(j);
             }
             self.keep(x0, y0, log2, depth, true)?;
@@ -1484,7 +1411,7 @@ impl Coder<'_> {
     /// The CU of `log2` at (x0, y0) at CtDepth `depth`, after split_cu_flag 0 where `flag` (its
     /// ctxInc) says it is coded: 2Nx2N, then NxN for an 8x8 CU at `Slow` and `Default` (a tie
     /// keeps 2Nx2N; `gate::NXN_NEEDS_CBF`), each with the modes and the transform tree of the
-    /// lowest RD cost; at the RDOQ-light pass `Winner`, the winner is then coded again with it.
+    /// lowest RD cost; with the RDOQ-light pass (`rdoq_pass`), the winner is then coded again with it.
     /// Leaves the winner's reconstruction, CtDepth and IntraPredModeY, its record entry and
     /// levels. The contexts advance over its syntax. Returns its J and whether a cbf is 1.
     ///
@@ -1605,7 +1532,7 @@ impl Coder<'_> {
                 Some((j, ctx))
             };
         }
-        let winner = matches!(rdoq_pass(self.speed), Some(gate::Rdoq::Winner));
+        let winner = rdoq_pass(self.speed);
         let (j, ctx) = if winner && cu.cbf.iter().any(|&m| m != 0) {
             // The chosen modes, transform tree and chroma mode again with RDOQ-light, transform
             // block by transform block in decoding order, from the contexts at the CU's start.
@@ -1722,8 +1649,8 @@ impl Coder<'_> {
         let units = all.get(..count).ok_or(BAD)?;
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let [mpm, ..] = cu.mpm;
-        let (best, rank, margin) = shortlist(speed, cu.log2);
-        let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
+        let (best, margin) = shortlist(speed, cu.log2);
+        let (list, len) = luma_shortlist(speed, best, margin, mpm, |m| {
             let bits = luma_mode_bits_q8(&self.ctx, m, mpm);
             let sad = self.pred_satd(0, units, tl, m)?;
             let rate = sqrt_lambda.saturating_mul(bits) >> 8;
@@ -1731,7 +1658,7 @@ impl Coder<'_> {
         })?;
         // The MPMs appended after the `best` of the shortlist.
         #[cfg(test)]
-        let appended = if rank { len } else { best.min(len) };
+        let appended = best.min(len);
         // A 64x64 CU starts at trafoDepth 1: its split is inferred.
         let min = u32::from(cu.log2 > LOG2_MAX_TB);
         let max = tt_depth(speed).max(min);
@@ -1871,11 +1798,9 @@ impl Coder<'_> {
             };
             // `gate::TuSplit`: whether the split at trafoDepth 0 of a 16x16 or 32x32 CU is
             // searched. Where it is not, the unit stays and chroma is not compared here.
-            let [y, ..] = cu.cbf;
             let searched = match tu_split(self.speed) {
                 gate::TuSplit::All => true,
                 gate::TuSplit::Cu8Only => t.depth > 0 || t.log2 == 3,
-                gate::TuSplit::IfCbf => t.depth > 0 || t.log2 == 3 || y & t.bit() != 0,
             };
             let Some(start) = start.filter(|_| searched) else {
                 return Ok((d, j, None));
@@ -2095,15 +2020,15 @@ impl Coder<'_> {
             let above = cand_mode::<true>(self.frame, self.act, t.x, t.y, xi, yi - 1, true);
             let mpm = mpm_list::<true>(a, above);
             *cu.mpm.get_mut(k).ok_or(BAD)? = mpm;
-            let (best, rank, margin) = shortlist(speed, t.log2);
-            let (list, len) = luma_shortlist(speed, best, rank, margin, mpm, |m| {
+            let (best, margin) = shortlist(speed, t.log2);
+            let (list, len) = luma_shortlist(speed, best, margin, mpm, |m| {
                 let bits = luma_mode_bits_q8(&ctx, m, mpm);
                 let sad = self.pred_satd(0, &[(t.x, t.y)], t.log2, m)?;
                 let rate = sqrt_lambda.saturating_mul(bits) >> 8;
                 Ok(sad.saturating_mul(256).saturating_add(rate))
             })?;
             #[cfg(test)]
-            let appended = if rank { len } else { best.min(len) };
+            let appended = best.min(len);
             let mut best: Option<(u64, u32, u64, Cu, Contexts)> = None;
             let mut last = None;
             let modes = list.get(..len).ok_or(BAD)?;
@@ -2168,10 +2093,9 @@ impl Coder<'_> {
     }
 
     /// The intra_chroma_pred_mode of the lowest RD cost for `cu` (luma modes and transform tree
-    /// set): 4 (DM, the last one tried) at `Fast`, all 5 otherwise, or at `Default` those of
-    /// `gate::CHROMA_RD_MODES`. Sets it, the chroma mode and the chroma cbfs, and leaves the
-    /// levels in the record and the reconstruction in the frame. Returns the weighted SSE of Cb
-    /// and Cr.
+    /// set): 4 (DM, the last one tried) at `Fast`, all 5 otherwise. Sets it, the chroma mode and
+    /// the chroma cbfs, and leaves the levels in the record and the reconstruction in the frame.
+    /// Returns the weighted SSE of Cb and Cr.
     ///
     /// Results already computed are taken, not coded again (docs/enc-chroma-reuse.md): `dm`, the
     /// DM chroma that the transform tree search left in place, is tried first (and kept for the
@@ -2187,24 +2111,9 @@ impl Coder<'_> {
     ) -> Result<u64> {
         let root = Node::root(cu);
         let [m0, ..] = cu.mode;
-        let mut ranked = [4; 5];
         // The 5 chroma modes are distinct (Table 8-2 puts 34 in place of the luma mode).
         let icpms: &[u32] = match self.speed {
             Speed::Fast => &[4],
-            Speed::Default if gate::CHROMA_RD_MODES < 5 => {
-                // The other modes by (SATD, mode): the first CHROMA_RD_MODES - 1, then DM.
-                let k = gate::CHROMA_RD_MODES.saturating_sub(1);
-                let mut by_satd = [(0u64, 0u32); 4];
-                for (s, icpm) in by_satd.iter_mut().zip(0..) {
-                    let mode = chroma_pred_mode::<true>(icpm, m0);
-                    *s = (self.chroma_satd(cu, mode)?, icpm);
-                }
-                by_satd.sort_unstable();
-                for (r, &(_, icpm)) in ranked.iter_mut().zip(&by_satd).take(k) {
-                    *r = icpm;
-                }
-                ranked.get(..=k).ok_or(BAD)?
-            }
             _ => &[0, 1, 2, 3, 4],
         };
         let slow = rdoq_in_search(self.speed);
@@ -2550,7 +2459,7 @@ impl Coder<'_> {
     /// block is predicted from the new reconstruction of the ones before it, transformed,
     /// quantized and reconstructed; `run` holds the contexts at the block ([`Self::advance`]).
     /// Sets cbf_luma of the leaves and cbf_cb and cbf_cr of every node from the new levels.
-    /// `reuse` (the `Winner` pass) as in [`Self::code_block`]. Returns the weighted SSE.
+    /// `reuse` (the RDOQ-light pass) as in [`Self::code_block`]. Returns the weighted SSE.
     fn rdoq_tt(
         &mut self,
         cu: &mut Cu,
@@ -2643,67 +2552,6 @@ impl Coder<'_> {
         }
         if x1 < pw && y1 < ph {
             self.write_tree(x1, y1, log2 - 1, depth + 1, next)?;
-        }
-        Ok(())
-    }
-
-    /// The record from entry `next` on coded again with RDOQ-light (`gate::Rdoq::Final`), in
-    /// the order of [`Self::write_tree`], from the writer's contexts, which advance over the
-    /// syntax as the writer's will. Each CU, also one without a coded level (the CUs before it
-    /// change its prediction), is coded again by [`Self::rdoq_tt`] from the contexts at its
-    /// start, its blocks predicted from the new reconstruction of the blocks before them. Its
-    /// record entry (cbfs) and levels are replaced. A skipped CU stays as it is.
-    fn rdoq_tree(
-        &mut self,
-        x0: usize,
-        y0: usize,
-        log2: u32,
-        depth: u32,
-        next: &mut usize,
-    ) -> Result<()> {
-        let size = 1usize << log2;
-        let (pw, ph) = (self.act.sps.width as usize, self.act.sps.height as usize);
-        let cus = self.work.cus.get(..self.work.n).ok_or(BAD)?;
-        let mut cu = *cus.get(*next).ok_or(BAD)?;
-        let split = cu.log2 < log2;
-        let mut b = Cost::default();
-        if x0 + size <= pw && y0 + size <= ph && log2 > 3 {
-            let inc = split_cu_inc(self.frame, self.act, x0, y0, depth);
-            b.decision(ctx_at(&mut self.ctx.split_cu_flag, inc)?, split);
-        }
-        if !split {
-            let skip = cu.inter.is_some();
-            if let Some(inc) = self.skip_inc(x0, y0) {
-                write_skip(&mut b, &mut self.ctx, inc, skip)?;
-            }
-            if skip {
-                *next += 1;
-                return Ok(());
-            }
-            let mut run = self.ctx.clone();
-            let root = Node::root(&cu);
-            // The CUs before it were coded again: no reuse.
-            self.rdoq_tt(&mut cu, root, &mut run, None)?;
-            write_cu(
-                &mut b,
-                &mut self.ctx,
-                &cu,
-                Part::All,
-                &self.work.levels,
-                &mut self.blk,
-            )?;
-            *self.work.cus.get_mut(*next).ok_or(BAD)? = cu;
-            *next += 1;
-            return Ok(());
-        }
-        if log2 <= 3 {
-            return Err(BAD);
-        }
-        let (x1, y1) = (x0 + (size >> 1), y0 + (size >> 1));
-        for (x, y) in [(x0, y0), (x1, y0), (x0, y1), (x1, y1)] {
-            if x < pw && y < ph {
-                self.rdoq_tree(x, y, log2 - 1, depth + 1, next)?;
-            }
         }
         Ok(())
     }
@@ -3003,7 +2851,7 @@ impl Coder<'_> {
     /// where a level is not zero. True when one is (the cbf). In a trial of the search (no `rd`)
     /// where [`lazy_recon`], the frame keeps the prediction.
     ///
-    /// With `reuse` (the `Winner` pass, `rd` set) and no block of `c` changed before it in the
+    /// With `reuse` (the RDOQ-light pass, `rd` set) and no block of `c` changed before it in the
     /// CU, the frame and the record hold what the search left, which coding it again would give
     /// up to RDOQ-light (docs/enc-rdoq-reuse.md): a block of search cbf 0 has dead-zone levels
     /// all zero again and is not tried; a block of search cbf 1 is predicted into the scratch
@@ -3250,17 +3098,6 @@ impl Coder<'_> {
         Ok(sum)
     }
 
-    /// The SATD of the Cb plus the Cr prediction with chroma mode `mode` of the 2Nx2N or NxN
-    /// `cu`, over the chroma blocks of the blocks of the luma SATD stage ([`tus`]).
-    fn chroma_satd(&mut self, cu: &Cu, mode: u32) -> Result<u64> {
-        let (all, count, tl) = tus(cu.x0, cu.y0, cu.log2);
-        let blocks = all.map(|(x, y)| (x >> 1, y >> 1));
-        let units = blocks.get(..count).ok_or(BAD)?;
-        let l = tl.checked_sub(1).ok_or(BAD)?;
-        let cb = self.pred_satd(1, units, l, mode)?;
-        Ok(cb.saturating_add(self.pred_satd(2, units, l, mode)?))
-    }
-
     /// Adds the residual of the block of component `c` of node `t` to its prediction in the frame,
     /// once per prediction. The levels are those of the record: after a kept candidate came back,
     /// `levels[c]` holds the levels of the last one tried.
@@ -3369,8 +3206,7 @@ mod tally {
     /// The trial counts of the search (the `trial_counts` test), from here on. Plus LOG2_CTB -
     /// log2: CUs searched of 64, 32, 16 and 8.
     pub(super) const SEARCH_CU: usize = 21;
-    /// SATDs of the prediction of one component (rough mode costs): luma, and Cb and Cr
-    /// where the chroma modes are ranked.
+    /// SATDs of the prediction of one component (rough mode costs).
     pub(super) const SATD: usize = 25;
     /// 2Nx2N luma mode trials with their transform tree.
     pub(super) const MODE: usize = 26;
@@ -3409,7 +3245,7 @@ mod tally {
     /// from the kept reference samples of an armed block, predictions that kept them, of a
     /// block not armed, and kept samples checked against a fresh gather.
     pub(super) const CACHE: usize = 55;
-    /// Plus 0 to 3, the blocks of the `Winner` pass (`Default`, `Fast`): those that reuse the
+    /// Plus 0 to 3, the blocks of the RDOQ-light pass (`Default`, `Fast`): those that reuse the
     /// search's result with cbf 0 (not tried) and with cbf 1 (levels kept),
     /// those coded in full because a block of their component changed before them in the CU,
     /// and all of them.
@@ -3419,7 +3255,7 @@ mod tally {
     /// transform tree search of a 16x16 or 32x32 CU, and those coded.
     pub(super) const CHROMA: usize = 63;
     /// Plus 0 to 3, where `lazy_recon`: blocks of cbf 1 that a trial left without their samples,
-    /// those completed in the search, those completed with the search's levels in the `Winner`
+    /// those completed in the search, those completed with the search's levels in the RDOQ-light
     /// pass, and reference samples checked not to be pending.
     pub(super) const LAZY: usize = 66;
     /// Plus 0 for the left, 1 for the upper: CTBs with a sao_merge flag 1.
@@ -4215,20 +4051,18 @@ mod tests {
             println!("{speed:?} cap {cap:?}: {t:?}");
             let what = format!("{speed:?} cap {cap:?} {t:?}");
             // rem and CUs of 32, 16 and 8; mpm_idx 0 to 2 where the MPMs join every shortlist
-            // (not where they are ranked, nor where a margin can keep them off).
-            let (_, rank, margin) = shortlist(speed, 3);
-            let mpms = if rank || margin.is_some() { 0 } else { 3 };
+            // (not where a margin can keep them off).
+            let (_, margin) = shortlist(speed, 3);
+            let mpms = if margin.is_some() { 0 } else { 3 };
             let first = t.iter().enumerate().take(MPM + mpms);
             for (i, &n) in first.chain(t.iter().enumerate().skip(CU + 1).take(3)) {
                 assert!(n > 0, "{what}: path {i}");
             }
             assert!(t[ICPM + 4] > 0, "{what}: intra_chroma_pred_mode 4");
             assert_eq!(t[CTX_DIFF], 0, "{what}: contexts");
-            if !matches!(rdoq_pass(speed), Some(gate::Rdoq::Off)) {
-                assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
-            }
+            assert!(t[RDOQ] > 0, "{what}: no block changed by RDOQ-light");
             // The reuse check of the RDOQ pass must not pass for want of reused blocks.
-            if matches!(rdoq_pass(speed), Some(gate::Rdoq::Winner)) {
+            if rdoq_pass(speed) {
                 assert!(t[REUSE] > 0 && t[REUSE + 1] > 0, "{what}: RDOQ pass reuse");
             }
             // Nor the checks for stale samples for want of blocks left without their samples.
@@ -4267,12 +4101,10 @@ mod tests {
                 assert_eq!(t[ICPM..ICPM + 4], [0; 4], "{what}: chroma RD at Fast");
                 assert_eq!(t[NXN], 0, "{what}: NxN at Fast");
             } else {
-                if speed == Speed::Slow || gate::CHROMA_RD_MODES == 5 {
-                    for (icpm, &n) in t[ICPM..ICPM + 4].iter().enumerate() {
-                        assert!(n > 0, "{what}: intra_chroma_pred_mode {icpm}");
-                    }
-                    assert!(t[MODE34] > 0, "{what}: no chroma mode 34");
+                for (icpm, &n) in t[ICPM..ICPM + 4].iter().enumerate() {
+                    assert!(n > 0, "{what}: intra_chroma_pred_mode {icpm}");
                 }
+                assert!(t[MODE34] > 0, "{what}: no chroma mode 34");
                 assert!(t[NXN] > 0, "{what}: no NxN CU");
                 assert!(t[CHROMA4] > 0, "{what}: no 4x4 chroma block");
             }

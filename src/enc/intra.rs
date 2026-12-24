@@ -108,8 +108,7 @@ fn push(list: &mut [u32; LIST], len: &mut usize, m: u32) {
 
 /// The luma modes for full RD at `speed` (docs/encoder.md section 5): the `best` modes of the
 /// lowest `cost` (the SATD cost), sorted by (cost, mode), then the MPMs not among them. With
-/// `rank_mpms` the MPMs are costed too and compete for the `best` places, and none is appended.
-/// With `mpm_margin_q8` of q8 (and `rank_mpms` false) an MPM not among the best is costed and
+/// `mpm_margin_q8` of q8 an MPM not among the best is costed and
 /// appended only if its cost is at most c + (c * q8 >> 8), c the cost of the last of the best;
 /// None appends them all, uncosted. Each mode is evaluated once.
 /// - `Slow`: all 35 modes.
@@ -119,7 +118,6 @@ fn push(list: &mut [u32; LIST], len: &mut usize, m: u32) {
 pub(super) fn luma_shortlist(
     speed: Speed,
     best: usize,
-    rank_mpms: bool,
     mpm_margin_q8: Option<u32>,
     mpm: [u32; 3],
     mut cost: impl FnMut(u32) -> Result<u64>,
@@ -143,11 +141,6 @@ pub(super) fn luma_shortlist(
             }
         }
     }
-    if rank_mpms {
-        for m in mpm {
-            eval(&mut costs, &mut seen, &mut cost, m)?;
-        }
-    }
     let (mut list, mut len) = ([0; LIST], 0);
     let mut left = seen;
     for _ in 0..best {
@@ -156,9 +149,6 @@ pub(super) fn luma_shortlist(
         };
         left &= !(1 << m);
         push(&mut list, &mut len, m);
-    }
-    if rank_mpms {
-        return Ok((list, len));
     }
     let worst = len.checked_sub(1).and_then(|i| list.get(i));
     let bound = match (mpm_margin_q8, worst.and_then(|&m| cost_of(&costs, m))) {
@@ -195,20 +185,19 @@ mod tests {
             Speed::Default => 3,
             Speed::Fast => 1,
         };
-        run_with(speed, best, false, mpm, f)
+        run_with(speed, best, mpm, f)
     }
 
-    /// The shortlist of the best `best` at `speed`, the MPMs ranked or appended, and the modes
-    /// evaluated, in order.
+    /// The shortlist of the best `best` at `speed`, the MPMs appended, and the modes evaluated,
+    /// in order.
     fn run_with(
         speed: Speed,
         best: usize,
-        rank_mpms: bool,
         mpm: [u32; 3],
         f: impl Fn(u32) -> u64,
     ) -> (Vec<u32>, Vec<u32>) {
         let mut calls = Vec::new();
-        let (list, len) = luma_shortlist(speed, best, rank_mpms, None, mpm, |m| {
+        let (list, len) = luma_shortlist(speed, best, None, mpm, |m| {
             calls.push(m);
             Ok(f(m))
         })
@@ -221,7 +210,7 @@ mod tests {
     fn run_margin(margin: Option<u32>) -> (Vec<u32>, Vec<u32>) {
         let mut calls = Vec::new();
         let mpm = [0, 1, 19];
-        let (list, len) = luma_shortlist(Speed::Default, 3, false, margin, mpm, |m| {
+        let (list, len) = luma_shortlist(Speed::Default, 3, margin, mpm, |m| {
             calls.push(m);
             Ok(u64::from(m.abs_diff(17)) * 10)
         })
@@ -271,21 +260,13 @@ mod tests {
     }
 
     #[test]
-    fn shortlist_ranks_mpms() {
+    fn shortlist_appends_mpms() {
         let f = |m: u32| u64::from(m.abs_diff(17)) * 10;
         let mut want = COARSE.to_vec();
         want.extend([16, 20, 15, 17]);
-        let (list, calls) = run_with(Speed::Default, 3, false, [0, 1, 19], f);
+        let (list, calls) = run_with(Speed::Default, 3, [0, 1, 19], f);
         assert_eq!(calls, want);
         assert_eq!(list, [17, 16, 18, 0, 1, 19]);
-        // The MPM 19 is costed after the refinement and loses to 17, 16 and 18; none is appended.
-        let (list, calls) = run_with(Speed::Default, 3, true, [0, 1, 19], f);
-        want.push(19);
-        assert_eq!(calls, want);
-        assert_eq!(list, [17, 16, 18]);
-        // A cheap MPM takes a place by its cost.
-        let (list, _) = run_with(Speed::Fast, 2, true, [0, 1, 17], |m| u64::from(m != 1));
-        assert_eq!(list, [1, 0]);
     }
 
     #[test]

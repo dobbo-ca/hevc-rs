@@ -1,14 +1,12 @@
 # CI image: Rust runs here, built with docker buildx on GitHub-hosted runners (ubuntu-24.04 for
 # x86_64, ubuntu-24.04-arm for the native arm64 stages).
-# The crate depends on dobbo-ca/isobmff-rs by git rev; a read-only GitHub App token fetches it
-# while that repo is private. Its fetch is the only step
-# of the crate stages that needs the GitHub App token, passed as the BuildKit secret `gh_token`
-# (never a build arg, never left in a layer); every later step runs offline. The fuzz crate's own
-# dependencies (libfuzzer-sys from crates.io, and hevc with isobmff-rs) are fetched in the same step
-# as the root's.
+# The crate depends on dobbo-ca/isobmff-rs (a public repository) by git rev. The fetch is the only
+# step of the crate stages that needs the network; every later step runs offline. The fuzz crate's
+# own dependencies (libfuzzer-sys from crates.io, and hevc with isobmff-rs) are fetched in the same
+# step as the root's.
 # Every tool is installed in a stage before `COPY . .`, so a new commit does not install it again,
 # and the fetch runs from the manifests and lockfiles alone.
-FROM rust:1.99.1-bookworm AS toolchain
+FROM mirror.gcr.io/library/rust:1.99.1-bookworm AS toolchain
 ARG TARGETARCH
 # On x86_64, gcc-aarch64-linux-gnu is the linker of `cargo build --target aarch64-unknown-linux-gnu`
 # (the aarch64 lint and link check in `ci`). On arm64 that target is the host: no cross toolchain.
@@ -25,11 +23,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY tests/fuzz/Cargo.toml tests/fuzz/Cargo.lock tests/fuzz/
 RUN mkdir -p src examples tests/fuzz/fuzz_targets && touch src/lib.rs examples/encx.rs \
     && for t in annexb hvcc params probe decode heic encode transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers pix_tiers; do touch tests/fuzz/fuzz_targets/$t.rs; done
-RUN --mount=type=secret,id=gh_token \
-    git config --global url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf "https://github.com/" \
-    && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
+RUN CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked \
     && CARGO_NET_GIT_FETCH_WITH_CLI=true cargo fetch --locked --manifest-path tests/fuzz/Cargo.toml \
-    && git config --global --unset-all url."https://x-access-token:$(cat /run/secrets/gh_token)@github.com/".insteadOf \
     && rm -rf src examples tests/fuzz/fuzz_targets
 
 FROM toolchain AS src
@@ -57,7 +52,7 @@ RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     && cargo clippy --locked --all-targets --features fuzzing --target aarch64-unknown-linux-gnu -- -D warnings
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && cargo test --locked --no-fail-fast --features fuzzing \
-    && cargo test --locked --lib -- --nocapture tier_is_detected_or_forced
+    && cargo test --locked --features fuzzing --lib -- --nocapture tier_is_detected_or_forced
 RUN --mount=type=cache,id=hevc-rs-target-ci,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + && HEVC_SIMD=scalar cargo test --locked --no-fail-fast --features fuzzing
 # The second run forces the scalar tier through HEVC_SIMD=scalar for every test that decodes through
@@ -85,7 +80,7 @@ RUN --mount=type=cache,id=hevc-rs-target-arm64,sharing=locked,target=/src/target
 
 # libde265 oracle (CI only, never linked into the crate): dec265 built from the tag, static
 # libde265. LGPL: it is a test tool here, nothing of it is copied into the crate.
-FROM debian:bookworm AS c-oracle
+FROM mirror.gcr.io/library/debian:bookworm AS c-oracle
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates cmake g++ git make \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone --depth 1 --branch v1.0.15 https://github.com/strukturag/libde265 /libde265 \
@@ -138,7 +133,7 @@ ENV CARGO_NET_OFFLINE=true
 # A list of the bitstream files and the fuzz seeds (/seeds/annexb: the first 64 KiB of the first
 # 20 listed streams) reach the layer; the stages that read the corpus depend on this stage through
 # that list.
-FROM debian:bookworm-slim AS data
+FROM mirror.gcr.io/library/debian:bookworm-slim AS data
 RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
     (cd /data/x && find . -type f \( -iname '*.bit' -o -iname '*.bin' -o -iname '*.hevc' -o -iname '*.265' \) | sort) > /data.list \
     && wc -l /data.list \
@@ -152,7 +147,7 @@ RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
 # A list of the files and the fuzz seeds (/seeds/heic: the first 20 files under 64 KiB and the
 # `mini` box files) reach the layer; the stages that read the corpus depend on this stage through
 # that list.
-FROM debian:bookworm-slim AS heic-data
+FROM mirror.gcr.io/library/debian:bookworm-slim AS heic-data
 RUN --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
     (cd /heic/x && find . -type f | sort) > /heic.list && wc -l /heic.list \
     && mkdir -p /seeds/heic \
@@ -165,7 +160,7 @@ RUN --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
 # (tests/parity/enc-photos.sh). The PNGs (/photos/png) and the pictures (/photos/yuv) are kept in
 # the layer, which the Actions cache saves, so a build fetches them only when the list or the
 # script changes. enc-bench checks them again in every build.
-FROM debian:bookworm-slim AS photos
+FROM mirror.gcr.io/library/debian:bookworm-slim AS photos
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 COPY tests/parity/enc-photos.sh tests/parity/enc-photos.txt /parity/
@@ -220,7 +215,7 @@ RUN --mount=type=cache,id=hevc-rs-target-enc,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --features fuzzing --example encx \
     && cp target/release/examples/encx /usr/local/bin/hevc-encx
-RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report; echo $? > /report/status; }
+RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report; echo $? > /report/status; } && rm -rf /work
 
 FROM scratch AS enc-oracle-report
 COPY --from=enc-oracle /report /
@@ -228,7 +223,7 @@ COPY --from=enc-oracle /report /
 # ssimulacra2 from libjxl v0.11.2 (BSD-3-Clause), the score of the encoder quality job (CI only,
 # never linked into the crate). Only that tool is built, static, with highway, brotli and skcms from
 # the submodules at the commits libjxl pins; it reads PPM files, so no image library is needed.
-FROM debian:bookworm AS ssimulacra2
+FROM mirror.gcr.io/library/debian:bookworm AS ssimulacra2
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential cmake git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN git clone -q --depth 1 --branch v0.11.2 https://github.com/libjxl/libjxl.git /libjxl \
