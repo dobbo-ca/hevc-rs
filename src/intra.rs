@@ -18,9 +18,9 @@ const MAX_REF: usize = 136;
 /// for the 8-lane loads of the angular kernels.
 const RF_LEN: usize = 112;
 
-/// A predicted block before the clamp, [y][x].
+/// A predicted block before the clamp, [y][x]; [x][y] for a horizontal angular mode.
 type Block = [[i32; 32]; 32];
-/// A predicted block, [y][x]; the columns at and past the block size are scratch.
+/// A predicted block, [y][x]; the rows and columns at and past the block size are scratch.
 type Pred = [[u16; 32]; 32];
 
 /// Block buffers of [`predict`], kept by the caller across calls so that no 4 KiB array is
@@ -28,8 +28,6 @@ type Pred = [[u16; 32]; 32];
 #[derive(Default)]
 pub(crate) struct Scratch {
     pred: Block,
-    /// The transposed result of a horizontal angular mode.
-    t: Block,
     out: Pred,
     /// The filtered reference samples.
     filtered: Refs,
@@ -392,9 +390,10 @@ fn compute_into(
     match mode {
         0 => planar_with(tier, p, &mut s.pred, log2),
         1 => dc(p, &mut s.pred, log2, luma),
-        _ => angular(tier, p, &mut s.pred, &mut s.t, mode, luma, max)?,
+        _ => angular(tier, p, &mut s.pred, mode, luma, max)?,
     }
-    store(tier, &s.pred, &mut s.out, p.n, max);
+    let transpose = (2..18).contains(&mode);
+    store(tier, &s.pred, &mut s.out, p.n, max, transpose);
     Ok(())
 }
 
@@ -419,12 +418,14 @@ enum Op<'a> {
         n: usize,
         out: &'a mut Block,
     },
-    /// Clamps the n x n block to 0..=max and narrows it to u16.
+    /// Clamps the n x n block to 0..=max and narrows it to u16; with `transpose` it also swaps
+    /// rows and columns.
     Store {
         block: &'a Block,
         out: &'a mut Pred,
         n: usize,
         max: i32,
+        transpose: bool,
     },
 }
 
@@ -457,8 +458,8 @@ fn arr<const N: usize>(a: &[i32], i: usize) -> Option<&[i32; N]> {
     a.get(i..i.checked_add(N)?)?.try_into().ok()
 }
 
-/// Clamps the n x n block to the bit depth and narrows it.
-fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
+/// Clamps the n x n block to the bit depth and narrows it, transposed if `transpose`.
+fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32, transpose: bool) {
     // The vector store saturates to u16::MAX where the scalar tail gives 0, so only run it in range.
     if max <= i32::from(u16::MAX)
         && run(
@@ -468,14 +469,26 @@ fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
                 out: &mut *out,
                 n,
                 max,
+                transpose,
             },
         )
     {
         return;
     }
+    let narrow = |v: i32| u16::try_from(v.clamp(0, max)).unwrap_or(0);
+    if transpose {
+        for (y, dst) in out.iter_mut().enumerate().take(n) {
+            for (d, src) in dst.iter_mut().zip(pred).take(n) {
+                if let Some(&v) = src.get(y) {
+                    *d = narrow(v);
+                }
+            }
+        }
+        return;
+    }
     for (src, dst) in pred.iter().zip(out.iter_mut()).take(n) {
         for (d, &v) in dst.iter_mut().zip(src).take(n) {
-            *d = u16::try_from(v.clamp(0, max)).unwrap_or(0);
+            *d = narrow(v);
         }
     }
 }
@@ -731,17 +744,9 @@ fn dc(p: &Refs, pred: &mut Block, log2: u32, luma: bool) {
     }
 }
 
-/// 8.4.4.2.6.
-#[allow(clippy::too_many_arguments)]
-fn angular(
-    tier: Tier,
-    p: &Refs,
-    pred: &mut Block,
-    t: &mut Block,
-    mode: u32,
-    luma: bool,
-    max: i32,
-) -> Result<()> {
+/// 8.4.4.2.6: `pred[a][b]` with a = y, b = x for the vertical modes and a = x, b = y for the
+/// horizontal ones, which [`store`] transposes.
+fn angular(tier: Tier, p: &Refs, pred: &mut Block, mode: u32, luma: bool, max: i32) -> Result<()> {
     let n = p.n;
     let ni = n as i32;
     let idx = usize::try_from(mode - 2).map_err(|_| bad())?;
@@ -779,40 +784,15 @@ fn angular(
             }
         }
     }
-    // The vector kernels give out[a][b]; horizontal modes are transposed into place.
-    let done = if vertical {
-        run(
-            tier,
-            Op::Angular {
-                rf: &rf,
-                angle,
-                n,
-                out: &mut *pred,
-            },
-        )
-    } else {
-        let ok = run(
-            tier,
-            Op::Angular {
-                rf: &rf,
-                angle,
-                n,
-                out: &mut *t,
-            },
-        );
-        if ok {
-            // Row by row of `pred` (contiguous stores, strided loads); b < 32, so `get` holds.
-            for (b, row) in pred.iter_mut().enumerate().take(n) {
-                for (d, src) in row.iter_mut().zip(t.iter()).take(n) {
-                    if let Some(&v) = src.get(b) {
-                        *d = v;
-                    }
-                }
-            }
-        }
-        ok
-    };
-    if !done {
+    if !run(
+        tier,
+        Op::Angular {
+            rf: &rf,
+            angle,
+            n,
+            out: &mut *pred,
+        },
+    ) {
         for a in 0..n {
             let i_idx = ((a as i32 + 1) * angle) >> 5;
             let i_fact = ((a as i32 + 1) * angle) & 31;
@@ -823,21 +803,19 @@ fn angular(
                 } else {
                     at(&rf, base)
                 };
-                // Vertical modes: a = y, b = x; horizontal modes: a = x, b = y.
-                let (x, y) = if vertical { (b, a) } else { (a, b) };
-                if let Some(d) = pred.get_mut(y).and_then(|r| r.get_mut(x)) {
+                if let Some(d) = pred.get_mut(a).and_then(|r| r.get_mut(b)) {
                     *d = v;
                 }
             }
         }
     }
-    // Boundary filters (8-60), (8-68); disableIntraBoundaryFilter is 0.
+    // Boundary filters (8-60), (8-68), of column 0 (mode 26) and row 0 (mode 10): b = 0 in both;
+    // disableIntraBoundaryFilter is 0.
     if luma && n < 32 && (mode == 26 || mode == 10) {
         let corner = p.top(0);
         for k in 0..n {
             let v = (main(1) + ((side(k + 1) - corner) >> 1)).clamp(0, max);
-            let (x, y) = if mode == 26 { (0, k) } else { (k, 0) };
-            if let Some(d) = pred.get_mut(y).and_then(|r| r.get_mut(x)) {
+            if let Some(d) = pred.get_mut(k).and_then(|r| r.first_mut()) {
                 *d = v;
             }
         }
@@ -1117,13 +1095,16 @@ mod tests {
     fn simd_tiers_run_kernels() {
         let (block, mut out) = ([[0i32; 32]; 32], [[0u16; 32]; 32]);
         for t in simd::available() {
-            let op = Op::Store {
-                block: &block,
-                out: &mut out,
-                n: 4,
-                max: 255,
-            };
-            assert_eq!(run(t, op), t != Tier::Scalar, "{t:?}");
+            for transpose in [false, true] {
+                let op = Op::Store {
+                    block: &block,
+                    out: &mut out,
+                    n: 4,
+                    max: 255,
+                    transpose,
+                };
+                assert_eq!(run(t, op), t != Tier::Scalar, "{t:?}");
+            }
         }
     }
 

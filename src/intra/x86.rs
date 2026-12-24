@@ -13,7 +13,19 @@ pub(super) fn run(op: Op) {
         Op::Smooth { src, dst, len } => smooth(src, dst, len),
         Op::Planar { p, out, log2 } => planar(p, out, log2),
         Op::Angular { rf, angle, n, out } => angular(rf, angle, n, out),
-        Op::Store { block, out, n, max } => store(block, out, n, max),
+        Op::Store {
+            block,
+            out,
+            n,
+            max,
+            transpose,
+        } => {
+            if transpose {
+                store_transposed(block, out, n, max);
+            } else {
+                store(block, out, n, max);
+            }
+        }
     }
 }
 
@@ -139,5 +151,67 @@ fn store(block: &Block, out: &mut Pred, n: usize, max: i32) {
             let w = _mm_packus_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
             st_u16x8(d, w);
         }
+    }
+}
+
+/// [`store`] with rows and columns swapped, in tiles of 8x8: out[y][x] is block[x][y]. For n = 4
+/// the rows and columns past the block are scratch.
+#[target_feature(enable = "avx2")]
+fn store_transposed(block: &Block, out: &mut Pred, n: usize, max: i32) {
+    let hi = _mm256_set1_epi16(max as i16);
+    let tiles = n.div_ceil(8);
+    for (x, src) in block.as_chunks::<8>().0.iter().enumerate().take(tiles) {
+        let [s0, s1, s2, s3, s4, s5, s6, s7] = src;
+        for (y, dst) in out
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .take(tiles)
+        {
+            // Columns 0 to 3 are in the low 128-bit halves, 4 to 7 in the high ones; the names
+            // below are those of the low half.
+            let (r01, r23) = (narrow(s0, s1, y, hi), narrow(s2, s3, y, hi));
+            let (r45, r67) = (narrow(s4, s5, y, hi), narrow(s6, s7, y, hi));
+            // Rows 0 | 2, 1 | 3, 4 | 6 and 5 | 7, by column.
+            let a0 = _mm256_unpacklo_epi16(r01, r23);
+            let a1 = _mm256_unpackhi_epi16(r01, r23);
+            let a2 = _mm256_unpacklo_epi16(r45, r67);
+            let a3 = _mm256_unpackhi_epi16(r45, r67);
+            // Columns 0 | 1 and 2 | 3 of rows 0 to 3 (b0, b1) and 4 to 7 (b2, b3).
+            let b0 = _mm256_unpacklo_epi16(a0, a1);
+            let b1 = _mm256_unpackhi_epi16(a0, a1);
+            let b2 = _mm256_unpacklo_epi16(a2, a3);
+            let b3 = _mm256_unpackhi_epi16(a2, a3);
+            let [d0, d1, d2, d3, d4, d5, d6, d7] = dst;
+            put(d0, d4, x, _mm256_unpacklo_epi64(b0, b2));
+            put(d1, d5, x, _mm256_unpackhi_epi64(b0, b2));
+            put(d2, d6, x, _mm256_unpacklo_epi64(b1, b3));
+            put(d3, d7, x, _mm256_unpackhi_epi64(b1, b3));
+        }
+    }
+}
+
+/// The 8 values of rows `a` and `b` from 8 * `i`, clamped to 0..=`hi` (the pack saturates at 0
+/// and u16::MAX): the first 4 of `a` and of `b`, then the last 4 of each.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn narrow(a: &[i32; 32], b: &[i32; 32], i: usize, hi: __m256i) -> __m256i {
+    let (Some(a), Some(b)) = (arr::<8>(a, 8 * i), arr::<8>(b, 8 * i)) else {
+        return hi;
+    };
+    _mm256_min_epu16(_mm256_packus_epi32(ld_i32x8(a), ld_i32x8(b)), hi)
+}
+
+/// Stores the low half of `v` to the 8 samples of `lo` from 8 * `i`, the high half to those of
+/// `hi`.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn put(lo: &mut [u16; 32], hi: &mut [u16; 32], i: usize, v: __m256i) {
+    if let Some(d) = lo.as_chunks_mut::<8>().0.get_mut(i) {
+        st_u16x8(d, _mm256_castsi256_si128(v));
+    }
+    if let Some(d) = hi.as_chunks_mut::<8>().0.get_mut(i) {
+        st_u16x8(d, _mm256_extracti128_si256::<1>(v));
     }
 }
