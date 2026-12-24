@@ -850,7 +850,9 @@ Global rules for every task:
     Its four 4x4 PBs are searched in z-order, each with its own candModeList (read from the
     modes chosen before it) and the 4x4 shortlist of the speed. The four
     prev_intra_luma_pred_flags are written first, then the four mpm_idx or
-    rem_intra_luma_pred_mode.
+    rem_intra_luma_pred_mode. The search stops, and 2Nx2N stays, once the J of the NxN CU so far
+    (the syntax before the PBs and the luma of the PBs searched) is at least the 2Nx2N J: the
+    rest only adds to it, so the output is that of the full search.
   - 4x4 chroma: where an 8x8 luma area splits into 4x4 blocks (NxN, or a split 8x8 transform
     unit), Cb and Cr are one 4x4 block each at the 8x8 position, coded after the fourth luma
     block with the cbf_cb and cbf_cr of the 8x8 node (not coded at 4x4). The chroma mode comes
@@ -967,11 +969,18 @@ Global rules for every task:
     | `SAO_STEP_SLOW` 1 | Slow | 0.996 / 1.004 | +0.42% | | -1.09% | yes |
     | `SAO_STEP_DEFAULT` 1 | Default | 1.025 / 1.022 | +0.42% | -1.8% | -1.10% | yes |
     | `SAO_STEP_FAST` 1 | Fast | 1.040 / 1.039 | +0.50% | | -1.42% | yes |
+    | CU split stop, T = 256 | Default | 0.772 / 0.775 | +0.54% | | +3.88% | no |
+    | CU split stop, T = 256 | Fast | 0.779 / 0.785 | +2.58% | | +4.69% | no |
+    | CU split stop, T = 320 | Default | 0.987 / 0.983 | +0.04% | | +0.39% | no |
+    | CU split stop, T = 320 | Fast | 0.973 / 0.979 | +0.22% | | +0.94% | no |
+    | NxN stop, T = 208 | Default | 0.891 / 0.903 | +0.21% | | +1.35% | no |
+    | NxN stop, T = 256 | Default | 0.948 / 0.956 | +0.25% | | +0.48% | no |
+    | NxN stop, exact bound | Default | 0.982 / 0.991 | 0.00% | | 0.00% | yes |
     Rows from 2026-12-22 on: the photographs are equal on both architectures, so the bytes and
     the BD-rate are one value; the time is the ratio at 1 thread, x86_64 / arm64, against the
     same base, and the 4-thread cells agree within 0.02. The rule is judged on the mean BD-rate
     over the inputs, as in the rows above; each input is in the job summary. The two rows
-    without a switch were measured on a branch and not merged. `TU_SPLIT_FAST` `Cu8Only` saves
+    on source activity were measured on a branch and not merged. `TU_SPLIT_FAST` `Cu8Only` saves
     4.4-5.1% per +0.1% BD-rate over the four cells and fails on arm64. With
     `TU_SPLIT_DEFAULT` `Cu8Only`, no 16x16 or 32x32 CU at `Default` compares chroma in its
     transform tree search, so the DM chroma of the tree search (docs/enc-chroma-reuse.md) is
@@ -989,6 +998,15 @@ Global rules for every task:
     `SAO_STEP_*` 1 (against step 0, the earlier bytes): SAO lowers the BD-rate by 1.1 to 1.4%
     for at most 4% more time. Turning it off would save less than 5% time per +0.1% BD-rate,
     so it stays on at every speed.
+    The stop rows (2026-12-24, bytes at QP 19) end a search on its J so far. After quadrant or
+    PB k (from 0), the split of a CU or the NxN search is given up once that J is at least
+    (k + 1) * T / 1024 of the J it competes with (the unsplit CU, or 2Nx2N): T = 256 takes the J
+    as spread evenly, a larger T stops later. After the first quadrant or PB and after the last
+    PB only the exact bound (the whole J) was used. The stops with a T save 0.2 to 1.1% time per
+    +0.1% BD-rate, far below the 5% of the lever rule; they were measured on a branch and not
+    merged. The exact bound of the NxN search gives the same bytes and passes the rule for
+    identical output (section 11: above 1% on x86_64). It has no switch; it also runs at `Slow`,
+    where its time was not measured.
   - The search and the record writer are in `pic.rs` for now, not in `cu.rs` of section 4.
   - A test-only tally counts the syntax paths the writer takes (among them NxN CUs, transform
     splits into depth 1 and 2, the inferred splits of 64x64 CUs apart, and 4x4 chroma blocks
@@ -1002,8 +1020,8 @@ Global rules for every task:
     luma mode trials, NxN searches, luma and chroma blocks predicted, transformed and quantized,
     RDOQ-light runs and reconstructed transform blocks. It also counts, without changing a
     decision: NxN searches and wins by whether the 2Nx2N CU split its transform tree at depth 0;
-    the NxN searches, luma transform splits and CU splits whose J so far has already reached the
-    J they compete with, after each PB, child or quadrant (the reach of a branch and bound); the
+    the NxN searches that stop after each PB; the luma transform splits and CU splits whose J so
+    far has reached the J they compete with, after each child or quadrant (a branch and bound); the
     2Nx2N CUs whose mode, chosen at trafoDepth 0, has cbf_luma 0 there; and the trials and wins of
     the MPMs appended to the luma shortlist. The ignored unit test `trial_counts` prints them per
     speed as two tables, for each of the 8 pictures of `encx bench` or of the raw 8-bit 4:2:0
