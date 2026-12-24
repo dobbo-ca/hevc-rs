@@ -84,19 +84,15 @@ pub(super) fn write_prefix<B: Bins>(
 
 /// coeff_abs_level_remaining `v` with Rice parameter `rice` (9.3.3.11).
 pub(super) fn write_remaining<B: Bins>(enc: &mut B, rice: u32, v: u32) {
+    // The prefix, `k` ones and a zero, is one call. `v` is at most 32768, so k is at most 18.
     if v < 4 << rice {
-        for _ in 0..v >> rice {
-            enc.bypass(true);
-        }
-        enc.bypass(false);
+        let k = v >> rice;
+        enc.bypass_bits(((1 << k) - 1) << 1, k + 1);
         enc.bypass_bits(v & ((1 << rice) - 1), rice);
     } else {
         let w = (v - (2 << rice)) >> rice;
         let m = (31 - w.leading_zeros()) - 1;
-        for _ in 0..4 + m {
-            enc.bypass(true);
-        }
-        enc.bypass(false);
+        enc.bypass_bits(((1 << (4 + m)) - 1) << 1, 5 + m);
         enc.bypass_bits(v - (((2 << m) + 2) << rice), m + 1 + rice);
     }
 }
