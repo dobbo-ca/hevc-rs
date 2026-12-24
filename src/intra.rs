@@ -31,6 +31,8 @@ pub(crate) struct Scratch {
     /// The transposed result of a horizontal angular mode.
     t: Block,
     out: Pred,
+    /// The filtered reference samples.
+    filtered: Refs,
 }
 
 impl Scratch {
@@ -44,38 +46,25 @@ impl Scratch {
 /// once (once per mode tried), for [`predict_cached`]. 4 slots: the luma CU, the luma NxN PB,
 /// Cb and Cr. A slot is armed with a block only where the caller makes sure that no sample of
 /// the block's reference line changes until it clears the slot; its samples are gathered at the
-/// first prediction of the block and copied at the next ones.
+/// first prediction of the block and read again at the next ones.
+#[derive(Default)]
 pub(crate) struct RefCache {
     slots: [CacheSlot; 4],
+    /// The samples of a block that is not armed, gathered at each prediction.
+    unarmed: CacheSlot,
     /// Predictions with the samples of a slot, that filled a slot, of a block not armed, and
     /// slot samples checked against a fresh gather (test builds).
     #[cfg(test)]
     pub(crate) stats: [u64; 4],
 }
 
+#[derive(Default)]
 struct CacheSlot {
     /// (c, x, y, log2) of the block, while armed.
     key: Option<(usize, usize, usize, u32)>,
     /// `refs` holds the block's samples.
     filled: bool,
     refs: Refs,
-}
-
-impl Default for RefCache {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| CacheSlot {
-                key: None,
-                filled: false,
-                refs: Refs {
-                    r: [0; MAX_REF],
-                    n: 0,
-                },
-            }),
-            #[cfg(test)]
-            stats: [0; 4],
-        }
-    }
 }
 
 impl RefCache {
@@ -127,6 +116,15 @@ fn at(a: &[i32], i: usize) -> i32 {
 struct Refs {
     r: [i32; MAX_REF],
     n: usize,
+}
+
+impl Default for Refs {
+    fn default() -> Self {
+        Self {
+            r: [0; MAX_REF],
+            n: 0,
+        }
+    }
 }
 
 impl Refs {
@@ -208,16 +206,7 @@ fn predict_in<const ENC: bool>(
     gather::<ENC>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
 
     let strong = act.sps.strong_intra_smoothing_enabled;
-    compute_into(
-        tier,
-        s,
-        &mut p,
-        mode,
-        log2_size,
-        c_idx == 0,
-        strong,
-        bit_depth,
-    )?;
+    compute_into(tier, s, &p, mode, log2_size, c_idx == 0, strong, bit_depth)?;
     if ENC {
         for (y, row) in s.out.iter().take(n).enumerate() {
             let dst = frame.row_mut(c_idx, x0, y0 + y, n)?;
@@ -292,43 +281,41 @@ fn predict_cached_in(
         (act.sps.bit_depth_chroma, 2) // SubWidthC = SubHeightC = 2 for 4:2:0
     };
     let key = Some((c_idx, x0, y0, log2_size));
-    // `compute_into` filters the samples in place: each prediction takes a copy.
-    let mut p = match cache.slots.iter_mut().find(|e| e.key == key) {
-        Some(e) if e.filled => {
-            #[cfg(test)]
-            {
-                cache.stats[0] += 1;
-                let mut fresh = Refs { r: [0; MAX_REF], n };
-                gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut fresh)?;
-                let len = 4 * n + 1;
-                assert_eq!(
-                    fresh.r[..len],
-                    e.refs.r[..len],
-                    "reference samples of {key:?} changed while cached"
-                );
-                cache.stats[3] += 1;
-            }
-            e.refs.clone()
-        }
-        slot => {
-            let mut p = Refs { r: [0; MAX_REF], n };
-            gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
-            #[cfg(test)]
-            {
-                cache.stats[if slot.is_some() { 1 } else { 2 }] += 1;
-            }
-            if let Some(e) = slot {
-                (e.refs, e.filled) = (p.clone(), true);
-            }
-            p
+    let e = match cache.slots.iter_mut().find(|e| e.key == key) {
+        Some(e) => e,
+        None => {
+            cache.unarmed.filled = false;
+            &mut cache.unarmed
         }
     };
+    #[cfg(test)]
+    {
+        if e.filled {
+            cache.stats[0] += 1;
+            let mut fresh = Refs { r: [0; MAX_REF], n };
+            gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut fresh)?;
+            let len = 4 * n + 1;
+            assert_eq!(
+                fresh.r[..len],
+                e.refs.r[..len],
+                "reference samples of {key:?} changed while cached"
+            );
+            cache.stats[3] += 1;
+        } else {
+            cache.stats[if e.key.is_some() { 1 } else { 2 }] += 1;
+        }
+    }
+    if !e.filled {
+        e.refs = Refs { r: [0; MAX_REF], n };
+        gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut e.refs)?;
+        e.filled = true;
+    }
 
     let strong = act.sps.strong_intra_smoothing_enabled;
     compute_into(
         tier,
         s,
-        &mut p,
+        &e.refs,
         mode,
         log2_size,
         c_idx == 0,
@@ -372,7 +359,7 @@ fn copy_n<const N: usize>(to: &mut [u16], from: &[u16]) {
 /// block are valid for x, y < `p.n`.
 fn compute(
     tier: Tier,
-    p: &mut Refs,
+    p: &Refs,
     mode: u32,
     log2: u32,
     luma: bool,
@@ -389,16 +376,18 @@ fn compute(
 fn compute_into(
     tier: Tier,
     s: &mut Scratch,
-    p: &mut Refs,
+    p: &Refs,
     mode: u32,
     log2: u32,
     luma: bool,
     strong: bool,
     bit_depth: u32,
 ) -> Result<()> {
-    if luma {
-        filter(tier, p, mode, strong, bit_depth);
-    }
+    let p = if luma && filter(tier, p, &mut s.filtered, mode, strong, bit_depth) {
+        &s.filtered
+    } else {
+        p
+    };
     let max = (1i32 << bit_depth) - 1;
     match mode {
         0 => planar_with(tier, p, &mut s.pred, log2),
@@ -626,21 +615,28 @@ fn settle(line: &mut [i32], i: usize, k: usize, ok: bool, seen: &mut bool) {
     }
 }
 
-/// 8.4.4.2.3.
-fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: u32) {
+/// 8.4.4.2.3: the filtered samples of `p` into `out`; false (nothing done) when `p` is used as is.
+fn filter(
+    tier: Tier,
+    p: &Refs,
+    out: &mut Refs,
+    mode: u32,
+    strong_enabled: bool,
+    bit_depth: u32,
+) -> bool {
     let n = p.n;
     let thres = match n {
         8 => 7,
         16 => 1,
         32 => 0,
-        _ => return, // nTbS 4: no filtering
+        _ => return false, // nTbS 4: no filtering
     };
     if mode == 1 {
-        return;
+        return false;
     }
     let m = i32::try_from(mode).unwrap_or(0);
     if (m - 26).abs().min((m - 10).abs()) <= thres {
-        return;
+        return false;
     }
     let len = 4 * n + 1;
     let c = p.top(0);
@@ -648,7 +644,9 @@ fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: 
         && n == 32
         && (c + p.top(2 * n) - 2 * p.top(n)).abs() < (1 << (bit_depth - 5))
         && (c + p.left(2 * n) - 2 * p.left(n)).abs() < (1 << (bit_depth - 5));
-    let src = p.r;
+    // Both filters leave the end points (and the bilinear one the corner) unchanged.
+    out.r = p.r;
+    out.n = n;
     if bi {
         // (8-36)..(8-40): bilinear between the corner and the far ends.
         let (l63, t63) = (p.left(64), p.top(64));
@@ -656,28 +654,29 @@ fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: 
             let k_i = k as i32;
             let l = ((63 - k_i) * c + (k_i + 1) * l63 + 32) >> 6;
             let t = ((63 - k_i) * c + (k_i + 1) * t63 + 32) >> 6;
-            if let Some(d) = p.r.get_mut(63 - k) {
+            if let Some(d) = out.r.get_mut(63 - k) {
                 *d = l;
             }
-            if let Some(d) = p.r.get_mut(65 + k) {
+            if let Some(d) = out.r.get_mut(65 + k) {
                 *d = t;
             }
         }
     } else if !run(
         tier,
         Op::Smooth {
-            src: &src,
-            dst: &mut p.r,
+            src: &p.r,
+            dst: &mut out.r,
             len,
         },
     ) {
         // (8-41)..(8-45): [1 2 1] along the line, end points unchanged.
-        for (i, w) in src.get(..len).unwrap_or(&[]).windows(3).enumerate() {
-            if let (&[a, b, d], Some(o)) = (w, p.r.get_mut(i + 1)) {
+        for (i, w) in p.r.get(..len).unwrap_or(&[]).windows(3).enumerate() {
+            if let (&[a, b, d], Some(o)) = (w, out.r.get_mut(i + 1)) {
                 *o = (a + 2 * b + d + 2) >> 2;
             }
         }
     }
+    true
 }
 
 fn planar_with(tier: Tier, p: &Refs, pred: &mut Block, log2: u32) {
@@ -873,10 +872,7 @@ pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
         let v = u32::from(next()) | (u32::from(next()) << 8);
         *d = i32::try_from(if raw { v } else { v & max }).unwrap_or(0);
     }
-    let run_tier = |t: Tier| {
-        let mut p = base.clone();
-        compute(t, &mut p, mode, log2, luma, strong, bit_depth)
-    };
+    let run_tier = |t: Tier| compute(t, &base, mode, log2, luma, strong, bit_depth);
     let Ok(want) = run_tier(Tier::Scalar) else {
         return false;
     };
@@ -1097,14 +1093,12 @@ mod tests {
                         for kind in 0..5 {
                             for _ in 0..2 {
                                 let base = refs(&mut rng, log2, bd, kind);
-                                let mut p = base.clone();
                                 let want =
-                                    compute(Tier::Scalar, &mut p, mode, log2, luma, strong, bd)
+                                    compute(Tier::Scalar, &base, mode, log2, luma, strong, bd)
                                         .unwrap();
                                 for &t in &avail {
-                                    let mut p = base.clone();
                                     let got =
-                                        compute(t, &mut p, mode, log2, luma, strong, bd).unwrap();
+                                        compute(t, &base, mode, log2, luma, strong, bd).unwrap();
                                     assert!(
                                         same(&got, &want, 1 << log2),
                                         "{t:?} bd {bd} n {} mode {mode} luma {luma} strong {strong} kind {kind}",
