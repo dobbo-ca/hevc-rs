@@ -113,8 +113,8 @@ and stores are the `simd::{x86,arm}` helpers.
 |---|---|---|
 | `smooth` | the [1 2 1] reference filter | strong bilinear filter, gather and substitution, DC and its edge filter, boundary filters of modes 10 and 26 |
 | `planar` | 8.4.4.2.4 | |
-| `angular` | the (32-f)*a + f*b + 16 >> 5 interpolation | building `ref[]` (invAngle), the transpose of horizontal modes |
-| `store` | clamp to the bit depth, narrow to u16 | |
+| `angular` | the (32-f)*a + f*b + 16 >> 5 interpolation | building `ref[]` (invAngle) |
+| `store`, `store_transposed` | clamp to the bit depth, narrow to u16, for the horizontal angular modes also the transpose | |
 
 Tiers: Avx2 (x86 AVX2), Avx512 runs the AVX2 kernels (a block is at most 32 wide, 16 i32 lanes
 would not fill), Neon. `run` is the one dispatch.

@@ -1566,13 +1566,10 @@ impl Coder<'_> {
         if try_nxn {
             let (j, ctx) = self.cu_cost(&cu, d, b.q8)?;
             self.keep(x0, y0, log2, depth, true)?;
-            #[cfg(test)]
-            {
-                let (mut c, mut pm) = (self.ctx.part_mode, Cost::default());
-                pm.decision(ctx_at(&mut c, 0)?, false);
-                let base = rd_cost(0, self.lambda, b.q8.saturating_add(pm.q8));
-                tally::NXN_J.with(|t| t.set((j, base)));
-            }
+            // The J of the syntax of the NxN CU before its PBs.
+            let (mut c, mut pm) = (self.ctx.part_mode, Cost::default());
+            pm.decision(ctx_at(&mut c, 0)?, false);
+            let j_part = rd_cost(0, self.lambda, b.q8.saturating_add(pm.q8));
             let mut nxn = Cu {
                 x0,
                 y0,
@@ -1580,22 +1577,27 @@ impl Coder<'_> {
                 nxn: true,
                 ..Cu::default()
             };
-            let d_y = self.search_nxn(&mut nxn)?;
-            let d_c = self.search_chroma(&mut nxn, None, shared.as_mut())?;
-            let (j_nxn, after) = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
+            let won = match self.search_nxn(&mut nxn, j_part, j)? {
+                Some(d_y) => {
+                    let d_c = self.search_chroma(&mut nxn, None, shared.as_mut())?;
+                    let tried = self.cu_cost(&nxn, d_y.saturating_add(d_c), b.q8)?;
+                    Some(tried).filter(|(j_nxn, _)| *j_nxn < j)
+                }
+                None => None,
+            };
             #[cfg(test)]
             {
                 let split = cu.split & Node::root(&cu).bit() != 0;
                 if split {
                     tally::add(tally::NXN_SPLIT_2N);
                 }
-                if j_nxn < j {
+                if won.is_some() {
                     tally::add(tally::NXN_WIN + usize::from(split));
                 }
             }
-            costed = if j_nxn < j {
+            costed = if won.is_some() {
                 cu = nxn;
-                Some((j_nxn, after))
+                won
             } else {
                 // NxN was the last candidate: the kept 2Nx2N CU comes back.
                 self.keep(x0, y0, log2, depth, false)?;
@@ -2072,8 +2074,10 @@ impl Coder<'_> {
     /// cost on the shortlist of the speed: the candModeList of a PB reads the mode of the one
     /// before it, and its prediction that one's reconstruction. Sets the modes, candModeLists,
     /// split and luma cbfs of `cu` and IntraPredModeY, and leaves the levels in the record and
-    /// the reconstruction in the frame. Returns the weighted SSE.
-    fn search_nxn(&mut self, cu: &mut Cu) -> Result<u64> {
+    /// the reconstruction in the frame. Returns the weighted SSE, or None once `j_part`, the J of
+    /// the CU so far (at first of the syntax before the PBs), is at least `j_2n`, that of the
+    /// 2Nx2N CU: the PBs and the chroma left only add to it, so 2Nx2N wins in any case.
+    fn search_nxn(&mut self, cu: &mut Cu, mut j_part: u64, j_2n: u64) -> Result<Option<u64>> {
         count_nxn();
         let root = Node::root(cu);
         // split_transform_flag is inferred 1 at depth 0.
@@ -2081,9 +2085,6 @@ impl Coder<'_> {
         let (speed, sqrt_lambda) = (self.speed, self.sqrt_lambda);
         let mut ctx = self.ctx.clone();
         let mut d_y = 0u64;
-        // The 2Nx2N J, and the J of the NxN CU so far: its split_cu_flag and part_mode.
-        #[cfg(test)]
-        let (j_2n, mut j_part) = tally::NXN_J.with(std::cell::Cell::get);
         for k in 0..4 {
             let t = root.child(k)?;
             // The search of a PB writes samples only inside it: its reference samples are kept
@@ -2122,9 +2123,7 @@ impl Coder<'_> {
                 }
                 last = Some(m);
             }
-            #[cfg(test)]
-            let j = best.as_ref().map_or(0, |b| b.0);
-            let (_, m, d, cand, c) = best.ok_or(BAD)?;
+            let (j, m, d, cand, c) = best.ok_or(BAD)?;
             #[cfg(test)]
             {
                 tally::add_n(tally::MPM_TRY + 1, modes.len().saturating_sub(appended));
@@ -2135,10 +2134,13 @@ impl Coder<'_> {
                 {
                     tally::add(tally::MPM_WIN + 1);
                 }
-                j_part = j_part.saturating_add(j);
-                if j_part >= j_2n {
-                    tally::add(tally::NXN_BOUND + k);
-                }
+            }
+            j_part = j_part.saturating_add(j);
+            if j_part >= j_2n {
+                #[cfg(test)]
+                tally::add(tally::NXN_BOUND + k);
+                self.cache.disarm(1);
+                return Ok(None);
             }
             *cu = cand;
             if last != Some(m) {
@@ -2162,7 +2164,7 @@ impl Coder<'_> {
             d_y = d_y.saturating_add(d);
             self.cache.disarm(1);
         }
-        Ok(d_y)
+        Ok(Some(d_y))
     }
 
     /// The intra_chroma_pred_mode of the lowest RD cost for `cu` (luma modes and transform tree
@@ -3384,8 +3386,8 @@ mod tally {
     pub(super) const NXN_SPLIT_2N: usize = 32;
     /// Plus 0 where the 2Nx2N tree is not split at depth 0, 1 where it is: NxN wins in the search.
     pub(super) const NXN_WIN: usize = 33;
-    /// Plus k (0 to 3): NxN searches whose J after PB k (lambda times the rate of
-    /// split_cu_flag and part_mode, plus the J of PBs 0 to k) is at least the 2Nx2N J.
+    /// Plus k (0 to 3): NxN searches that stop after PB k, where the J of the NxN CU so far
+    /// reaches the 2Nx2N J.
     pub(super) const NXN_BOUND: usize = 35;
     /// Luma transform splits searched against the unsplit unit (split_transform_flag coded).
     pub(super) const TT_TRY: usize = 39;
@@ -3428,9 +3430,6 @@ mod tally {
 
     thread_local! {
         pub(super) static COUNTS: Cell<[u64; N]> = const { Cell::new([0; N]) };
-        /// The J of the 2Nx2N CU and lambda times the rate of split_cu_flag and part_mode NxN,
-        /// for the NxN search that follows.
-        pub(super) static NXN_J: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
         /// Changes a Cb sample of each chroma candidate that the 2Nx2N search of an 8x8 CU
         /// stores, for the test that shows that the check of the NxN search fires.
         pub(super) static SPOIL: Cell<bool> = const { Cell::new(false) };
@@ -4470,7 +4469,7 @@ mod tests {
         println!();
         println!(
             "| picture | speed | NxN searches | of them 2Nx2N TU split at depth 0 \
-             | NxN wins, 2Nx2N TU not split/split | NxN J >= 2Nx2N J after PB 0/1/2/3 \
+             | NxN wins, 2Nx2N TU not split/split | NxN searches stopped after PB 0/1/2/3 \
              | luma TU splits searched | of them split luma J >= unsplit J after child 0/1/2/3 \
              | CU splits searched | of them split J >= CU J after quadrant 0/1/2/3 \
              | 2Nx2N modes chosen at trafoDepth 0 | of them cbf_luma 0 \

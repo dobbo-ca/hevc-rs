@@ -18,9 +18,9 @@ const MAX_REF: usize = 136;
 /// for the 8-lane loads of the angular kernels.
 const RF_LEN: usize = 112;
 
-/// A predicted block before the clamp, [y][x].
+/// A predicted block before the clamp, [y][x]; [x][y] for a horizontal angular mode.
 type Block = [[i32; 32]; 32];
-/// A predicted block, [y][x]; the columns at and past the block size are scratch.
+/// A predicted block, [y][x]; the rows and columns at and past the block size are scratch.
 type Pred = [[u16; 32]; 32];
 
 /// Block buffers of [`predict`], kept by the caller across calls so that no 4 KiB array is
@@ -28,9 +28,9 @@ type Pred = [[u16; 32]; 32];
 #[derive(Default)]
 pub(crate) struct Scratch {
     pred: Block,
-    /// The transposed result of a horizontal angular mode.
-    t: Block,
     out: Pred,
+    /// The filtered reference samples.
+    filtered: Refs,
 }
 
 impl Scratch {
@@ -44,38 +44,25 @@ impl Scratch {
 /// once (once per mode tried), for [`predict_cached`]. 4 slots: the luma CU, the luma NxN PB,
 /// Cb and Cr. A slot is armed with a block only where the caller makes sure that no sample of
 /// the block's reference line changes until it clears the slot; its samples are gathered at the
-/// first prediction of the block and copied at the next ones.
+/// first prediction of the block and read again at the next ones.
+#[derive(Default)]
 pub(crate) struct RefCache {
     slots: [CacheSlot; 4],
+    /// The samples of a block that is not armed, gathered at each prediction.
+    unarmed: CacheSlot,
     /// Predictions with the samples of a slot, that filled a slot, of a block not armed, and
     /// slot samples checked against a fresh gather (test builds).
     #[cfg(test)]
     pub(crate) stats: [u64; 4],
 }
 
+#[derive(Default)]
 struct CacheSlot {
     /// (c, x, y, log2) of the block, while armed.
     key: Option<(usize, usize, usize, u32)>,
     /// `refs` holds the block's samples.
     filled: bool,
     refs: Refs,
-}
-
-impl Default for RefCache {
-    fn default() -> Self {
-        Self {
-            slots: std::array::from_fn(|_| CacheSlot {
-                key: None,
-                filled: false,
-                refs: Refs {
-                    r: [0; MAX_REF],
-                    n: 0,
-                },
-            }),
-            #[cfg(test)]
-            stats: [0; 4],
-        }
-    }
 }
 
 impl RefCache {
@@ -127,6 +114,15 @@ fn at(a: &[i32], i: usize) -> i32 {
 struct Refs {
     r: [i32; MAX_REF],
     n: usize,
+}
+
+impl Default for Refs {
+    fn default() -> Self {
+        Self {
+            r: [0; MAX_REF],
+            n: 0,
+        }
+    }
 }
 
 impl Refs {
@@ -208,16 +204,7 @@ fn predict_in<const ENC: bool>(
     gather::<ENC>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
 
     let strong = act.sps.strong_intra_smoothing_enabled;
-    compute_into(
-        tier,
-        s,
-        &mut p,
-        mode,
-        log2_size,
-        c_idx == 0,
-        strong,
-        bit_depth,
-    )?;
+    compute_into(tier, s, &p, mode, log2_size, c_idx == 0, strong, bit_depth)?;
     if ENC {
         for (y, row) in s.out.iter().take(n).enumerate() {
             let dst = frame.row_mut(c_idx, x0, y0 + y, n)?;
@@ -292,43 +279,41 @@ fn predict_cached_in(
         (act.sps.bit_depth_chroma, 2) // SubWidthC = SubHeightC = 2 for 4:2:0
     };
     let key = Some((c_idx, x0, y0, log2_size));
-    // `compute_into` filters the samples in place: each prediction takes a copy.
-    let mut p = match cache.slots.iter_mut().find(|e| e.key == key) {
-        Some(e) if e.filled => {
-            #[cfg(test)]
-            {
-                cache.stats[0] += 1;
-                let mut fresh = Refs { r: [0; MAX_REF], n };
-                gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut fresh)?;
-                let len = 4 * n + 1;
-                assert_eq!(
-                    fresh.r[..len],
-                    e.refs.r[..len],
-                    "reference samples of {key:?} changed while cached"
-                );
-                cache.stats[3] += 1;
-            }
-            e.refs.clone()
-        }
-        slot => {
-            let mut p = Refs { r: [0; MAX_REF], n };
-            gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut p)?;
-            #[cfg(test)]
-            {
-                cache.stats[if slot.is_some() { 1 } else { 2 }] += 1;
-            }
-            if let Some(e) = slot {
-                (e.refs, e.filled) = (p.clone(), true);
-            }
-            p
+    let e = match cache.slots.iter_mut().find(|e| e.key == key) {
+        Some(e) => e,
+        None => {
+            cache.unarmed.filled = false;
+            &mut cache.unarmed
         }
     };
+    #[cfg(test)]
+    {
+        if e.filled {
+            cache.stats[0] += 1;
+            let mut fresh = Refs { r: [0; MAX_REF], n };
+            gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut fresh)?;
+            let len = 4 * n + 1;
+            assert_eq!(
+                fresh.r[..len],
+                e.refs.r[..len],
+                "reference samples of {key:?} changed while cached"
+            );
+            cache.stats[3] += 1;
+        } else {
+            cache.stats[if e.key.is_some() { 1 } else { 2 }] += 1;
+        }
+    }
+    if !e.filled {
+        e.refs = Refs { r: [0; MAX_REF], n };
+        gather::<true>(frame, act, c_idx, x0, y0, n, sub, bit_depth, &mut e.refs)?;
+        e.filled = true;
+    }
 
     let strong = act.sps.strong_intra_smoothing_enabled;
     compute_into(
         tier,
         s,
-        &mut p,
+        &e.refs,
         mode,
         log2_size,
         c_idx == 0,
@@ -372,7 +357,7 @@ fn copy_n<const N: usize>(to: &mut [u16], from: &[u16]) {
 /// block are valid for x, y < `p.n`.
 fn compute(
     tier: Tier,
-    p: &mut Refs,
+    p: &Refs,
     mode: u32,
     log2: u32,
     luma: bool,
@@ -389,23 +374,26 @@ fn compute(
 fn compute_into(
     tier: Tier,
     s: &mut Scratch,
-    p: &mut Refs,
+    p: &Refs,
     mode: u32,
     log2: u32,
     luma: bool,
     strong: bool,
     bit_depth: u32,
 ) -> Result<()> {
-    if luma {
-        filter(tier, p, mode, strong, bit_depth);
-    }
+    let p = if luma && filter(tier, p, &mut s.filtered, mode, strong, bit_depth) {
+        &s.filtered
+    } else {
+        p
+    };
     let max = (1i32 << bit_depth) - 1;
     match mode {
         0 => planar_with(tier, p, &mut s.pred, log2),
         1 => dc(p, &mut s.pred, log2, luma),
-        _ => angular(tier, p, &mut s.pred, &mut s.t, mode, luma, max)?,
+        _ => angular(tier, p, &mut s.pred, mode, luma, max)?,
     }
-    store(tier, &s.pred, &mut s.out, p.n, max);
+    let transpose = (2..18).contains(&mode);
+    store(tier, &s.pred, &mut s.out, p.n, max, transpose);
     Ok(())
 }
 
@@ -430,12 +418,14 @@ enum Op<'a> {
         n: usize,
         out: &'a mut Block,
     },
-    /// Clamps the n x n block to 0..=max and narrows it to u16.
+    /// Clamps the n x n block to 0..=max and narrows it to u16; with `transpose` it also swaps
+    /// rows and columns.
     Store {
         block: &'a Block,
         out: &'a mut Pred,
         n: usize,
         max: i32,
+        transpose: bool,
     },
 }
 
@@ -468,8 +458,8 @@ fn arr<const N: usize>(a: &[i32], i: usize) -> Option<&[i32; N]> {
     a.get(i..i.checked_add(N)?)?.try_into().ok()
 }
 
-/// Clamps the n x n block to the bit depth and narrows it.
-fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
+/// Clamps the n x n block to the bit depth and narrows it, transposed if `transpose`.
+fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32, transpose: bool) {
     // The vector store saturates to u16::MAX where the scalar tail gives 0, so only run it in range.
     if max <= i32::from(u16::MAX)
         && run(
@@ -479,14 +469,26 @@ fn store(tier: Tier, pred: &Block, out: &mut Pred, n: usize, max: i32) {
                 out: &mut *out,
                 n,
                 max,
+                transpose,
             },
         )
     {
         return;
     }
+    let narrow = |v: i32| u16::try_from(v.clamp(0, max)).unwrap_or(0);
+    if transpose {
+        for (y, dst) in out.iter_mut().enumerate().take(n) {
+            for (d, src) in dst.iter_mut().zip(pred).take(n) {
+                if let Some(&v) = src.get(y) {
+                    *d = narrow(v);
+                }
+            }
+        }
+        return;
+    }
     for (src, dst) in pred.iter().zip(out.iter_mut()).take(n) {
         for (d, &v) in dst.iter_mut().zip(src).take(n) {
-            *d = u16::try_from(v.clamp(0, max)).unwrap_or(0);
+            *d = narrow(v);
         }
     }
 }
@@ -626,21 +628,28 @@ fn settle(line: &mut [i32], i: usize, k: usize, ok: bool, seen: &mut bool) {
     }
 }
 
-/// 8.4.4.2.3.
-fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: u32) {
+/// 8.4.4.2.3: the filtered samples of `p` into `out`; false (nothing done) when `p` is used as is.
+fn filter(
+    tier: Tier,
+    p: &Refs,
+    out: &mut Refs,
+    mode: u32,
+    strong_enabled: bool,
+    bit_depth: u32,
+) -> bool {
     let n = p.n;
     let thres = match n {
         8 => 7,
         16 => 1,
         32 => 0,
-        _ => return, // nTbS 4: no filtering
+        _ => return false, // nTbS 4: no filtering
     };
     if mode == 1 {
-        return;
+        return false;
     }
     let m = i32::try_from(mode).unwrap_or(0);
     if (m - 26).abs().min((m - 10).abs()) <= thres {
-        return;
+        return false;
     }
     let len = 4 * n + 1;
     let c = p.top(0);
@@ -648,7 +657,9 @@ fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: 
         && n == 32
         && (c + p.top(2 * n) - 2 * p.top(n)).abs() < (1 << (bit_depth - 5))
         && (c + p.left(2 * n) - 2 * p.left(n)).abs() < (1 << (bit_depth - 5));
-    let src = p.r;
+    // Both filters leave the end points (and the bilinear one the corner) unchanged.
+    out.r = p.r;
+    out.n = n;
     if bi {
         // (8-36)..(8-40): bilinear between the corner and the far ends.
         let (l63, t63) = (p.left(64), p.top(64));
@@ -656,28 +667,29 @@ fn filter(tier: Tier, p: &mut Refs, mode: u32, strong_enabled: bool, bit_depth: 
             let k_i = k as i32;
             let l = ((63 - k_i) * c + (k_i + 1) * l63 + 32) >> 6;
             let t = ((63 - k_i) * c + (k_i + 1) * t63 + 32) >> 6;
-            if let Some(d) = p.r.get_mut(63 - k) {
+            if let Some(d) = out.r.get_mut(63 - k) {
                 *d = l;
             }
-            if let Some(d) = p.r.get_mut(65 + k) {
+            if let Some(d) = out.r.get_mut(65 + k) {
                 *d = t;
             }
         }
     } else if !run(
         tier,
         Op::Smooth {
-            src: &src,
-            dst: &mut p.r,
+            src: &p.r,
+            dst: &mut out.r,
             len,
         },
     ) {
         // (8-41)..(8-45): [1 2 1] along the line, end points unchanged.
-        for (i, w) in src.get(..len).unwrap_or(&[]).windows(3).enumerate() {
-            if let (&[a, b, d], Some(o)) = (w, p.r.get_mut(i + 1)) {
+        for (i, w) in p.r.get(..len).unwrap_or(&[]).windows(3).enumerate() {
+            if let (&[a, b, d], Some(o)) = (w, out.r.get_mut(i + 1)) {
                 *o = (a + 2 * b + d + 2) >> 2;
             }
         }
     }
+    true
 }
 
 fn planar_with(tier: Tier, p: &Refs, pred: &mut Block, log2: u32) {
@@ -732,17 +744,9 @@ fn dc(p: &Refs, pred: &mut Block, log2: u32, luma: bool) {
     }
 }
 
-/// 8.4.4.2.6.
-#[allow(clippy::too_many_arguments)]
-fn angular(
-    tier: Tier,
-    p: &Refs,
-    pred: &mut Block,
-    t: &mut Block,
-    mode: u32,
-    luma: bool,
-    max: i32,
-) -> Result<()> {
+/// 8.4.4.2.6: `pred[a][b]` with a = y, b = x for the vertical modes and a = x, b = y for the
+/// horizontal ones, which [`store`] transposes.
+fn angular(tier: Tier, p: &Refs, pred: &mut Block, mode: u32, luma: bool, max: i32) -> Result<()> {
     let n = p.n;
     let ni = n as i32;
     let idx = usize::try_from(mode - 2).map_err(|_| bad())?;
@@ -780,40 +784,15 @@ fn angular(
             }
         }
     }
-    // The vector kernels give out[a][b]; horizontal modes are transposed into place.
-    let done = if vertical {
-        run(
-            tier,
-            Op::Angular {
-                rf: &rf,
-                angle,
-                n,
-                out: &mut *pred,
-            },
-        )
-    } else {
-        let ok = run(
-            tier,
-            Op::Angular {
-                rf: &rf,
-                angle,
-                n,
-                out: &mut *t,
-            },
-        );
-        if ok {
-            // Row by row of `pred` (contiguous stores, strided loads); b < 32, so `get` holds.
-            for (b, row) in pred.iter_mut().enumerate().take(n) {
-                for (d, src) in row.iter_mut().zip(t.iter()).take(n) {
-                    if let Some(&v) = src.get(b) {
-                        *d = v;
-                    }
-                }
-            }
-        }
-        ok
-    };
-    if !done {
+    if !run(
+        tier,
+        Op::Angular {
+            rf: &rf,
+            angle,
+            n,
+            out: &mut *pred,
+        },
+    ) {
         for a in 0..n {
             let i_idx = ((a as i32 + 1) * angle) >> 5;
             let i_fact = ((a as i32 + 1) * angle) & 31;
@@ -824,21 +803,19 @@ fn angular(
                 } else {
                     at(&rf, base)
                 };
-                // Vertical modes: a = y, b = x; horizontal modes: a = x, b = y.
-                let (x, y) = if vertical { (b, a) } else { (a, b) };
-                if let Some(d) = pred.get_mut(y).and_then(|r| r.get_mut(x)) {
+                if let Some(d) = pred.get_mut(a).and_then(|r| r.get_mut(b)) {
                     *d = v;
                 }
             }
         }
     }
-    // Boundary filters (8-60), (8-68); disableIntraBoundaryFilter is 0.
+    // Boundary filters (8-60), (8-68), of column 0 (mode 26) and row 0 (mode 10): b = 0 in both;
+    // disableIntraBoundaryFilter is 0.
     if luma && n < 32 && (mode == 26 || mode == 10) {
         let corner = p.top(0);
         for k in 0..n {
             let v = (main(1) + ((side(k + 1) - corner) >> 1)).clamp(0, max);
-            let (x, y) = if mode == 26 { (0, k) } else { (k, 0) };
-            if let Some(d) = pred.get_mut(y).and_then(|r| r.get_mut(x)) {
+            if let Some(d) = pred.get_mut(k).and_then(|r| r.first_mut()) {
                 *d = v;
             }
         }
@@ -873,10 +850,7 @@ pub(crate) fn fuzz_tiers(data: &[u8]) -> bool {
         let v = u32::from(next()) | (u32::from(next()) << 8);
         *d = i32::try_from(if raw { v } else { v & max }).unwrap_or(0);
     }
-    let run_tier = |t: Tier| {
-        let mut p = base.clone();
-        compute(t, &mut p, mode, log2, luma, strong, bit_depth)
-    };
+    let run_tier = |t: Tier| compute(t, &base, mode, log2, luma, strong, bit_depth);
     let Ok(want) = run_tier(Tier::Scalar) else {
         return false;
     };
@@ -1097,14 +1071,12 @@ mod tests {
                         for kind in 0..5 {
                             for _ in 0..2 {
                                 let base = refs(&mut rng, log2, bd, kind);
-                                let mut p = base.clone();
                                 let want =
-                                    compute(Tier::Scalar, &mut p, mode, log2, luma, strong, bd)
+                                    compute(Tier::Scalar, &base, mode, log2, luma, strong, bd)
                                         .unwrap();
                                 for &t in &avail {
-                                    let mut p = base.clone();
                                     let got =
-                                        compute(t, &mut p, mode, log2, luma, strong, bd).unwrap();
+                                        compute(t, &base, mode, log2, luma, strong, bd).unwrap();
                                     assert!(
                                         same(&got, &want, 1 << log2),
                                         "{t:?} bd {bd} n {} mode {mode} luma {luma} strong {strong} kind {kind}",
@@ -1123,13 +1095,16 @@ mod tests {
     fn simd_tiers_run_kernels() {
         let (block, mut out) = ([[0i32; 32]; 32], [[0u16; 32]; 32]);
         for t in simd::available() {
-            let op = Op::Store {
-                block: &block,
-                out: &mut out,
-                n: 4,
-                max: 255,
-            };
-            assert_eq!(run(t, op), t != Tier::Scalar, "{t:?}");
+            for transpose in [false, true] {
+                let op = Op::Store {
+                    block: &block,
+                    out: &mut out,
+                    n: 4,
+                    max: 255,
+                    transpose,
+                };
+                assert_eq!(run(t, op), t != Tier::Scalar, "{t:?}");
+            }
         }
     }
 

@@ -58,9 +58,10 @@ pub(super) fn luma_mode_bits_q8(ctx: &Contexts, mode: u32, mpm: [u32; 3]) -> u64
     u64::from(flag) + bypass * u64::from(BYPASS_COST)
 }
 
-/// Evaluates mode `m` unless it was evaluated already.
+/// Evaluates mode `m` unless it was evaluated already. Bit m of `seen`: mode m is evaluated.
 fn eval(
     costs: &mut [Option<u64>; 35],
+    seen: &mut u64,
     cost: &mut impl FnMut(u32) -> Result<u64>,
     m: u32,
 ) -> Result<()> {
@@ -69,20 +70,24 @@ fn eval(
     };
     if slot.is_none() {
         *slot = Some(cost(m)?);
+        *seen |= 1 << m;
     }
     Ok(())
 }
 
-/// The evaluated mode from `from` on, not in `skip`, of the lowest (cost, mode).
-fn lowest(costs: &[Option<u64>; 35], from: usize, skip: &[u32]) -> Option<u32> {
-    costs
-        .iter()
-        .enumerate()
-        .skip(from)
-        .filter_map(|(m, c)| Some(((*c)?, m as u32)))
-        .filter(|(_, m)| !skip.contains(m))
-        .min()
-        .map(|(_, m)| m)
+/// The mode of the lowest (cost, mode) among the evaluated `modes`, a bit mask.
+fn lowest(costs: &[Option<u64>; 35], mut modes: u64) -> Option<u32> {
+    let mut best: Option<(u64, u32)> = None;
+    while modes != 0 {
+        let m = modes.trailing_zeros();
+        modes &= modes - 1;
+        if let Some(c) = cost_of(costs, m)
+            && best.is_none_or(|(b, _)| c < b)
+        {
+            best = Some((c, m));
+        }
+    }
+    best.map(|(_, m)| m)
 }
 
 /// The evaluated cost of mode `m`.
@@ -119,20 +124,20 @@ pub(super) fn luma_shortlist(
     mpm: [u32; 3],
     mut cost: impl FnMut(u32) -> Result<u64>,
 ) -> Result<([u32; LIST], usize)> {
-    let mut costs = [None; 35];
+    let (mut costs, mut seen) = ([None; 35], 0u64);
     if speed == Speed::Slow {
         for m in 0..=34 {
-            eval(&mut costs, &mut cost, m)?;
+            eval(&mut costs, &mut seen, &mut cost, m)?;
         }
     } else {
         for m in [0, 1].into_iter().chain((2..=34).step_by(4)) {
-            eval(&mut costs, &mut cost, m)?;
+            eval(&mut costs, &mut seen, &mut cost, m)?;
         }
         for step in [2, 1] {
-            if let Some(a) = lowest(&costs, 2, &[]) {
+            if let Some(a) = lowest(&costs, seen & !3) {
                 for m in [a.saturating_sub(step), a + step] {
                     if (2..=34).contains(&m) {
-                        eval(&mut costs, &mut cost, m)?;
+                        eval(&mut costs, &mut seen, &mut cost, m)?;
                     }
                 }
             }
@@ -140,14 +145,16 @@ pub(super) fn luma_shortlist(
     }
     if rank_mpms {
         for m in mpm {
-            eval(&mut costs, &mut cost, m)?;
+            eval(&mut costs, &mut seen, &mut cost, m)?;
         }
     }
     let (mut list, mut len) = ([0; LIST], 0);
+    let mut left = seen;
     for _ in 0..best {
-        let Some(m) = lowest(&costs, 0, list.get(..len).unwrap_or(&[])) else {
+        let Some(m) = lowest(&costs, left) else {
             break;
         };
+        left &= !(1 << m);
         push(&mut list, &mut len, m);
     }
     if rank_mpms {
@@ -163,7 +170,7 @@ pub(super) fn luma_shortlist(
             continue;
         }
         if let Some(bound) = bound {
-            eval(&mut costs, &mut cost, m)?;
+            eval(&mut costs, &mut seen, &mut cost, m)?;
             if cost_of(&costs, m).is_none_or(|c| c > bound) {
                 continue;
             }

@@ -14,7 +14,19 @@ pub(super) fn run(op: Op) {
         Op::Smooth { src, dst, len } => smooth(src, dst, len),
         Op::Planar { p, out, log2 } => planar(p, out, log2),
         Op::Angular { rf, angle, n, out } => angular(rf, angle, n, out),
-        Op::Store { block, out, n, max } => store(block, out, n, max),
+        Op::Store {
+            block,
+            out,
+            n,
+            max,
+            transpose,
+        } => {
+            if transpose {
+                store_transposed(block, out, n, max);
+            } else {
+                store(block, out, n, max);
+            }
+        }
     }
 }
 
@@ -133,5 +145,53 @@ fn store(block: &Block, out: &mut Pred, n: usize, max: i32) {
             let v = vminq_s32(vmaxq_s32(ld_i32x4(s), lo), hi);
             st_u16x4(d, vqmovun_s32(v));
         }
+    }
+}
+
+/// [`store`] with rows and columns swapped, in tiles of 4x4: out[y][x] is block[x][y].
+#[target_feature(enable = "neon")]
+fn store_transposed(block: &Block, out: &mut Pred, n: usize, max: i32) {
+    let hi = vdup_n_u16(max as u16);
+    let tiles = n / 4;
+    for (x, src) in block.as_chunks::<4>().0.iter().enumerate().take(tiles) {
+        let [s0, s1, s2, s3] = src;
+        for (y, dst) in out
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .enumerate()
+            .take(tiles)
+        {
+            let (r0, r1) = (narrow(s0, y, hi), narrow(s1, y, hi));
+            let (r2, r3) = (narrow(s2, y, hi), narrow(s3, y, hi));
+            // Rows 0 | 2 (a) and 1 | 3 (b), of columns 0 and 1, then of columns 2 and 3.
+            let (a0, a1) = (vzip1_u16(r0, r2), vzip2_u16(r0, r2));
+            let (b0, b1) = (vzip1_u16(r1, r3), vzip2_u16(r1, r3));
+            let [d0, d1, d2, d3] = dst;
+            put(d0, x, vzip1_u16(a0, b0));
+            put(d1, x, vzip2_u16(a0, b0));
+            put(d2, x, vzip1_u16(a1, b1));
+            put(d3, x, vzip2_u16(a1, b1));
+        }
+    }
+}
+
+/// The 4 values of `row` from 4 * `i`, clamped to 0..=`hi` (the narrowing saturates at 0 and
+/// u16::MAX).
+#[inline]
+#[target_feature(enable = "neon")]
+fn narrow(row: &[i32; 32], i: usize, hi: uint16x4_t) -> uint16x4_t {
+    let Some(s) = arr::<4>(row, 4 * i) else {
+        return hi;
+    };
+    vmin_u16(vqmovun_s32(ld_i32x4(s)), hi)
+}
+
+/// Stores `v` to the 4 samples of `row` from 4 * `i`.
+#[inline]
+#[target_feature(enable = "neon")]
+fn put(row: &mut [u16; 32], i: usize, v: uint16x4_t) {
+    if let Some(d) = row.as_chunks_mut::<4>().0.get_mut(i) {
+        st_u16x4(d, v);
     }
 }
