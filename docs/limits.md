@@ -158,3 +158,9 @@ error. The encoder counts the payload bytes plus `size_of::<Sei>()` of each SEI 
 frame and returns `Error::InvalidInput("SEI bytes over max_metadata")` for a frame over it. The
 cancel flag is read at the start of `push`, per row of the sample check, before each CTU of both
 passes, in deblocking and SAO, and in `flush`.
+
+The bitrate cap is not implemented. The level comes from the picture size and the frame timing
+alone, no call checks the bytes of the access units against it, and `Error::RateCap` is never
+returned. A high-quality all-intra video track can exceed the bitrate, buffer (CPB) and
+access-unit size limits of the level it signals. A caller that needs a conforming stream must
+check the access units itself (the rules are in [encoder.md](encoder.md), section 7).

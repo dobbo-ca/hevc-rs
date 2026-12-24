@@ -6,7 +6,7 @@ on:
     inputs:
       max_total_time:
         description: 'Seconds per target (at most 3000; the job times out at 60 minutes, image build included)'
-        default: '600'
+        default: '570'
       only:
         description: Run only this target (empty = all)
         default: ''
@@ -34,11 +34,11 @@ jobs:
       - id: p
         env:
           ONLY: ${{ inputs.only }}
-          MAXT: ${{ inputs.max_total_time || '600' }}
+          MAXT: ${{ inputs.max_total_time || '570' }}
         run: |
           case "$MAXT" in *[!0-9]*|'') echo "max_total_time must be a number" >&2; exit 1 ;; esac
           [ "$MAXT" -le 3000 ] || { echo "max_total_time over 3000 s would pass the job timeout" >&2; exit 1; }
-          all="annexb hvcc params probe decode heic transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers pix_tiers"
+          all="annexb hvcc params probe decode heic encode transform_tiers intra_tiers sao_tiers deblock_tiers fdct_tiers satd_tiers quant_tiers pix_tiers"
           case "$ONLY" in
             '') list=$all ;;
             *) case " $all " in *" $ONLY "*) list=$ONLY ;; *) echo "unknown target $ONLY" >&2; exit 1 ;; esac ;;
@@ -63,7 +63,7 @@ jobs:
         target: ${{ fromJSON(needs.plan.outputs.targets) }}
     timeout-minutes: 60
     env:
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || '600' }}
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || '570' }}
     steps:
       # The CPU model and its AVX-512 subsets, in the job summary (hosted runners are Intel with
       # AVX-512 or AMD EPYC without it). With require_avx512 the job stops here on a host without
@@ -124,10 +124,13 @@ jobs:
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
       # Seeds: tests/fuzz/seeds/<target> (made in the image build, in the format of that target)
       # and the fuzz-grown files; new inputs go to the first corpus dir.
+      # encode runs about 20 inputs a second, so the length limit of libFuzzer never grows and every
+      # picture would have one or two sample values: start it at the full length.
       - run: |
+          EXTRA=; [ "${{ matrix.target }}" != encode ] || EXTRA=-len_control=0
           mkdir -p corpus/${{ matrix.target }}
-          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} hevc-fuzz:local \
-            sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -max_len=65536 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} -e EXTRA="$EXTRA" hevc-fuzz:local \
+            sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -max_len=65536 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 $EXTRA'
           docker cp corpus fuzz:/src/tests/fuzz/
           docker start -a fuzz
       - if: failure()
@@ -167,7 +170,7 @@ jobs:
         target: ${{ fromJSON(needs.plan.outputs.arm64) }}
     timeout-minutes: 60
     env:
-      MAX_TOTAL_TIME: ${{ inputs.max_total_time || '600' }}
+      MAX_TOTAL_TIME: ${{ inputs.max_total_time || '570' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false }

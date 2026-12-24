@@ -47,6 +47,20 @@ The default tier runs first for each stream in `bench.sh`, and that gives it a s
 it: on main c6f4caf (run 45898645393, Xeon 6975P-C), with the same kernels in both tiers, the
 default tier was faster than `HEVC_SIMD=avx2` on only 35 of 149 streams, +0.2% in total.
 
+## Encoder
+
+The rest of this file is about the decoder. The encoder's speed targets, how they are judged and
+the measured changes are in [encoder.md](encoder.md), section 11, the quality bar in section 10.
+Three workflows measure it; none is a gate on speed, bytes or score:
+
+- `enc-bench.yml` (push to `main`, dispatch, pull requests that can change the encoder): seconds
+  per 1080p picture, bytes and PSNR, on x86_64 and arm64 at 1 and 4 threads
+  (`tests/parity/bench.sh enc`). A/B mode:
+  `gh workflow run enc-bench.yml --ref <branch> -f base=<ref>`, with `-f speed=` and `-f depth=`.
+- `enc-quality.yml` (dispatch, pull requests that change `src/enc/`): bytes and SSIMULACRA2 of
+  photographs over a quality sweep, with x265 beside it as information.
+- `enc-profile.yml` (dispatch): callgrind of `encx bench` and the trial counts of the search.
+
 ## AVX-512 kernels
 
 Profile of main c6f4caf on an Intel Xeon 6975P-C (profile run 45896383881, perf, 1 thread, avx512
