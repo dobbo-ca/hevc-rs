@@ -161,7 +161,8 @@ section 9):
 - Job `enc-oracle` of `ci.yml` (push to `main` and dispatch, not pull requests):
   `tests/parity/enc-oracle.sh` decodes the streams of `encx oracle` with dec265 and ffmpeg. Both
   outputs must equal the encoder's own pictures byte for byte.
-- `tests/encode.rs` (every CI run, x86_64 and aarch64, best and scalar tier): this crate's decoder
+- `tests/encode.rs` (x86_64 on every CI run, aarch64 on pushes to `main` and on dispatch, best and
+  scalar tier): this crate's decoder
   gives the encoder's own pictures, and the hashes of the streams are the same constants on both
   architectures.
 - Job `photo-streams` of `enc-bench.yml`: the streams of the photographs are the same on x86_64 and

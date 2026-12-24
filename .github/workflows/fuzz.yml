@@ -124,10 +124,13 @@ jobs:
       # docker create + start, not a RUN layer: a BuildKit cache hit would skip the fuzzing.
       # Seeds: tests/fuzz/seeds/<target> (made in the image build, in the format of that target)
       # and the fuzz-grown files; new inputs go to the first corpus dir.
+      # encode runs about 20 inputs a second, so the length limit of libFuzzer never grows and every
+      # picture would have one or two sample values: start it at the full length.
       - run: |
+          EXTRA=; [ "${{ matrix.target }}" != encode ] || EXTRA=-len_control=0
           mkdir -p corpus/${{ matrix.target }}
-          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} hevc-fuzz:local \
-            sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -max_len=65536 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512'
+          docker create --name fuzz -e MAX_TOTAL_TIME -e TARGET=${{ matrix.target }} -e EXTRA="$EXTRA" hevc-fuzz:local \
+            sh -c 'mkdir -p tests/data/fuzz-grown && cargo +nightly fuzz run --fuzz-dir tests/fuzz $TARGET tests/fuzz/corpus/$TARGET tests/fuzz/seeds/$TARGET tests/data/fuzz-grown -- -max_total_time=$MAX_TOTAL_TIME -max_len=65536 -timeout=60 -rss_limit_mb=2048 -malloc_limit_mb=512 $EXTRA'
           docker cp corpus fuzz:/src/tests/fuzz/
           docker start -a fuzz
       - if: failure()
