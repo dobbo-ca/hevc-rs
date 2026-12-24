@@ -348,6 +348,11 @@ tables of FFmpeg (libavcodec/h265_profile_level.c) and x265 (source/encoder/leve
 2.1, at 60 fps 3; 1920x1080
 at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
 
+**The bitrate cap is not implemented yet.** Until E12 the encoder never compares its bytes with the
+level, so a high-quality all-intra video track can exceed the limits of the level it signals
+(MaxBR, MaxCPB and the access-unit size), and `RateCap` is never returned. The rest of this section
+is the design of E12.
+
 The bitrate cap (E12) applies to every access unit, at the chosen level:
 
 - **CPB.** A leaky bucket (Annex C, VBR, largest initial removal delay): with `BitRate =
@@ -441,7 +446,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   quality 100 must raise the QP or return `RateCap`, never break the cap.
 - **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
   at 1 thread (E4); cancel per CTU returns `Cancelled`.
-- **Fuzz.** A target that encodes fuzz-derived images and options and decodes the result
+- **Fuzz.** The target `encode` encodes fuzz-derived images and options and decodes the result
   (round trip and no panic); one differential target per new SIMD kernel (tier against scalar):
   `fdct_tiers`, `satd_tiers`, `quant_tiers` and `pix_tiers`.
 

@@ -9,7 +9,8 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-hevc = { path = "../.." }
+# `fuzzing`: the encoder's reconstruction, for the target `encode`.
+hevc = { path = "../..", features = ["fuzzing"] }
 # For `isobmff::parse` before `decode_heic_item` (the rev of the root Cargo.toml).
 isobmff = { git = "https://github.com/dobbo-ca/isobmff-rs", rev = "9f8248ccb47f7ef1ec8ac12d0a69fe7aacdf3c8a" }
 
@@ -54,6 +55,13 @@ bench = false
 [[bin]]
 name = "heic"
 path = "fuzz_targets/heic.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encode"
+path = "fuzz_targets/encode.rs"
 test = false
 doc = false
 bench = false

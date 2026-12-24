@@ -139,6 +139,15 @@ decoder with history has neither, so it has no workers. An all-intra stream push
 unit at a time loses picture parallelism, not the bands. docs/inter.md, "Streaming decoder
 (A0)", has the reasoning and what a pool kept across pushes would need.
 
+## The encoder
+
+`Encoder::push` and `flush` code their pictures one after the other. Only deblocking and SAO run in
+parallel, in the bands above, with up to `max_threads` bands: no picture worker exists, and no thread
+outlives a call. The search, the entropy coding and the SAO decision run on the calling thread, so
+more threads give a small gain only, and none below 128 Ki luma samples. The bytes are the same for
+every `max_threads` (`tests/encode.rs`, `threads_same_bytes` and `threads_same_bytes_inter`).
+Parallel CTU rows are planned ([encoder.md](encoder.md), section 5).
+
 ## How the threads are split
 
 `max_threads` is the total of live threads of the call, the band threads included.

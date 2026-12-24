@@ -26,6 +26,10 @@ families still run the AVX2 kernels.
 - Nothing is allocated from an input size before the ledger has booked it and the limits have
   passed; allocation uses `try_reserve_exact` (see [limits.md](limits.md)).
 - NAL units of layer 1 and up, and reserved NAL unit types, are skipped, not trusted.
+- The encoder checks the size, the strides, the plane lengths, every sample, the tag and the SEI
+  messages of a frame before it allocates or codes anything; what it refuses is
+  `Error::InvalidInput`. It parses its own parameter sets with the decoder's parsers. The fuzz
+  target `encode` decodes what it writes.
 - Fuzzing runs with a memory cap so an allocation outside the limits is a crash (see
   [fuzzing.md](fuzzing.md)).
 

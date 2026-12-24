@@ -153,6 +153,23 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
    stream), and every output file equals that of `decode_into` (docs/inter.md, "Streaming decoder
    (A0)").
 
+## Encoder
+
+The gates above check the decoder. The encoder has its own checks ([encoder.md](encoder.md),
+section 9):
+
+- Job `enc-oracle` of `ci.yml` (push to `main` and dispatch, not pull requests):
+  `tests/parity/enc-oracle.sh` decodes the streams of `encx oracle` with dec265 and ffmpeg. Both
+  outputs must equal the encoder's own pictures byte for byte.
+- `tests/encode.rs` (every CI run, x86_64 and aarch64, best and scalar tier): this crate's decoder
+  gives the encoder's own pictures, and the hashes of the streams are the same constants on both
+  architectures.
+- Job `photo-streams` of `enc-bench.yml`: the streams of the photographs are the same on x86_64 and
+  arm64, at 1 and 4 threads.
+
+No check compares the bytes with those of another encoder: x265 is a size reference in the
+quality job only.
+
 ## Counts
 
 Whole-stream counts (A5) come from the `summary.md` of the first green run of that change; they
