@@ -1023,8 +1023,6 @@ enum Part {
 /// the search, each measured on its own against the earlier behaviour that its doc names;
 /// section 12 lists which are on and why.
 mod gate {
-    use super::Speed;
-
     /// Do not search the split of a block whose 2Nx2N CU has cbf 0 in Y, Cb and Cr.
     pub(super) const SKIP_SPLIT_IF_CBF0: bool = true;
     /// The largest CU (log2) that `Default` searches: 6 (64x64, the earlier behaviour), or 5 to
