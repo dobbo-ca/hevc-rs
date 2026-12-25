@@ -1,9 +1,10 @@
-//! `encx oracle <out-dir> [<i>/<n>]` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
-//! with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
+//! `encx oracle <out-dir> [<i>/<n>]` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same
+//! name with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
 //! synthetic input at every speed, and `<pattern>-<speed>-10b-<w>x<h>` for the same inputs at 10
 //! bit (`.yuv` in yuv420p10le); and at the two small sizes `<pattern>-inter-<speed>-...`, streams
 //! of 17 pictures with P and B pictures. With `<i>/<n>` (i < n) it writes only every n-th of these
-//! streams, counted from the i-th (from 0): the n parts are disjoint and together all. `encx bench [--threads N] [--pictures N] [--speed S]
+//! streams, counted from the i-th (from 0): the n parts are disjoint and together all. `encx bench
+//! [--threads N] [--pictures N] [--speed S]
 //! [--yuv F] [--qp Q] [--depth D]` encodes N (default 8) synthetic 1920x1080 pictures at speed S
 //! (`slow`, `default` or `fast`; default `default`) and QP Q (0 to 51; default 19) and prints
 //! `<seconds per picture> <bytes>`. With `--yuv F` the pictures are the 8-bit 4:2:0 1920x1080
