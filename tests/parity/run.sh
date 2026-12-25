@@ -1,8 +1,10 @@
 #!/bin/sh
 # Parity gates of hevc-rs (docs/design.md, "Oracles and parity"). CI only, called by
 # .github/ci/Dockerfile; needs the oracle binaries on PATH.
-#   run.sh full <report-dir>   the gates on the whole streams of /data/x + tests/data/fuzz-grown (one
-#                              stream at a time), and G7 and G7t on /heic/x
+#   run.sh full <report-dir> [<i>/<n>]
+#                              the gates on the whole streams of /data/x + tests/data/fuzz-grown (one
+#                              stream at a time), and G7 and G7t on /heic/x. With <i>/<n> (CI), one
+#                              part of n: parts 0 to n-2 gate every (n-1)th stream, part n-1 is G7 and G7t
 #   run.sh ref <out-dir>       hevc-oracle on the intra prefixes of the first 20 corpus streams and ARM_SET, and on the whole streams of INTER_SET, one thread
 #   run.sh arm <ref-dir>       the aarch64 oracle (native arm64) on the same inputs vs <ref-dir>
 # Binaries: hevc-oracle (examples/oracle), hevc-heic (examples/heic), dec265 (libde265),
@@ -304,10 +306,38 @@ heic_xfrm_part() {
   } >> $W/heic-summary.md
 }
 
-full() {
+# heic_gates: the two HEIC rows and their counts, into the summary.
+heic_gates() {
+  gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
+  gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm
+}
+
+# heic <report-dir>: G7 and G7t alone (the last part of `full`).
+heic() {
   REP=$1 bad=0
+  rm -rf $W; mkdir -p "$REP" $W
+  heic_part
+  heic_xfrm_part
+  { echo "## hevc-rs parity, HEIC"; echo; echo "| gate | result |"; echo "|---|---|"; } > "$REP/summary.md"
+  heic_gates
+  cat $W/heic-summary.md >> "$REP/summary.md"
+  for d in d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done
+  rm -rf $W
+  return $bad
+}
+
+full() {
+  REP=$1 part=${2:-} bad=0
+  if [ -n "$part" ]; then
+    i=${part%/*} m=$((${part#*/} - 1))
+    # Fewer than 2 parts would gate no stream.
+    [ "$m" -ge 1 ] || { echo "parity: bad part $part" >&2; return 1; }
+    [ "$i" -lt "$m" ] || { heic "$REP"; return; }
+  fi
   rm -rf $W; mkdir -p "$REP" $W/rs1 $W/ffp
   gather $W/in
+  # A part keeps the streams whose index in the sorted list is i mod m.
+  [ -z "$part" ] || ls $W/in | awk -v i="$i" -v m="$m" '(NR - 1) % m != i' | while IFS= read -r f; do rm "$W/in/$f"; done
   n=$(ls $W/in | wc -l)
   [ "$n" -gt 0 ] || { echo "corpus is empty" >&2; bad=1; }
 
@@ -406,9 +436,9 @@ EOT
       [ -f "$o/ff.yuv" ] && { cmp -s "$y" "$o/ff.yuv" && ff=equal || ff=differs; }
       # ffmpeg may drop pictures (C.5.2.2 allows NoOutputOfPriorPicsFlag = 1 at a size change):
       # every picture it does write must equal the matching hevc-rs picture.
-      if [ $ff = differs ] && part=$(subseq "$y" "$o/rs1/$s.info" "$o/ff.yuv"); then
+      if [ $ff = differs ] && matched=$(subseq "$y" "$o/rs1/$s.info" "$o/ff.yuv"); then
         ff=equal
-        echo "$s: ffmpeg wrote $part of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
+        echo "$s: ffmpeg wrote $matched of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
       fi
       pics=$(wc -l < "$o/rs1/$s.info"); ok=$(grep -cw ok "$o/rs1/$s.info"); none=$(grep -cw none "$o/rs1/$s.info")
       hb=$((pics - ok - none))
@@ -462,12 +492,11 @@ EOT
   # G4: decoded picture hash SEI.
   find $W/rs1 -type f -name '*.info' -exec grep -lw bad {} + 2> /dev/null | sed 's#.*/##; s#\.info$#: hash bad#' | sort > $W/d-hash
   # G7: HEIC, hevc-rs vs libheif; G7t: the same with the transforms applied.
-  heic_part
-  heic_xfrm_part
+  [ -n "$part" ] || { heic_part; heic_xfrm_part; }
 
   pics=$(find $W/rs1 -type f -name '*.info' -exec cat {} + | wc -l)
   {
-    echo "## hevc-rs parity"; echo
+    echo "## hevc-rs parity${part:+, streams part $i of $m}"; echo
     echo "| set | count |"; echo "|---|---|"
     echo "| streams (corpus, fuzz-grown), whole | $n |"
     echo "| hevc-rs: decoded / error | $(count $W/rs1 '*.info') / $(count $W/rs1 '*.err') |"
@@ -496,10 +525,9 @@ EOT
   gate "G8 HEVC_SIMD=scalar and avx2 vs the default tier" $W/d-tiers
   gate "G9 streaming decoder (--stream) vs decode_into" $W/d-stream
   echo "| G6 (report only) dec265 vs hevc-rs, deblocking and SAO off | $(wc -l < $W/d-nofilters) diff lines |" >> "$REP/summary.md"
-  gate "G7 HEIC: hevc-rs vs libheif (yuv, alpha, info of every file both decode)" $W/d-heic
-  gate "G7t HEIC with transforms applied: hevc-rs vs libheif (luma and alpha where libheif gives 4:4:4)" $W/d-heic-xfrm
+  [ -n "$part" ] || heic_gates
   [ -s $W/ffprobe-failed ] && { echo; echo "ffprobe failed (G1 skips them), first 50:"; echo; head -n 50 $W/ffprobe-failed | sed 's/^/    /'; } >> "$REP/summary.md"
-  cat $W/heic-summary.md >> "$REP/summary.md"
+  [ -n "$part" ] || cat $W/heic-summary.md >> "$REP/summary.md"
   # Streams hevc-rs rejects, with the error token (unsupported tools are expected; see docs/parity.md).
   for e in $W/probe/*.err $W/rs1/*.err; do [ -f "$e" ] && echo "${e#$W/}: $(cat "$e")"; done > "$REP/errors.txt"
   for d in d-g0 d-probe d-dec265 d-ffmpeg d-reject d-hash d-threads d-stream d-tiers d-nofilters d-heic d-heic-xfrm; do [ -f $W/$d ] && cp $W/$d "$REP/$d.diff"; done

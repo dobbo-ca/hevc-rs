@@ -5,7 +5,8 @@
 # insensitive, any depth) into <dir>/x/<path without .zip>/, and the MD5 files (*.md5, *md5*.txt) into
 # <dir>/x/<path without .zip>/md5/ (stamp <dir>/x/<name>.md5ok). A file that is already there with its
 # stamp (<path>.ok, written after the sum matched) is not downloaded again, and an extraction with
-# its stamp (<dir>/x/<name>.ok) is not repeated, so a second run is a no-op.
+# its stamp (<dir>/x/<name>.ok) is not repeated, so a second run is a no-op. Three downloads run
+# side by side, every third file each; the script fails when one of them does.
 # Run on the runner by .github/workflows/corpus.yml, which keeps <dir>/x in the Actions cache.
 set -eu
 [ $# -eq 2 ] || { echo "usage: fetch.sh <corpus.toml> <dir>" >&2; exit 2; }
@@ -14,12 +15,14 @@ tab=$(printf '\t')
 # itu.int may refuse curl's default user agent.
 ua='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36'
 mkdir -p "$dir/x"
+# fetch_part <k>: every third file of the list, from the kth.
+fetch_part() {
 # One "path url size sha256" line per [[file]], tab separated.
 awk -F' = ' -v OFS='\t' '
   function emit() { if (p != "") print p, u, s, h; p = u = s = h = "" }
   /^\[\[file\]\]/ { emit() }
   $1 == "path" { p = $2 } $1 == "url" { u = $2 } $1 == "size" { s = $2 } $1 == "sha256" { h = $2 }
-  END { emit() }' "$toml" | tr -d '"' |
+  END { emit() }' "$toml" | tr -d '"' | awk -v k="$1" 'NR % 3 == k' |
 while IFS=$tab read -r path url size sum; do
   name=${path%.zip}
   f=$dir/$path x=$dir/x/$name
@@ -71,4 +74,11 @@ while IFS=$tab read -r path url size sum; do
   fi
   echo "$name: $(find "$x" -path "$x/md5" -prune -o -type f -print | wc -l) bitstream files, $(find "$x/md5" -type f | wc -l) md5 files"
 done
+}
+pids=
+for k in 0 1 2; do
+  fetch_part $k &
+  pids="$pids $!"
+done
+for p in $pids; do wait "$p"; done
 echo "hevc-rs-data: $(du -sh "$dir" | cut -f1) in $dir"
