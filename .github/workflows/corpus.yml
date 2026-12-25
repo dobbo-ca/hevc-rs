@@ -5,12 +5,22 @@ name: corpus
 # key is the hash of the lists, the scripts and this file, so a change to any fetches again.
 # Called by the workflows whose Docker builds read the corpus: each consumer job restores the
 # entry (key: the output `key`) and passes the directory as the named build context `corpus`.
+# A /ci run (input `ref`) saves no cache: on a miss it uploads the corpus as the artifact
+# `parity-corpus` (parity-corpus.tar) for its consumers.
 # A fetch refused by a host fails this job, and its consumers skip; rerun the failed jobs.
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: PR head (set by /ci runs; empty elsewhere)
+        type: string
+        default: ''
     outputs:
       key:
         value: ${{ jobs.fetch.outputs.key }}
+      artifact:
+        description: '"true" when a /ci run missed the cache and uploaded the corpus as an artifact'
+        value: ${{ jobs.fetch.outputs.artifact }}
 permissions:
   contents: read
 jobs:
@@ -19,9 +29,10 @@ jobs:
     timeout-minutes: 45
     outputs:
       key: ${{ steps.restore.outputs.cache-primary-key }}
+      artifact: ${{ inputs.ref != '' && steps.restore.outputs.cache-hit != 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # lookup-only: a hit downloads nothing here; the consumers restore it.
       - id: restore
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -37,8 +48,17 @@ jobs:
           mv "$RUNNER_TEMP/fetch/data/x" "$RUNNER_TEMP/parity-corpus/data/x"
           mv "$RUNNER_TEMP/fetch/heic/x" "$RUNNER_TEMP/parity-corpus/heic/x"
           du -sh "$RUNNER_TEMP/parity-corpus"
-      - if: steps.restore.outputs.cache-hit != 'true'
+      - if: steps.restore.outputs.cache-hit != 'true' && !inputs.ref
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/parity-corpus
           key: ${{ steps.restore.outputs.cache-primary-key }}
+      # A tar file: upload-artifact refuses file names with some characters (such as `:`).
+      - if: steps.restore.outputs.cache-hit != 'true' && inputs.ref
+        run: tar -C "$RUNNER_TEMP/parity-corpus" -cf "$RUNNER_TEMP/parity-corpus.tar" .
+      - if: steps.restore.outputs.cache-hit != 'true' && inputs.ref
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: parity-corpus
+          path: ${{ runner.temp }}/parity-corpus.tar
+          retention-days: 1

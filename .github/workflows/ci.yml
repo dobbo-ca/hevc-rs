@@ -1,9 +1,20 @@
 name: ci
-on: { pull_request: {}, push: { branches: [main] }, workflow_dispatch: {} }
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  # /ci (pr.yml).
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to test (set by pr.yml)
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
   # The checks run inside .github/ci/Dockerfile, built with docker buildx on GitHub-hosted runners:
@@ -18,7 +29,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -31,8 +42,9 @@ jobs:
           outputs: type=cacheonly
           cache-from: type=gha,scope=hevc-rs-test
           # Only main and dispatch runs export: a PR's cache is scoped to its ref, so no other PR
-          # could read it, and the export takes about two minutes.
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=hevc-rs-test' || '' }}
+          # could read it, and the export takes about two minutes. /ci runs (inputs.ref) get a
+          # read-only cache.
+          cache-to: ${{ github.event_name != 'pull_request' && !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-test' || '' }}
 
   # The AVX-512 tier under Intel SDE, which emulates a Sapphire Rapids CPU (-spr): a hosted runner
   # can lack AVX-512 (the bench host did), and then `test` runs only scalar and AVX2. The unit
@@ -48,7 +60,7 @@ jobs:
       SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false, persist-credentials: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - name: Install Intel SDE
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/sde.tar.xz" "$SDE_URL"
@@ -95,7 +107,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -107,13 +119,15 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=hevc-rs-arm64
-          cache-to: type=gha,mode=max,scope=hevc-rs-arm64
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-arm64' || '' }}
 
   # The public corpus, fetched once per corpus version into the Actions cache (corpus.yml); parity
   # and parity-ref restore it and pass it as the build context `corpus`.
   corpus:
     if: github.event_name != 'pull_request'
     uses: ./.github/workflows/corpus.yml
+    with:
+      ref: ${{ inputs.ref }}
 
   # libde265 (dec265), ffmpeg and examples/oracle.rs decode the same inputs, and libheif and examples/heic.rs the HEIC
   # corpus; the output must be equal (tests/parity/run.sh). The stage never fails on a diff: the
@@ -125,12 +139,17 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/parity-corpus
           key: ${{ needs.corpus.outputs.key }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ needs.corpus.outputs.artifact != 'true' }}
+      - if: needs.corpus.outputs.artifact == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: parity-corpus, path: '${{ runner.temp }}' }
+      - if: needs.corpus.outputs.artifact == 'true'
+        run: mkdir -p "$RUNNER_TEMP/parity-corpus" && tar -C "$RUNNER_TEMP/parity-corpus" -xf "$RUNNER_TEMP/parity-corpus.tar"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -142,8 +161,10 @@ jobs:
           build-contexts: corpus=${{ runner.temp }}/parity-corpus
           push: false
           outputs: type=local,dest=parity-out
-          cache-from: type=gha,scope=hevc-rs-parity
-          cache-to: type=gha,mode=max,scope=hevc-rs-parity
+          cache-from: |
+            type=gha,scope=hevc-rs-parity
+            type=gha,scope=hevc-rs-enc-oracle
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-parity' || '' }}
       - if: always()
         run: '[ ! -f parity-out/summary.md ] || cat parity-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
@@ -164,7 +185,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -175,8 +196,10 @@ jobs:
           target: enc-oracle-report
           push: false
           outputs: type=local,dest=enc-oracle-out
-          cache-from: type=gha,scope=hevc-rs-enc-oracle
-          cache-to: type=gha,mode=max,scope=hevc-rs-enc-oracle
+          cache-from: |
+            type=gha,scope=hevc-rs-enc-oracle
+            type=gha,scope=hevc-rs-parity
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-oracle' || '' }}
       - if: always()
         run: '[ ! -f enc-oracle-out/summary.md ] || cat enc-oracle-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
@@ -196,12 +219,17 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/parity-corpus
           key: ${{ needs.corpus.outputs.key }}
-          fail-on-cache-miss: true
+          fail-on-cache-miss: ${{ needs.corpus.outputs.artifact != 'true' }}
+      - if: needs.corpus.outputs.artifact == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: parity-corpus, path: '${{ runner.temp }}' }
+      - if: needs.corpus.outputs.artifact == 'true'
+        run: mkdir -p "$RUNNER_TEMP/parity-corpus" && tar -C "$RUNNER_TEMP/parity-corpus" -xf "$RUNNER_TEMP/parity-corpus.tar"
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
         with:
           driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
@@ -213,8 +241,10 @@ jobs:
           build-contexts: corpus=${{ runner.temp }}/parity-corpus
           push: false
           outputs: type=local,dest=parity-ref
-          cache-from: type=gha,scope=hevc-rs-parity-ref
-          cache-to: type=gha,mode=max,scope=hevc-rs-parity-ref
+          cache-from: |
+            type=gha,scope=hevc-rs-parity-ref
+            type=gha,scope=hevc-rs-test
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-parity-ref' || '' }}
       # A tar file: upload-artifact refuses file names with some characters (such as `:`).
       - run: tar -C parity-ref -cf parity-ref.tar .
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -233,7 +263,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: parity-ref-x86
@@ -250,5 +280,7 @@ jobs:
           build-contexts: x86ref=${{ runner.temp }}/x86ref
           push: false
           outputs: type=cacheonly
-          cache-from: type=gha,scope=hevc-rs-parity-arm64
-          cache-to: type=gha,mode=max,scope=hevc-rs-parity-arm64
+          cache-from: |
+            type=gha,scope=hevc-rs-parity-arm64
+            type=gha,scope=hevc-rs-arm64
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-parity-arm64' || '' }}

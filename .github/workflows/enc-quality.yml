@@ -7,10 +7,17 @@ on:
       - 'tests/parity/enc-corpus.txt'
       - '.github/workflows/enc-quality.yml'
   workflow_dispatch:
+  # /ci (pr.yml).
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to test (set by pr.yml)
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: enc-quality-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 jobs:
   # Not a required check: bytes and SSIMULACRA2 (mean, p5, min) of the intra encoder over a quality
@@ -23,7 +30,7 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # The photographs (about 0.9 GB), fetched once per version of the list into the Actions cache.
       # The build checks every sha256 again, after a restore too. Outside the checkout, so
       # `COPY . .` does not take them.
@@ -34,7 +41,7 @@ jobs:
           key: enc-corpus-${{ hashFiles('tests/parity/enc-corpus.txt') }}
       - if: steps.c.outputs.cache-hit != 'true'
         run: sh tests/parity/enc-quality.sh fetch tests/parity/enc-corpus.txt "$RUNNER_TEMP/enc-corpus"
-      - if: steps.c.outputs.cache-hit != 'true'
+      - if: steps.c.outputs.cache-hit != 'true' && !inputs.ref
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/enc-corpus
@@ -50,9 +57,11 @@ jobs:
           build-contexts: enc-corpus=${{ runner.temp }}/enc-corpus
           push: false
           outputs: type=local,dest=enc-quality-out
-          cache-from: type=gha,scope=hevc-rs-enc-quality
+          cache-from: |
+            type=gha,scope=hevc-rs-enc-quality
+            type=gha,scope=hevc-rs-enc-oracle
           # As in ci.yml `test`: no other PR can read the cache of a PR, so a PR does not export.
-          cache-to: ${{ github.event_name != 'pull_request' && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
+          cache-to: ${{ github.event_name != 'pull_request' && !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
       - if: always()
         run: '[ ! -f enc-quality-out/summary.md ] || cat enc-quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
