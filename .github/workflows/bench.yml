@@ -1,17 +1,5 @@
 name: bench
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'examples/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'tests/parity/**'
-      - '.github/ci/Dockerfile'
-      - '.github/workflows/bench.yml'
-      - '.github/workflows/corpus.yml'
   workflow_dispatch:
     inputs:
       require_avx512:

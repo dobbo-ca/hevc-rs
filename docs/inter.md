@@ -551,9 +551,8 @@ streams; `Options::check_hash` is set by `examples/oracle.rs`):
 ## PR sequence
 
 Each PR keeps every existing gate green and is mergeable alone. The parity jobs (G1 to G8,
-parity-ref, parity-arm64) do not run on pull requests (ci.yml runs them on main and on
-workflow_dispatch), so each A-PR merges only after a workflow_dispatch run of `ci` on its branch
-is green, and the PR records the run id.
+parity-ref, parity-arm64) run on pull requests from a `/ci` comment (pr.yml), so each A-PR merges
+only after the `ci` status on its head is green.
 
 ### A1: slice header inter fields
 

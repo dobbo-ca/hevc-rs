@@ -1,8 +1,7 @@
+# PR CI runs from a /ci comment (pr.yml); workflow_dispatch runs it by hand. A push to main only
+# warms the cache (ci-cache.yml).
 name: ci
 on:
-  pull_request:
-  push:
-    branches: [main]
   workflow_dispatch:
   # /ci (pr.yml).
   workflow_call:
@@ -20,11 +19,9 @@ jobs:
   # The checks run inside .github/ci/Dockerfile, built with docker buildx on GitHub-hosted runners:
   # ubuntu-24.04 for x86_64 and ubuntu-24.04-arm (native, no emulator) for the arm64 jobs. The crate
   # depends on dobbo-ca/isobmff-rs by git rev, a public repository.
-  # The layers are saved to the Actions cache (one scope per job). Fork pull requests skip `test`.
-  # A PR needs `test` and avx512-sde (no Docker, every event); arm64, parity, parity-ref,
-  # parity-arm64 and enc-oracle run on main and on workflow_dispatch.
+  # The layers are saved to the Actions cache (one scope per job) by dispatch runs and, without the
+  # check stages, by ci-cache.yml. avx512-sde does not use Docker.
   test:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -41,10 +38,8 @@ jobs:
           push: false
           outputs: type=cacheonly
           cache-from: type=gha,scope=hevc-rs-test
-          # Only main and dispatch runs export: a PR's cache is scoped to its ref, so no other PR
-          # could read it, and the export takes about two minutes. /ci runs (inputs.ref) get a
-          # read-only cache.
-          cache-to: ${{ github.event_name != 'pull_request' && !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-test' || '' }}
+          # Only dispatch runs export: /ci runs (inputs.ref) get a read-only cache.
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-test' || '' }}
 
   # The AVX-512 tier under Intel SDE, which emulates a Sapphire Rapids CPU (-spr): a hosted runner
   # can lack AVX-512 (the bench host did), and then `test` runs only scalar and AVX2. The unit
@@ -102,7 +97,6 @@ jobs:
 
   # The lib tests on a native aarch64 runner, both HEVC_SIMD tiers.
   arm64:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 45
     steps:
@@ -124,7 +118,6 @@ jobs:
   # The public corpus, fetched once per corpus version into the Actions cache (corpus.yml); parity
   # and parity-ref restore it and pass it as the build context `corpus`.
   corpus:
-    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/corpus.yml
     with:
       ref: ${{ inputs.ref }}
@@ -133,7 +126,6 @@ jobs:
   # corpus; the output must be equal (tests/parity/run.sh). The stage never fails on a diff: the
   # report is the build output, and the last step fails on its status file.
   parity:
-    if: github.event_name != 'pull_request'
     needs: corpus
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -180,7 +172,6 @@ jobs:
   # The stage never fails on a diff: the report is the build output, and the last step fails on its
   # status file.
   enc-oracle:
-    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -213,7 +204,6 @@ jobs:
   # The x86_64 reference tree of the oracle on the prefix and whole streams (tests/parity/run.sh ref), for
   # parity-arm64.
   parity-ref:
-    if: github.event_name != 'pull_request'
     needs: corpus
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -257,7 +247,6 @@ jobs:
   # (tests/parity/run.sh, ARM_SET prefixes and INTER_SET whole streams; both HEVC_SIMD tiers), compared with the x86_64 tree of
   # parity-ref.
   parity-arm64:
-    if: github.event_name != 'pull_request'
     needs: parity-ref
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 60

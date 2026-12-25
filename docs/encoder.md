@@ -457,8 +457,8 @@ and by browsers. These hold from task E4 and are tested in this crate:
   converted to 4:2:0 Y'CbCr, encoded at a quality sweep plus the default, decoded by ffmpeg,
   converted back to RGB, scored by libjxl `ssimulacra2`. Bar: SSIMULACRA2 p5 >= 80 at the default
   quality, 8 bit and 10 bit. x265 (`--preset medium`, all-intra, a CRF sweep) runs beside it for
-  bytes at equal score, as information only. Job: `enc-quality.yml` (dispatch, and pull requests
-  that change `src/enc/`, the script or the corpus list), `tests/parity/enc-quality.sh` with
+  bytes at equal score, as information only. Job: `enc-quality.yml` (dispatch, and `/ci` on pull
+  requests that change `src/enc/`, the script or the corpus list), `tests/parity/enc-quality.sh` with
   `encx encode`; every photograph is encoded at both bit depths. The job fails when p5 at the
   default quality is below the bar at either bit depth.
 - **Inter (E14).** Openly licensed clips (Blender open movies, CC BY, attribution in the README;
@@ -484,15 +484,15 @@ and by browsers. These hold from task E4 and are tested in this crate:
   The worse of the two decides. Hosted runners vary in CPU model and the time per picture moves
   by up to 1.6 times with it, so a run on another model is reported but does not judge the
   targets. A/B ratios may come from any cell.
-- **Bench job** (`enc-bench.yml`, dispatch, push to `main`, and pull requests that change `src/`,
+- **Bench job** (`enc-bench.yml`, dispatch, and `/ci` on pull requests that change `src/`,
   `examples/encx.rs`, the bench scripts, the photo list, `Cargo.*` or the CI image): `ubuntu-24.04` and
   `ubuntu-24.04-arm`, 1 and 4 threads. A/B mode: base and head built on the same runner, inputs
   encoded in alternating order, median ratio and both byte counts in the job summary. The runner
   CPU model is recorded. Inputs: `mix` (8 synthetic 8-bit 1080p pictures) and the three
   photographs of `tests/parity/enc-photos.txt` (CC0 or public domain, from Wikimedia Commons),
   converted in CI to one 1080p 8-bit 4:2:0 picture each and encoded 8 times (`encx bench --yuv`).
-  Dispatch input `speed` (`slow`, `default` or `fast`; push runs use `default`). Dispatch input
-  `depth` (`8` or `10`; push runs use `8`): at `10` the same 8-bit pictures are expanded to 10 bit,
+  Dispatch input `speed` (`slow`, `default` or `fast`; `/ci` runs use `default`). Dispatch input
+  `depth` (`8` or `10`; `/ci` runs use `8`): at `10` the same 8-bit pictures are expanded to 10 bit,
   which is good for time but weak for quality, PSNR has peak 1023 and lambda is 16 times as large
   in J. `encx bench`: seconds per picture, median of 3 runs; `tests/parity/bench.sh enc` runs base
   and head alternately and reports the median per-run ratio. Per input, `encx rd` gives the bytes,

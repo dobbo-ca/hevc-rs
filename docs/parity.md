@@ -158,10 +158,10 @@ the `.info` and `.err` files of the one-thread run are kept for G1, G4 and the s
 The gates above check the decoder. The encoder has its own checks ([encoder.md](encoder.md),
 section 9):
 
-- Job `enc-oracle` of `ci.yml` (push to `main` and dispatch, not pull requests):
+- Job `enc-oracle` of `ci.yml` (`/ci` on pull requests, and dispatch):
   `tests/parity/enc-oracle.sh` decodes the streams of `encx oracle` with dec265 and ffmpeg. Both
   outputs must equal the encoder's own pictures byte for byte.
-- `tests/encode.rs` (x86_64 on every CI run, aarch64 on pushes to `main` and on dispatch, best and
+- `tests/encode.rs` (x86_64 on every CI run, aarch64 on `/ci` and on dispatch, best and
   scalar tier): this crate's decoder
   gives the encoder's own pictures, and the hashes of the streams are the same constants on both
   architectures.
