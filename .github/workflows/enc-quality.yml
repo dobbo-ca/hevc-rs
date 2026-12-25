@@ -1,13 +1,7 @@
 name: enc-quality
 on:
-  pull_request:
-    paths:
-      - 'src/enc/**'
-      - 'tests/parity/enc-quality.sh'
-      - 'tests/parity/enc-corpus.txt'
-      - '.github/workflows/enc-quality.yml'
   workflow_dispatch:
-  # /ci (pr.yml).
+  # /ci (pr.yml), for a change under src/enc/ or to the job's script or list (the filter there).
   workflow_call:
     inputs:
       ref:
@@ -25,7 +19,6 @@ jobs:
   # tests/parity/enc-quality.sh). It fails when p5 at the default quality is below 80 at 8 or 10 bit,
   # when a photograph is missing or has a wrong sha256, or when an encode, a decode or a score fails.
   enc-quality:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -60,8 +53,8 @@ jobs:
           cache-from: |
             type=gha,scope=hevc-rs-enc-quality
             type=gha,scope=hevc-rs-enc-oracle
-          # As in ci.yml `test`: no other PR can read the cache of a PR, so a PR does not export.
-          cache-to: ${{ github.event_name != 'pull_request' && !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
+          # As in ci.yml `test`: only dispatch runs export.
+          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
       - if: always()
         run: '[ ! -f enc-quality-out/summary.md ] || cat enc-quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()

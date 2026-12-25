@@ -6,8 +6,8 @@ There is no speed bar and no CI gate here. The merge rule for changes to a hot p
 `examples/bench.rs`: `bench [--threads N] <stream>` decodes one Annex B file once and exits 0
 when it yields a picture (`bench --tier` prints the SIMD tier). `tests/parity/bench.sh` times
 that process against the reference decoders, best of 3, on the intra prefix of every corpus
-stream and on every file of the HEIC corpus. `.github/workflows/bench.yml` runs on push to
-`main` and on `workflow_dispatch` (also on a PR branch: `gh workflow run bench.yml --ref <branch>`).
+stream and on every file of the HEIC corpus. `.github/workflows/bench.yml` runs on
+`workflow_dispatch` only (also on a PR branch: `gh workflow run bench.yml --ref <branch>`).
 
 - References: libde265 v1.0.15 `dec265` and Debian bookworm `ffmpeg` for Annex B streams;
   libheif v1.23.7 with libde265 (`heic-oracle`) for HEIC files.
@@ -53,11 +53,11 @@ The rest of this file is about the decoder. The encoder's speed targets, how the
 the measured changes are in [encoder.md](encoder.md), section 11, the quality bar in section 10.
 Three workflows measure it; none is a gate on speed, bytes or score:
 
-- `enc-bench.yml` (push to `main`, dispatch, pull requests that can change the encoder): seconds
+- `enc-bench.yml` (dispatch, `/ci` on pull requests that can change the encoder): seconds
   per 1080p picture, bytes and PSNR, on x86_64 and arm64 at 1 and 4 threads
   (`tests/parity/bench.sh enc`). A/B mode:
   `gh workflow run enc-bench.yml --ref <branch> -f base=<ref>`, with `-f speed=` and `-f depth=`.
-- `enc-quality.yml` (dispatch, pull requests that change `src/enc/`): bytes and SSIMULACRA2 of
+- `enc-quality.yml` (dispatch, `/ci` on pull requests that change `src/enc/`): bytes and SSIMULACRA2 of
   photographs over a quality sweep, with x265 beside it as information.
 - `enc-profile.yml` (dispatch): callgrind of `encx bench` and the trial counts of the search.
 

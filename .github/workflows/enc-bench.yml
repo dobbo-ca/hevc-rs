@@ -1,31 +1,6 @@
 name: enc-bench
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'src/**'
-      - 'examples/encx.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'tests/parity/bench.sh'
-      - 'tests/parity/enc-photos.*'
-      - '.github/ci/Dockerfile'
-      - '.github/workflows/enc-bench.yml'
-  # A pull request that can change the encoder's bytes runs all cells, so photo-streams catches an
-  # architecture-dependent change before the merge. src/** and not only src/enc/**: the encoder
-  # uses the shared transform, prediction and filter code.
-  pull_request:
-    paths:
-      - 'src/**'
-      - 'examples/encx.rs'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'tests/parity/bench.sh'
-      - 'tests/parity/enc-photos.*'
-      - '.github/ci/Dockerfile'
-      - '.github/workflows/enc-bench.yml'
-  # /ci (pr.yml).
+  # /ci (pr.yml), for a change that can move the encoder's bytes or speed (the filter there).
   workflow_call:
     inputs:
       ref:
@@ -58,7 +33,6 @@ jobs:
   # photographs of tests/parity/enc-photos.txt (fetched in the image build, no secret); with a base
   # both builds run in one container, so the ratio compares the same machine.
   enc-bench:
-    if: (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     name: enc-bench ${{ matrix.arch }} ${{ matrix.threads }}t
     runs-on: ${{ matrix.runner }}
     # x86_64 and arm64, 1 and 4 threads, one job each.
@@ -98,7 +72,9 @@ jobs:
             BENCH_THREADS=${{ matrix.threads }}
             BENCH_SPEED=${{ inputs.speed || 'default' }}
             BENCH_DEPTH=${{ inputs.depth || '8' }}
-          cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
+          cache-from: |
+            type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
+            type=gha,scope=hevc-rs-${{ matrix.arch == 'x86' && 'test' || 'arm64' }}
           cache-to: ${{ !inputs.ref && format('type=gha,mode=max,scope=hevc-rs-enc-bench{0}', matrix.scope) || '' }}
       - if: always()
         run: '[ ! -f enc-bench-out/summary.md ] || cat enc-bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
@@ -115,7 +91,7 @@ jobs:
   # cell's thread count); this job fails on any difference, or when a list is missing or empty.
   photo-streams:
     needs: enc-bench
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
