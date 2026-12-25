@@ -1,5 +1,7 @@
 # Encoder speed item: reuse the search result of a block in the RDOQ pass
 
+Note: the `Final` RDOQ-light pass and `rdoq_tree`, named below, are since removed (with `Off`); the pass of the chosen CU (`Winner`) is the only one.
+
 The `Winner` RDOQ-light pass (`rdoq_tt` in `src/enc/pic.rs`) codes the chosen CU a second time,
 block by block, at `Default` and `Fast`. Most of its blocks come out exactly as the search left
 them. This item keeps the search's result for those blocks instead of computing it again. The

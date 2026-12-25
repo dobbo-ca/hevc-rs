@@ -552,7 +552,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   search cbf 1 is predicted into the scratch only, its levels are taken again, and where
   RDOQ-light keeps them it is not stashed, and reconstructed only where the search did not do
   it (next item). After a change, the later
-  blocks of that component take the full path; the `Final` pass never reuses. Test builds code
+  blocks of that component take the full path. Test builds code
   every reused block again and compare; the `trial_counts` table counts the reused, dirty and
   total blocks. Design, measured costs and estimate: [enc-rdoq-reuse.md](enc-rdoq-reuse.md).
 - **Trials without reconstruction.** At `Default` and `Fast` the distortion of a trial is
@@ -869,7 +869,8 @@ Global rules for every task:
     the MPMs (both with `MPM_MARGIN_Q8_*`), transform tree depth 1,
     no NxN. Shortlists are sorted by (cost, mode). Chroma RD on the 5 modes at `Slow` and
     `Default`, DM only at `Fast`. The parameter sets are the same at every speed.
-  - Two early exits of the split search (`gate` in `pic.rs`): no split search when the CU has no
+  - Two early exits of the split search were measured (`gate` in `pic.rs`; the J bound is since
+    removed): no split search when the CU has no
     coded residual (on at every speed), or when its J is at most K * lambda * area (K = K_Q8_* /
     256 per luma sample; off at every speed since 2026-12-19). Each was first measured alone
     against the full search (enc-bench, 8 synthetic 1080p pictures; the RD test's sums):
@@ -886,50 +887,41 @@ Global rules for every task:
       `Fast`: against off, under 5% less time per +0.1% BD-rate on one architecture or both.
     The J bound fires more easily on a large CU, whose bits are spread over more samples: with
     it, a 64x64 CU at `Default` lost up to 10% BD-rate on a photo against the split. No K passes
-    the lever rule, so the bound is off. The cbf-0 exit is harmless: with the J bound off at
+    the lever rule, so the bound is off and its code is removed. The cbf-0 exit is harmless: with
+    the J bound off at
     64x64, turning it off there too changes BD-rate by under 0.01%.
   - Levers of the search, each a switch in `gate` so that it can be measured on its own against
     the speed targets of section 11. The value in brackets is the earlier behaviour; any one
     switch may be changed alone and gives a valid stream (not every combination does: a
-    `LUMA_LIST_*` of 0 with `RANK_MPMS_*` on leaves no luma mode, and a `MAX_CU_LOG2_*`
-    below 3 has no CU size):
-    - `K_Q8_SLOW`, `K_Q8_DEFAULT`, `K_Q8_FAST` (256 each): K of the J bound above per speed.
+    `MAX_CU_LOG2_*` below 3 has no CU size):
     - `MAX_CU_LOG2_SLOW`, `MAX_CU_LOG2_DEFAULT` (6): the largest CU at `Slow` and at `Default`;
       5 starts at 32x32 as `Fast`
       does (no 64x64 CU, a CTB always splits).
     - `NXN_NEEDS_CBF` (false): true searches NxN at `Slow` and `Default` only where the 2Nx2N
       CU has a luma cbf 1.
-    - `CHROMA_RD_MODES` (5): the chroma modes with a full RD trial at `Default`; fewer gives DM
-      and the other modes of the lowest SATD of the Cb plus the Cr prediction (2: DM and one).
-      `Slow` keeps 5, `Fast` DM only.
-    - `RANK_MPMS_DEFAULT`, `RANK_MPMS_FAST` (false): true costs the MPMs by SATD and mode bits
-      like the other modes and keeps the best K overall, with no MPM appended.
     - `MPM_MARGIN_Q8_DEFAULT`, `MPM_MARGIN_Q8_FAST` (None; 256 and 64): with a margin,
       an MPM that is not among the best K is costed by SATD and mode bits like the other modes,
       and is appended (and gets its RD trial) only if its cost is at most c + (c * margin >> 8),
       where c is the cost of the K-th mode; 0 keeps only the MPMs no costlier than the K-th,
-      64 allows 25% more. None appends every such MPM uncosted. No effect with `RANK_MPMS_*` on;
-      `Slow` keeps None.
+      64 allows 25% more. None appends every such MPM uncosted. `Slow` keeps None.
     - `LUMA_LIST_DEFAULT` (3), `LUMA_LIST_FAST` (1): K of the luma shortlist (`Slow` keeps 8 or
       4).
-    - `RDOQ_DEFAULT`, `RDOQ_FAST` (`Winner`): `Winner` codes the chosen CU of every searched CU
-      again with RDOQ-light, and that J goes to the split comparison; `Final` searches without
-      RDOQ-light, then codes each CU of the decided CTU again with it in decoding order (each
-      CU from the writer's contexts at its start, its cbfs and levels replaced in the record)
-      before the CTU is written; `Off` uses no RDOQ-light. `Slow` keeps RDOQ-light in every
-      candidate.
     - `TU_SPLIT_DEFAULT`, `TU_SPLIT_FAST` (`All`; `Cu8Only` and `All`): the luma transform split at trafoDepth 0 of
       a 16x16 or 32x32 CU. `All` searches it in every such CU; `Cu8Only` does not search it
-      (only 8x8 CUs search the split at trafoDepth 0, and the CU keeps its transform unit);
-      `IfCbf` searches it only where the unsplit unit has cbf_luma 1. Where the split is not
+      (only 8x8 CUs search the split at trafoDepth 0, and the CU keeps its transform unit).
+      Where the split is not
       searched, chroma is not compared at the root and DM is coded in the chroma search. The
       inferred split of a 64x64 CU is unchanged. `Slow` keeps `All`.
     - `TRIAL_DIST_COEF_DEFAULT`, `TRIAL_DIST_COEF_FAST` (false; both true): the distortion of
       every trial of the search is the squared error of its scaled coefficients
-      (`quant::dist_coef`), in the unit of the SSE, and with the `Winner` RDOQ pass a trial is
+      (`quant::dist_coef`), in the unit of the SSE, and a trial is
       not reconstructed where nothing reads its samples (section 11, trials without
       reconstruction). The RDOQ pass, and so the J of the split comparison, keeps the SSE.
       `Slow` keeps the SSE.
+    Removed after measurement (their rows stay in the table below): the J bound on the split
+    (`SKIP_SPLIT_J_BOUND`, `K_Q8_*`); `RDOQ_DEFAULT` and `RDOQ_FAST` `Final` and `Off` (the
+    RDOQ-light pass is always the one of the chosen CU after its search); `CHROMA_RD_MODES`
+    below 5; `RANK_MPMS_*`; `TU_SPLIT_*` `IfCbf`.
     Each switch was measured alone against the earlier behaviour (enc-bench "all" row, mix and
     3 photos, 1 thread, x86-64 / arm64; RD sum of the RD test). The first rule to turn a switch
     on: at least 5% less time per +0.1% bytes at QP 26, in the bench bytes and in the RD sum,

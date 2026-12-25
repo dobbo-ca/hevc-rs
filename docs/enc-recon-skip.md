@@ -1,5 +1,7 @@
 # Encoder speed item: trials without reconstruction
 
+Note: the `Final` RDOQ-light pass and no pass, named below, are since removed; the pass of the chosen CU (`Winner`) is the only one.
+
 At `Default` and `Fast` the distortion of a search trial is measured on its coefficients
 (`quant::dist_coef`, switches `TRIAL_DIST_COEF_DEFAULT` and `TRIAL_DIST_COEF_FAST`). The samples
 of a trial are then read only where a later block is predicted from it, so most trials need no

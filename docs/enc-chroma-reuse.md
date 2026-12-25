@@ -1,5 +1,7 @@
 # Encoder speed item: chroma reuse
 
+Note: the `CHROMA_RD_MODES` switch and `chroma_satd`, named below, are since removed; `Default` tries all 5 chroma modes.
+
 An 8x8 CU at `Default` searches its chroma modes twice: once for the 2Nx2N CU and once for the
 NxN CU. Both searches code the same 4x4 Cb and Cr block from the same neighbours, so most of
 the second search repeats the first. A 16x16 or 32x32 CU codes its DM chroma in the luma
