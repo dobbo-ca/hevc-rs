@@ -426,7 +426,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
   SIMD tiers, on x86_64 and aarch64: one constant per bit depth (8 and 10) in `tests/encode.rs`,
   which the x86_64 and the aarch64 jobs both compare with (from E4; 10 bit from E8), and two more
   for streams with P and B pictures (from E10).
-- **Oracle job** (`enc-oracle`, push to `main` and dispatch): `examples/encx.rs` (feature
+- **Oracle job** (`enc-oracle`, `/ci` on pull requests, and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
   15 synthetic inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
   pictures each, QP 19) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
