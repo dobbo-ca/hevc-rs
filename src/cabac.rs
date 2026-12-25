@@ -95,7 +95,7 @@ const TRANS_IDX_LPS: [u8; 64] = [
 /// (after an MPS, after an LPS). transIdxMps is pStateIdx + 1 except 62 -> 62 and 63 -> 63;
 /// an LPS in state 0 flips valMps.
 #[allow(clippy::indexing_slicing)] // evaluated at compile time
-const fn build_next() -> ([u8; 128], [u8; 128]) {
+pub(crate) const fn build_next() -> ([u8; 128], [u8; 128]) {
     let mut mps = [0u8; 128];
     let mut lps = [0u8; 128];
     let mut s = 0usize;
