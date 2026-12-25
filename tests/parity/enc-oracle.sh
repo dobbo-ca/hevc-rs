@@ -1,19 +1,20 @@
 #!/bin/sh
-# enc-oracle.sh <report-dir>: hevc-encx oracle writes the synthetic streams and the encoder's
+# enc-oracle.sh <report-dir> [<i>/<n>]: hevc-encx oracle writes the synthetic streams and the encoder's
 # pictures; dec265 and ffmpeg decode each stream, and both outputs must equal the encoder's
-# pictures byte for byte. Fails on any difference, decoder failure, wrong .yuv size, or fewer
-# than EXPECT streams. Names with -10b- are 10 bit (yuv420p10le, 2 bytes per sample), names with
+# pictures byte for byte. Fails on any difference, decoder failure or wrong .yuv size. With <i>/<n>
+# only that part of the streams (encx oracle). <report-dir>/streams.txt names the streams that ran;
+# ci.yml (enc-oracle-total) checks that the parts ran every stream exactly once. Names with -10b- are 10 bit (yuv420p10le, 2 bytes per sample), names with
 # -inter- have 17 pictures (P and B pictures too), the others 3.
 # CI only (.github/ci/Dockerfile, enc-oracle).
 set -u
 export LC_ALL=C
-REP=$1 W=/work EXPECT=150 bad=0
+REP=$1 PART=${2:-} W=/work bad=0
 rm -rf $W; mkdir -p "$REP" $W/s $W/d; : > $W/diff
-hevc-encx oracle $W/s || echo "hevc-encx oracle failed" >> $W/diff
+hevc-encx oracle $W/s $PART || echo "hevc-encx oracle failed" >> $W/diff
 n=0
 for f in $W/s/*.265; do
   [ -f "$f" ] || continue
-  s=${f##*/}; s=${s%.265}; n=$((n + 1)); d=${s##*-}; w=${d%x*}; h=${d#*x}
+  s=${f##*/}; s=${s%.265}; n=$((n + 1)); echo "$s" >> "$REP/streams.txt"; d=${s##*-}; w=${d%x*}; h=${d#*x}
   case $s in *-10b-*) b=2 pf=yuv420p10le ;; *) b=1 pf=yuv420p ;; esac
   case $s in *-inter-*) p=17 ;; *) p=3 ;; esac
   want=$((p * b * (w * h + 2 * (w / 2) * (h / 2))))
@@ -26,10 +27,9 @@ for f in $W/s/*.265; do
   done
   echo "| $s | $(wc -c < "$f") |" >> $W/rows
 done
-[ "$n" -ge $EXPECT ] || echo "streams: $n, expected $EXPECT" >> $W/diff
 [ -s $W/diff ] && bad=1
 { echo "## Encoder oracle: dec265 and ffmpeg vs the encoder's pictures"; echo
-  echo "$n streams (expected $EXPECT), $(wc -l < $W/diff) failures."; echo
+  echo "$n streams${PART:+ (part $PART)}, $(wc -l < $W/diff) failures."; echo
   echo "| stream | bytes |"; echo "|---|---|"; cat $W/rows 2>/dev/null
   [ $bad = 0 ] || { echo; echo "Failures:"; echo; sed 's/^/- /' $W/diff; }; } > "$REP/summary.md"
 [ $bad = 0 ] || cp $W/s/*.265 "$REP/" 2>/dev/null

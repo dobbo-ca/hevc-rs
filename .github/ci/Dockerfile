@@ -217,7 +217,9 @@ RUN --mount=type=cache,id=hevc-rs-target-enc,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --features fuzzing --example encx \
     && cp target/release/examples/encx /usr/local/bin/hevc-encx
-RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report; echo $? > /report/status; } && rm -rf /work
+# <i>/<n>: one part of the streams (ci.yml runs them side by side). Empty: all.
+ARG ENC_PART=
+RUN mkdir -p /report && { sh tests/parity/enc-oracle.sh /report $ENC_PART; echo $? > /report/status; } && rm -rf /work
 
 FROM scratch AS enc-oracle-report
 COPY --from=enc-oracle /report /

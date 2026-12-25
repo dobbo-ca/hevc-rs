@@ -178,8 +178,12 @@ jobs:
   # examples/encx.rs writes synthetic streams and the encoder's own pictures; libde265 (dec265) and
   # ffmpeg decode each stream, and the output must equal the pictures (tests/parity/enc-oracle.sh).
   # The stage never fails on a diff: the report is the build output, and the last step fails on its
-  # status file.
+  # status file. Four parts side by side (encx oracle <job-index>/<job-total>).
   enc-oracle:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -193,21 +197,37 @@ jobs:
           context: .
           file: .github/ci/Dockerfile
           target: enc-oracle-report
+          build-args: ENC_PART=${{ strategy.job-index }}/${{ strategy.job-total }}
           push: false
           outputs: type=local,dest=enc-oracle-out
           cache-from: |
             type=gha,scope=hevc-rs-enc-oracle
             type=gha,scope=hevc-rs-parity
-          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-oracle' || '' }}
+          # An export replaces the scope: one part writes it.
+          cache-to: ${{ !inputs.ref && strategy.job-index == 0 && 'type=gha,mode=max,scope=hevc-rs-enc-oracle' || '' }}
       - if: always()
         run: '[ ! -f enc-oracle-out/summary.md ] || cat enc-oracle-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: enc-oracle
+          name: enc-oracle-${{ strategy.job-index }}
           path: enc-oracle-out
           if-no-files-found: ignore
       - run: exit "$(cat enc-oracle-out/status)"
+
+  # Every one of the 150 streams of encx oracle ran in exactly one part of enc-oracle.
+  enc-oracle-total:
+    needs: enc-oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'enc-oracle-[0-9]', path: parts }
+      - run: |
+          cat parts/*/streams.txt > all
+          total=$(wc -l < all) distinct=$(sort -u all | wc -l)
+          echo "$total streams run, $distinct distinct, expected 150" | tee -a "$GITHUB_STEP_SUMMARY"
+          [ "$total" -eq 150 ] && [ "$distinct" -eq 150 ]
 
   # The x86_64 reference tree of the oracle on the prefix and whole streams (tests/parity/run.sh ref), for
   # parity-arm64.
