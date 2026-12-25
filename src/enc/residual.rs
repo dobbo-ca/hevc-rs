@@ -196,94 +196,79 @@ pub(crate) fn residual_coding<B: Bins>(
         let pat = sig_pattern(log2, prev_csbf)?;
         let sig_off = sig_offset(log2, p.c_idx, p.scan_idx, xs, ys);
         let dc_inc = if chroma { 27 } else { 0 };
-        let mut sig = 0u16; // bit n: sig_coeff_flag at scan position n of the sub-block
+        // The significant coefficients in coding order (scan position descending): `count` of
+        // them, their magnitudes in `abs`, their signs in `signs` with the first in the top bit.
+        let mut abs = [0u32; 16];
+        let (mut count, mut signs) = (0usize, 0u32);
         let top = if i == last_sb { last_scan_pos } else { 16 };
         if i == last_sb {
-            sig |= 1 << last_scan_pos;
+            let c = get(&sub, last_scan_pos)?;
+            put(&mut abs, 0, c.unsigned_abs())?;
+            (count, signs) = (1, u32::from(c < 0));
         }
         // Slices, not `take(top).rev()`: that steps back through `nth_back`, a call per
         // position on aarch64.
         let sub_top = sub.get(..top).ok_or(BAD)?;
         let raster_top = raster.get(..top).ok_or(BAD)?;
         for (n, (&c, &r)) in sub_top.iter().zip(raster_top).enumerate().rev() {
-            if n == 0 && infer_dc {
-                // Inferred 1: the sub-block is coded and has no other non-zero coefficient.
-                sig |= 1;
-                continue;
-            }
-            let inc = if i == 0 && n == 0 {
-                dc_inc
-            } else {
-                sig_off + usize::from(get(pat, usize::from(r) & 15)?)
-            };
             let flag = c != 0;
-            enc.decision(ctx_at(&mut ctx.sig_coeff_flag, inc)?, flag);
-            if flag {
-                sig |= 1 << n;
-                infer_dc = false;
+            // Else inferred 1: the sub-block is coded and has no other non-zero coefficient.
+            if !(n == 0 && infer_dc) {
+                let inc = if i == 0 && n == 0 {
+                    dc_inc
+                } else {
+                    sig_off + usize::from(get(pat, usize::from(r) & 15)?)
+                };
+                enc.decision(ctx_at(&mut ctx.sig_coeff_flag, inc)?, flag);
+                infer_dc &= !flag;
             }
+            // No branch on `flag`: the next coefficient overwrites the entry of a zero.
+            put(&mut abs, count & 15, c.unsigned_abs())?;
+            signs = (signs << u32::from(flag)) | u32::from(c < 0);
+            count += usize::from(flag);
         }
-        if sig == 0 {
+        if count == 0 {
             continue;
         }
 
         // greater1 and greater2 flags.
         let ctx_set = g1_ctx_set(i, chroma, g1_carry);
         let mut g1_ctx = 1u32;
-        let mut base = [1u8; 16];
-        let mut last_g1: Option<usize> = None;
-        let mut m = sig;
-        let mut num_g1 = 0;
-        while m != 0 && num_g1 < 8 {
-            let n = 15 - m.leading_zeros() as usize;
-            m &= !(1u16 << n);
-            let flag = get(&sub, n)?.unsigned_abs() > 1;
+        // The first coefficient with greater1 set: its index in `abs` and its magnitude.
+        let mut first_g1: Option<(usize, u32)> = None;
+        for (k, &a) in abs.iter().take(count.min(8)).enumerate() {
+            let flag = a > 1;
             let inc = g1_inc(ctx_set, g1_ctx, chroma);
             enc.decision(ctx_at(&mut ctx.greater1, inc)?, flag);
-            num_g1 += 1;
             if flag {
-                put(&mut base, n, 2)?;
-                last_g1 = last_g1.or(Some(n));
+                first_g1 = first_g1.or(Some((k, a)));
             }
             g1_ctx = g1_next(g1_ctx, flag);
         }
         g1_carry = g1_ctx;
-        if let Some(n) = last_g1 {
-            let flag = get(&sub, n)?.unsigned_abs() > 2;
-            enc.decision(ctx_at(&mut ctx.greater2, g2_inc(ctx_set, chroma))?, flag);
-            if flag {
-                put(&mut base, n, 3)?;
-            }
+        if let Some((_, a)) = first_g1 {
+            let inc = g2_inc(ctx_set, chroma);
+            enc.decision(ctx_at(&mut ctx.greater2, inc)?, a > 2);
         }
 
-        // Signs, first position in descending order in the most significant bit.
-        let mut signs = 0u32;
-        let mut m = sig;
-        while m != 0 {
-            let n = 15 - m.leading_zeros() as usize;
-            m &= !(1u16 << n);
-            signs = (signs << 1) | u32::from(get(&sub, n)? < 0);
-        }
-        enc.bypass_bits(signs, sig.count_ones());
+        enc.bypass_bits(signs, count as u32);
 
-        // coeff_abs_level_remaining.
-        let (mut num_sig, mut rice) = (0, 0);
-        let mut m = sig;
-        while m != 0 {
-            let n = 15 - m.leading_zeros() as usize;
-            m &= !(1u16 << n);
-            let thr = if num_sig < 8 {
-                if last_g1 == Some(n) { 3 } else { 2 }
-            } else {
+        // coeff_abs_level_remaining: what is left of a magnitude at or above the largest value
+        // that the flags can give it.
+        let g1_at = first_g1.map_or(16, |(k, _)| k);
+        let mut rice = 0;
+        for (k, &a) in abs.iter().take(count).enumerate() {
+            let thr = if k >= 8 {
                 1
+            } else if k == g1_at {
+                3
+            } else {
+                2
             };
-            let b = get(&base, n)?;
-            if b == thr {
-                let abs = get(&sub, n)?.unsigned_abs();
-                write_remaining(enc, rice, abs - u32::from(b));
-                rice = rice_next(rice, i64::from(abs));
+            if a >= thr {
+                write_remaining(enc, rice, a - thr);
+                rice = rice_next(rice, i64::from(a));
             }
-            num_sig += 1;
         }
     }
     Ok(())

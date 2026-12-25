@@ -15,7 +15,7 @@
 //! 1/256 rounding).
 
 use super::cabac::Bins;
-use crate::cabac::{Ctx, RANGE_TAB_LPS};
+use crate::cabac::{Ctx, RANGE_TAB_LPS, build_next};
 
 /// The cost of a bypass bin, 1 bit.
 pub(crate) const BYPASS_COST: u32 = 256;
@@ -80,6 +80,24 @@ pub(crate) fn bin_cost(ctx: Ctx, bin: bool) -> u32 {
     COST.get(i).map_or(0, |&c| u32::from(c))
 }
 
+/// Index `ctx.s << 1 | bin`; the value is the cost of `bin` in the low 16 bits and the packed
+/// state after it above them: [`bin_cost`] and [`Ctx::update`] in one load.
+#[allow(clippy::indexing_slicing)] // evaluated at compile time
+const fn build_step() -> [u32; 256] {
+    let ((mps, lps), cost) = (build_next(), build());
+    let mut t = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (s, bin) = (i >> 1, i & 1);
+        let next = if bin == s & 1 { mps[s] } else { lps[s] };
+        t[i] = cost[s ^ bin] as u32 | ((next as u32) << 16);
+        i += 1;
+    }
+    t
+}
+
+static STEP: [u32; 256] = build_step();
+
 /// A bin sink that adds up the cost of its bins and updates the contexts as the arithmetic
 /// encoder does.
 #[derive(Debug, Default)]
@@ -90,8 +108,12 @@ pub(crate) struct Cost {
 
 impl Bins for Cost {
     fn decision(&mut self, ctx: &mut Ctx, bin: bool) {
-        self.q8 = self.q8.saturating_add(u64::from(bin_cost(*ctx, bin)));
-        ctx.update(bin);
+        // A u8 index into 256 entries: no bounds check.
+        let i = usize::from((ctx.s << 1) | u8::from(bin));
+        let step = STEP.get(i).copied().unwrap_or_default();
+        // At most 2^16 per bin: a u64 cannot wrap.
+        self.q8 = self.q8.wrapping_add(u64::from(step & 0xffff));
+        ctx.s = (step >> 16) as u8;
     }
 
     fn bypass(&mut self, _bin: bool) {
@@ -133,6 +155,21 @@ mod tests {
         // An LPS always costs more than an MPS (p_lps is below one half).
         for s in 0..64usize {
             assert!(COST[2 * s] < COST[2 * s + 1], "state {s}");
+        }
+    }
+
+    #[test]
+    fn a_step_is_the_cost_and_the_update() {
+        // Every packed state that fits the step index.
+        for s in 0..128u8 {
+            for bin in [false, true] {
+                let (mut ctx, mut want) = (Ctx { s }, Ctx { s });
+                let mut cost = Cost::default();
+                cost.decision(&mut ctx, bin);
+                want.update(bin);
+                assert_eq!(cost.q8, u64::from(bin_cost(Ctx { s }, bin)), "{s} {bin}");
+                assert_eq!(ctx, want, "{s} {bin}");
+            }
         }
     }
 
