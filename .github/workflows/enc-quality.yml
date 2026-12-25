@@ -18,9 +18,14 @@ jobs:
   # sweep, 8 and 10 bit, with x265 beside it (docs/encoder.md section 10,
   # tests/parity/enc-quality.sh). It fails when p5 at the default quality is below 80 at 8 or 10 bit,
   # when a photograph is missing or has a wrong sha256, or when an encode, a decode or a score fails.
-  enc-quality:
+  # `score` splits the photographs over its parts; `enc-quality` gates all their results together.
+  score:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
@@ -48,13 +53,37 @@ jobs:
           file: .github/ci/Dockerfile
           target: enc-quality-report
           build-contexts: enc-corpus=${{ runner.temp }}/enc-corpus
+          build-args: ENC_PART=${{ strategy.job-index }}/${{ strategy.job-total }}
           push: false
           outputs: type=local,dest=enc-quality-out
           cache-from: |
             type=gha,scope=hevc-rs-enc-quality
             type=gha,scope=hevc-rs-enc-oracle
-          # As in ci.yml `test`: only dispatch runs export.
-          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
+          # As in ci.yml `test`: only dispatch runs export, and one part (an export replaces the scope).
+          cache-to: ${{ !inputs.ref && strategy.job-index == 0 && 'type=gha,mode=max,scope=hevc-rs-enc-quality' || '' }}
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: enc-quality-part-${{ strategy.job-index }}
+          path: enc-quality-out
+          if-no-files-found: ignore
+      - run: exit "$(cat enc-quality-out/status)"
+
+  # Summary and gate over the results of every part; a missing result fails.
+  enc-quality:
+    needs: score
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: enc-quality-part-*, path: '${{ runner.temp }}/parts' }
+      - run: |
+          mkdir enc-quality-out
+          find "$RUNNER_TEMP/parts" -name results.txt -exec cat {} + > enc-quality-out/results.txt
+          sh tests/parity/enc-quality.sh report tests/parity/enc-corpus.txt enc-quality-out
       - if: always()
         run: '[ ! -f enc-quality-out/summary.md ] || cat enc-quality-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
@@ -63,4 +92,3 @@ jobs:
           name: enc-quality
           path: enc-quality-out
           if-no-files-found: ignore
-      - run: exit "$(cat enc-quality-out/status)"

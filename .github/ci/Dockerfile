@@ -198,9 +198,11 @@ RUN --mount=type=cache,id=hevc-rs-target-parity,sharing=locked,target=/src/targe
     && cp target/release/examples/oracle /usr/local/bin/hevc-oracle \
     && cp target/release/examples/heic /usr/local/bin/hevc-heic
 ARG PARITY_DECODE=1
+# <i>/<n>: one part of the gates (run.sh full; ci.yml runs them side by side). Empty: all.
+ARG PARITY_PART=
 RUN --mount=type=bind,from=corpus,source=data/x,target=/data/x \
     --mount=type=bind,from=corpus,source=heic/x,target=/heic/x \
-    mkdir -p /report && { PARITY_DECODE=$PARITY_DECODE sh tests/parity/run.sh full /report; echo $? > /report/status; }
+    mkdir -p /report && { PARITY_DECODE=$PARITY_DECODE sh tests/parity/run.sh full /report $PARITY_PART; echo $? > /report/status; }
 
 FROM scratch AS parity-report
 COPY --from=parity /report /
@@ -247,8 +249,10 @@ RUN --mount=type=cache,id=hevc-rs-target-enc,sharing=locked,target=/src/target \
     find src examples tests -name '*.rs' -exec touch {} + \
     && cargo build --locked --release --features fuzzing --example encx \
     && cp target/release/examples/encx /usr/local/bin/hevc-encx
+# <i>/<n>: one part of the photographs (enc-quality.yml runs them side by side). Empty: all.
+ARG ENC_PART=
 RUN --network=none --mount=type=bind,from=enc-corpus,target=/photos \
-    mkdir -p /report && { sh tests/parity/enc-quality.sh run tests/parity/enc-corpus.txt /photos /report; echo $? > /report/status; } \
+    mkdir -p /report && { sh tests/parity/enc-quality.sh run tests/parity/enc-corpus.txt /photos /report $ENC_PART; echo $? > /report/status; } \
     && rm -rf /work
 
 FROM scratch AS enc-quality-report

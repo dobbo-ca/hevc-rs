@@ -125,10 +125,16 @@ jobs:
   # libde265 (dec265), ffmpeg and examples/oracle.rs decode the same inputs, and libheif and examples/heic.rs the HEIC
   # corpus; the output must be equal (tests/parity/run.sh). The stage never fails on a diff: the
   # report is the build output, and the last step fails on its status file.
+  # Six parts side by side (run.sh full <job-index>/<job-total>): the streams split over the first
+  # five, the HEIC gates in the last. Each part gates its own inputs, so one red part fails the job.
   parity:
     needs: corpus
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
@@ -151,18 +157,20 @@ jobs:
           file: .github/ci/Dockerfile
           target: parity-report
           build-contexts: corpus=${{ runner.temp }}/parity-corpus
+          build-args: PARITY_PART=${{ strategy.job-index }}/${{ strategy.job-total }}
           push: false
           outputs: type=local,dest=parity-out
           cache-from: |
             type=gha,scope=hevc-rs-parity
             type=gha,scope=hevc-rs-enc-oracle
-          cache-to: ${{ !inputs.ref && 'type=gha,mode=max,scope=hevc-rs-parity' || '' }}
+          # An export replaces the scope: one part writes it.
+          cache-to: ${{ !inputs.ref && strategy.job-index == 0 && 'type=gha,mode=max,scope=hevc-rs-parity' || '' }}
       - if: always()
         run: '[ ! -f parity-out/summary.md ] || cat parity-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: parity
+          name: parity-${{ strategy.job-index }}
           path: parity-out
           if-no-files-found: ignore
       - run: exit "$(cat parity-out/status)"

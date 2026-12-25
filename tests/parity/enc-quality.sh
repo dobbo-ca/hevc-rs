@@ -4,7 +4,7 @@
 # (3 tries for a failed download or a wrong sha256, then fail).
 # enc-quality.sh check <list> <dir>: every line has a CC0-1.0 or public-domain licence and a source
 # page, and every file is there and matches its sha256; fails otherwise.
-# enc-quality.sh run <list> <dir> <report-dir>: `check`, then the central 512x512 of every photograph,
+# enc-quality.sh run <list> <dir> <report-dir> [<i>/<n>]: `check`, then the central 512x512 of every photograph,
 # as BT.709 limited range 4:2:0 at 8 and at 10 bit, is encoded by hevc-encx at each quality of SWEEP
 # and at the default, and by x265 (libx265 of ffmpeg, preset medium, all intra) at each CRF of CRFS;
 # ffmpeg decodes each stream to 16-bit RGB and ssimulacra2 scores it against the RGB source. `source`
@@ -12,6 +12,9 @@
 # (<encoder> <bit depth> <quality or CRF> <photograph> <bytes> <score>). Fails when a conversion, an
 # encode, a decode or a score fails, or when p5 of ours at the default quality is below 80 at 8 or at
 # 10 bit. p5 is the nearest rank: the ceil(n / 20)-th lowest.
+# With <i>/<n> (CI), only every nth photograph, from the ith, and only results.txt is written.
+# enc-quality.sh report <list> <report-dir>: summary.md and the gate from <report-dir>/results.txt, the
+# results.txt of every part, concatenated; fails when a result of a photograph of <list> is missing.
 # CI only (.github/ci/Dockerfile, enc-quality).
 set -eu
 export LC_ALL=C
@@ -52,10 +55,21 @@ if [ "${1:-}" = job ]; then
   exit 0
 fi
 
-usage() { echo "usage: enc-quality.sh fetch|check <list> <dir> | run <list> <dir> <report-dir>" >&2; exit 2; }
+usage() { echo "usage: enc-quality.sh fetch|check <list> <dir> | run <list> <dir> <report-dir> [<i>/<n>] | report <list> <report-dir>" >&2; exit 2; }
 [ $# -ge 3 ] || usage
 mode=$1 list=$2 dir=$3
 lines() { grep -v -e '^#' -e '^ *$' "$list"; }
+# job_lines: the job lines of every photograph named on stdin (the lines of the list).
+job_lines() {
+  while read -r _ _ _ name _; do
+    n=$(basename "$name" .png)
+    for bd in 8 10; do
+      echo "source $bd - $n"
+      for q in $SWEEP default; do echo "ours $bd $q $n"; done
+      for q in $CRFS; do echo "x265 $bd $q $n"; done
+    done
+  done
+}
 case $mode in
   fetch)
     lines | while read -r _ sum url name _; do
@@ -71,36 +85,46 @@ case $mode in
     done
     exit 0 ;;
   check | run) ;;
+  report) ;;
   *) usage ;;
 esac
-lines | while read -r kind sum _ name lic page; do
-  case "$kind $lic $page" in
-    "sha256 CC0-1.0 https://"* | "sha256 public-domain https://"*) ;;
-    *) echo "$name: not sha256 with a CC0-1.0 or public-domain licence and its page" >&2; exit 1 ;;
-  esac
-  echo "$sum  $dir/$name" | sha256sum -c --quiet - || { echo "$name: missing or wrong sha256" >&2; exit 1; }
-done
-count=$(lines | wc -l)
-echo "photographs: $count checked in $dir"
-[ "$mode" = run ] || exit 0
+if [ "$mode" != report ]; then
+  lines | while read -r kind sum _ name lic page; do
+    case "$kind $lic $page" in
+      "sha256 CC0-1.0 https://"* | "sha256 public-domain https://"*) ;;
+      *) echo "$name: not sha256 with a CC0-1.0 or public-domain licence and its page" >&2; exit 1 ;;
+    esac
+    echo "$sum  $dir/$name" | sha256sum -c --quiet - || { echo "$name: missing or wrong sha256" >&2; exit 1; }
+  done
+  count=$(lines | wc -l)
+  echo "photographs: $count checked in $dir"
+  [ "$mode" = run ] || exit 0
 
-[ $# -eq 4 ] || usage
-REP=$4
-rm -rf $W; mkdir -p $W "$REP"
-t0=$(date +%s)
-lines | while read -r _ _ _ name _; do
-  n=$(basename "$name" .png) d=${name#enc/}
-  echo "prep ${d%%/*} $dir/$name $n" >> $W/prep
-  for bd in 8 10; do
-    echo "source $bd - $n"
-    for q in $SWEEP default; do echo "ours $bd $q $n"; done
-    for q in $CRFS; do echo "x265 $bd $q $n"; done
-  done >> $W/jobs
-done
-for j in prep jobs; do xargs -P "$(nproc)" -L 1 sh "$0" job < $W/$j || true; done >"$REP/results.txt"
+  [ $# -ge 4 ] || usage
+  REP=$4 part=${5:-0/1}
+  rm -rf $W; mkdir -p $W "$REP"
+  lines | awk -v i="${part%/*}" -v n="${part#*/}" '(NR - 1) % n == i' > $W/list
+  while read -r _ _ _ name _; do
+    n=$(basename "$name" .png) d=${name#enc/}
+    echo "prep ${d%%/*} $dir/$name $n" >> $W/prep
+  done < $W/list
+  job_lines < $W/list > $W/jobs
+  for j in prep jobs; do xargs -P "$(nproc)" -L 1 sh "$0" job < $W/$j || true; done >"$REP/results.txt"
+  if [ -n "${5:-}" ]; then
+    grep '^FAIL' "$REP/results.txt" && exit 1
+    [ "$(wc -l < "$REP/results.txt")" -eq "$(wc -l < $W/jobs)" ]
+    exit
+  fi
+else
+  # On the runner, where /work is not writable.
+  REP=$dir count=$(lines | wc -l) W=$(mktemp -d)
+  lines | job_lines > $W/jobs
+fi
 grep '^FAIL' "$REP/results.txt" > $W/failed || true
 grep -v '^FAIL' "$REP/results.txt" > $W/ok || true
-[ "$(wc -l < $W/ok)" -eq "$(wc -l < $W/jobs)" ] \
+# One result for every job of every photograph of the list, and no other.
+sort $W/jobs > $W/want
+awk '{ print $1, $2, $3, $4 }' $W/ok | sort | cmp -s - $W/want \
   || echo "FAIL $(wc -l < $W/ok) results, want $(wc -l < $W/jobs)" >> $W/failed
 
 # Per encoder, bit depth and setting: photographs, all bytes, mean, p5, min.
@@ -139,7 +163,7 @@ END { flush() }' > $W/ratio
   echo "## Encoder quality, intra (gate: p5 >= 80 at the default quality)"; echo
   echo "$count photographs, the central ${N}x$N of each, 4:2:0, every one at 8 and at 10 bit. SSIMULACRA2 of the ffmpeg decode"
   echo "against the RGB source; bytes: all photographs. \`not coded\`: the 4:2:0 picture itself. Last column: median over"
-  echo "the photographs whose score lies within those of the x265 sweep (their number). $(($(date +%s) - t0)) s."
+  echo "the photographs whose score lies within those of the x265 sweep (their number)."
   if [ -s $W/failed ]; then echo; echo "$(wc -l < $W/failed) failures:"; echo; head -n 20 $W/failed | sed 's/^/- /'; fi
   echo; echo "Lowest swept quality with p5 >= 80:"; echo
   awk '$1 == "ours" && $3 != "default" { if (!($2 in q)) q[$2] = "none"; if ($7 + 0 >= 80 && (q[$2] == "none" || $3 + 0 < q[$2])) q[$2] = $3 + 0 }

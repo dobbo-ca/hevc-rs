@@ -42,8 +42,11 @@ jobs:
           lookup-only: true
       - if: steps.restore.outputs.cache-hit != 'true'
         run: |
+          # Side by side: they use different hosts.
+          sh tests/parity/heic-fetch.sh tests/parity/heic-corpus.toml "$RUNNER_TEMP/fetch/heic" &
+          heic=$!
           sh tests/parity/fetch.sh tests/parity/corpus.toml "$RUNNER_TEMP/fetch/data"
-          sh tests/parity/heic-fetch.sh tests/parity/heic-corpus.toml "$RUNNER_TEMP/fetch/heic"
+          wait "$heic"
           mkdir -p "$RUNNER_TEMP/parity-corpus/data" "$RUNNER_TEMP/parity-corpus/heic"
           mv "$RUNNER_TEMP/fetch/data/x" "$RUNNER_TEMP/parity-corpus/data/x"
           mv "$RUNNER_TEMP/fetch/heic/x" "$RUNNER_TEMP/parity-corpus/heic/x"
