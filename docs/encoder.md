@@ -619,6 +619,12 @@ and by browsers. These hold from task E4 and are tested in this crate:
   a mask of the non-zero sub-blocks built in the range check, gathers each coded sub-block
   once (rows of 4, then a const 4x4 scan table) and skips empty ones without a gather. Bins
   and rate are those of the old walk; a unit test compares the two on every size and scan.
+- **Rate estimate (measured 2026-12-25).** `residual_coding::<Cost>` had the largest self cost in
+  the profile. The cost sink now takes the cost and the next context state of a bin in one table
+  load, and the walk of a sub-block gathers its magnitudes and signs while it codes the
+  significance flags. Bits and bytes are those of the old code. A/B against main a168444 (run
+  51827484808), time ratio new/old, row `all`, `Default`, at 1 / 4 threads: x86_64 0.876 / 0.844
+  (EPYC 9V45 / Xeon 6975P-C), arm64 0.943 / 0.945 (Neoverse-V3 / Neoverse-N2).
 - **Merge rule for the hot path.** A change to an encoder or decoder hot path carries an A/B run
   (x86_64 and arm64, 1 and 4 threads) in its PR. A speed change with bit-identical output merges
   only with a gain above 1% on x86_64. A change of the output bytes also passes the quality job.
