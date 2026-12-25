@@ -436,9 +436,9 @@ EOT
       [ -f "$o/ff.yuv" ] && { cmp -s "$y" "$o/ff.yuv" && ff=equal || ff=differs; }
       # ffmpeg may drop pictures (C.5.2.2 allows NoOutputOfPriorPicsFlag = 1 at a size change):
       # every picture it does write must equal the matching hevc-rs picture.
-      if [ $ff = differs ] && part=$(subseq "$y" "$o/rs1/$s.info" "$o/ff.yuv"); then
+      if [ $ff = differs ] && matched=$(subseq "$y" "$o/rs1/$s.info" "$o/ff.yuv"); then
         ff=equal
-        echo "$s: ffmpeg wrote $part of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
+        echo "$s: ffmpeg wrote $matched of the hevc-rs pictures, each equal (it drops pictures at a size change)" >> $W/ffsubset
       fi
       pics=$(wc -l < "$o/rs1/$s.info"); ok=$(grep -cw ok "$o/rs1/$s.info"); none=$(grep -cw none "$o/rs1/$s.info")
       hb=$((pics - ok - none))
