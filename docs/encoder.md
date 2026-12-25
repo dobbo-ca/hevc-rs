@@ -434,8 +434,9 @@ and by browsers. These hold from task E4 and are tested in this crate:
   64x64 and 202x118, 17 pictures each (IDR pictures forced so that mini-GOPs of 4, 2, 3 and 1
   pictures occur).
   `tests/parity/enc-oracle.sh` decodes each with dec265 and ffmpeg (raw yuv420p or yuv420p10le,
-  conformance window) and compares the output byte for byte. Fewer than 150 streams fails
-  the job. From E11, stress streams: MVs at and past the picture edges
+  conformance window) and compares the output byte for byte. The job runs in four parts
+  (`encx oracle <dir> <i>/<n>`); `enc-oracle-total` fails unless each of the 150 streams ran
+  exactly once. From E11, stress streams: MVs at and past the picture edges
   (inside the clip margin), TMVP from both lists, every deblocking bS case, long GOPs for drift.
 - **Container checks** (in tests): NAL types only in {0, 1, 20} plus 32, 33, 34 in `hvcC` and 39
   in samples; `hvcC` parsed back by `probe_hvcc` with its profile bytes equal to the SPS; no

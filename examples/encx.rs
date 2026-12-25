@@ -1,8 +1,9 @@
-//! `encx oracle <out-dir>` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
+//! `encx oracle <out-dir> [<i>/<n>]` writes `<pattern>-<speed>-<w>x<h>.265` (Annex B) and the same name
 //! with `.yuv` (the encoder's pictures, 8-bit yuv420p planes Y, Cb, Cr, cropped) for every
 //! synthetic input at every speed, and `<pattern>-<speed>-10b-<w>x<h>` for the same inputs at 10
 //! bit (`.yuv` in yuv420p10le); and at the two small sizes `<pattern>-inter-<speed>-...`, streams
-//! of 17 pictures with P and B pictures. `encx bench [--threads N] [--pictures N] [--speed S]
+//! of 17 pictures with P and B pictures. With `<i>/<n>` (i < n) it writes only every n-th of these
+//! streams, counted from the i-th (from 0): the n parts are disjoint and together all. `encx bench [--threads N] [--pictures N] [--speed S]
 //! [--yuv F] [--qp Q] [--depth D]` encodes N (default 8) synthetic 1920x1080 pictures at speed S
 //! (`slow`, `default` or `fast`; default `default`) and QP Q (0 to 51; default 19) and prints
 //! `<seconds per picture> <bytes>`. With `--yuv F` the pictures are the 8-bit 4:2:0 1920x1080
@@ -151,17 +152,25 @@ fn annex_b(hvcc: &[u8], samples: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-fn oracle(dir: &str) {
+fn oracle(dir: &str, (i, n): (usize, usize)) {
+    // True for the streams of part i of n; called once per stream.
+    let mut next = 0;
+    let mut mine = || {
+        next += 1;
+        (next - 1) % n == i
+    };
     let sizes = [8u8, 10].into_iter().flat_map(|d| SIZES.map(|s| (d, s)));
     for (depth, (w, h)) in sizes {
         let cases = PATTERNS.into_iter().flat_map(|p| SPEEDS.map(|s| (p, s)));
         for (p, (speed, name)) in cases {
             let tag = if depth == 8 { "" } else { "10b-" };
             let file = format!("{name}-{tag}{w}x{h}");
-            let pics: Vec<_> = (0..3).map(|k| deep(picture(p, w, h, k), depth)).collect();
-            let enc = encoder(w, h, depth, None, speed, None, true).unwrap();
-            stream(format!("{dir}/{p}-{file}"), enc, &pics, (w, h), depth);
-            if w < 1920 {
+            if mine() {
+                let pics: Vec<_> = (0..3).map(|k| deep(picture(p, w, h, k), depth)).collect();
+                let enc = encoder(w, h, depth, None, speed, None, true).unwrap();
+                stream(format!("{dir}/{p}-{file}"), enc, &pics, (w, h), depth);
+            }
+            if w < 1920 && mine() {
                 let pics: Vec<_> = (0..INTER_PICTURES)
                     .map(|n| deep(quarters(p, w, h, n), depth))
                     .collect();
@@ -348,7 +357,7 @@ fn main() {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("oracle") => match args.next() {
-            Some(dir) => oracle(&dir),
+            Some(dir) => oracle(&dir, args.next().map_or((0, 1), |s| part(&s))),
             None => usage(),
         },
         Some("bench") => bench(args),
@@ -358,9 +367,17 @@ fn main() {
     }
 }
 
+/// `<i>/<n>` with i < n.
+fn part(s: &str) -> (usize, usize) {
+    s.split_once('/')
+        .and_then(|(i, n)| Some((i.parse().ok()?, n.parse().ok()?)))
+        .filter(|&(i, n)| i < n)
+        .unwrap_or_else(|| usage())
+}
+
 fn usage() -> ! {
     eprintln!(
-        "usage: encx oracle <out-dir> | encx bench [--threads N] [--pictures N] \
+        "usage: encx oracle <out-dir> [<i>/<n>] | encx bench [--threads N] [--pictures N] \
          [--speed slow|default|fast] [--yuv <file>] [--qp 0-51] [--depth 8|10] | encx rd \
          [--threads N] [--speed slow|default|fast] [--yuv <file>] [--qp 0-51] [--depth 8|10] | \
          encx encode <w> <h> <8|10> <quality|default> <in.yuv> <out.265>"
