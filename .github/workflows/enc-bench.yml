@@ -25,6 +25,13 @@ on:
       - 'tests/parity/enc-photos.*'
       - '.github/ci/Dockerfile'
       - '.github/workflows/enc-bench.yml'
+  # /ci (pr.yml).
+  workflow_call:
+    inputs:
+      ref:
+        description: PR head to test (set by pr.yml)
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       base:
@@ -44,7 +51,7 @@ permissions:
   contents: read
 # A new run waits for the one before it; it never cancels it (a measurement).
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: enc-bench-${{ inputs.ref || github.ref }}
   cancel-in-progress: false
 jobs:
   # Not a required check, no gate. examples/encx.rs encodes synthetic 1080p pictures and the
@@ -67,7 +74,7 @@ jobs:
           echo "CPU: $model, $(nproc) CPUs" | tee -a "$GITHUB_STEP_SUMMARY"
           echo >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { lfs: false }
+        with: { lfs: false, ref: '${{ inputs.ref }}', persist-credentials: false }
       # A/B mode: the base source in base/, which the enc-bench stage builds as hevc-encx-base.
       - if: inputs.base != ''
         env: { BASE: "${{ inputs.base }}" }
@@ -92,7 +99,7 @@ jobs:
             BENCH_SPEED=${{ inputs.speed || 'default' }}
             BENCH_DEPTH=${{ inputs.depth || '8' }}
           cache-from: type=gha,scope=hevc-rs-enc-bench${{ matrix.scope }}
-          cache-to: type=gha,mode=max,scope=hevc-rs-enc-bench${{ matrix.scope }}
+          cache-to: ${{ !inputs.ref && format('type=gha,mode=max,scope=hevc-rs-enc-bench{0}', matrix.scope) || '' }}
       - if: always()
         run: '[ ! -f enc-bench-out/summary.md ] || cat enc-bench-out/summary.md >> "$GITHUB_STEP_SUMMARY"'
       - if: always()

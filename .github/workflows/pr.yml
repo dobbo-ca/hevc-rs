@@ -1,0 +1,74 @@
+# PR CI starts from a "/ci" comment and reports the "ci" status on the PR head.
+# A fork PR needs "/ci <head sha>". Docs-only changes build nothing (no build or test reads
+# markdown). The comment runs this file from main.
+name: pr
+on:
+  issue_comment:
+    types: [created]
+permissions: {}
+jobs:
+  gate:
+    uses: dobbo-ca/.github/.github/workflows/ci-gate.yml@a05e89a2ba6dda24138ce3af9692f7dc206a7e3c
+    permissions: { contents: read, pull-requests: read, statuses: write }
+    with:
+      runner: ubuntu-latest
+      # The encoder jobs run only for changes that can move their results.
+      filters: >-
+        {"enc_bench": "^(src/|examples/encx\\.rs$|Cargo\\.(toml|lock)$|rust-toolchain\\.toml$|tests/parity/(bench\\.sh$|enc-photos\\.)|\\.github/(ci/Dockerfile|workflows/enc-bench\\.yml)$)",
+        "enc_quality": "^(src/enc/|tests/parity/(enc-quality\\.sh|enc-corpus\\.txt)$|\\.github/workflows/enc-quality\\.yml$)"}
+
+  checks:
+    needs: gate
+    if: needs.gate.outputs.code == 'true'
+    concurrency:
+      group: ci-checks-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions: { contents: read }
+    uses: ./.github/workflows/ci.yml
+    with:
+      ref: ${{ needs.gate.outputs.sha }}
+
+  enc-bench:
+    needs: gate
+    if: needs.gate.outputs.sha != '' && fromJSON(needs.gate.outputs.hit).enc_bench == 'true'
+    concurrency:
+      group: ci-enc-bench-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions: { contents: read }
+    uses: ./.github/workflows/enc-bench.yml
+    with:
+      ref: ${{ needs.gate.outputs.sha }}
+
+  enc-quality:
+    needs: gate
+    if: needs.gate.outputs.sha != '' && fromJSON(needs.gate.outputs.hit).enc_quality == 'true'
+    concurrency:
+      group: ci-enc-quality-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions: { contents: read }
+    uses: ./.github/workflows/enc-quality.yml
+    with:
+      ref: ${{ needs.gate.outputs.sha }}
+
+  semgrep:
+    needs: gate
+    if: needs.gate.outputs.sha != ''
+    concurrency:
+      group: ci-semgrep-${{ github.event.issue.number }}
+      cancel-in-progress: true
+    permissions: { contents: read }
+    uses: dobbo-ca/.github/.github/workflows/semgrep.yml@a05e89a2ba6dda24138ce3af9692f7dc206a7e3c
+    with:
+      runner: ubuntu-latest
+      ref: ${{ needs.gate.outputs.sha }}
+      base: ${{ needs.gate.outputs.base }}
+
+  report:
+    needs: [gate, checks, enc-bench, enc-quality, semgrep]
+    if: ${{ !cancelled() && needs.gate.outputs.sha != '' }}
+    permissions: { statuses: write }
+    uses: dobbo-ca/.github/.github/workflows/ci-report.yml@a05e89a2ba6dda24138ce3af9692f7dc206a7e3c
+    with:
+      runner: ubuntu-latest
+      sha: ${{ needs.gate.outputs.sha }}
+      results: ${{ toJSON(needs) }}
