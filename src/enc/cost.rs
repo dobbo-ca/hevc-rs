@@ -82,16 +82,28 @@ pub(crate) fn bin_cost(ctx: Ctx, bin: bool) -> u32 {
 
 /// Index `ctx.s << 1 | bin`; the value is the cost of `bin` in the low 16 bits and the packed
 /// state after it above them: [`bin_cost`] and [`Ctx::update`] in one load.
-#[allow(clippy::indexing_slicing)] // evaluated at compile time
 const fn build_step() -> [u32; 256] {
+    const fn step(cost: u16, next: u8) -> u32 {
+        cost as u32 | ((next as u32) << 16)
+    }
     let ((mps, lps), cost) = (build_next(), build());
+    let (mut mps, mut lps): (&[u8], &[u8]) = (&mps, &lps);
+    let mut cost: &[u16] = &cost;
     let mut t = [0u32; 256];
-    let mut i = 0;
-    while i < 256 {
-        let (s, bin) = (i >> 1, i & 1);
-        let next = if bin == s & 1 { mps[s] } else { lps[s] };
-        t[i] = cost[s ^ bin] as u32 | ((next as u32) << 16);
-        i += 1;
+    let mut out: &mut [u32] = &mut t;
+    // Two packed states per turn (valMps 0, then 1 of one pStateIdx), which share the costs of
+    // an MPS (c0) and of an LPS (c1).
+    while let Some((o, rest)) = out.split_first_chunk_mut() {
+        let (Some((&[m0, m1], m)), Some((&[l0, l1], l))) =
+            (mps.split_first_chunk(), lps.split_first_chunk())
+        else {
+            break;
+        };
+        let Some((&[c0, c1], c)) = cost.split_first_chunk() else {
+            break;
+        };
+        *o = [step(c0, m0), step(c1, l0), step(c1, l1), step(c0, m1)];
+        (mps, lps, cost, out) = (m, l, c, rest);
     }
     t
 }
