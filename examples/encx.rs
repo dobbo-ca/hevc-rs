@@ -153,6 +153,13 @@ fn annex_b(hvcc: &[u8], samples: &[&[u8]]) -> Vec<u8> {
     out
 }
 
+/// `enc` at the QP of the default quality with the bitrate cap off: the decoder oracle wants the
+/// large levels of noise at that QP, which the cap would code away.
+fn fixed(mut enc: Encoder) -> Encoder {
+    set_qp(&mut enc, 19).unwrap();
+    enc
+}
+
 fn oracle(dir: &str, (i, n): (usize, usize)) {
     // True for the streams of part i of n; called once per stream.
     let mut next = 0;
@@ -168,14 +175,14 @@ fn oracle(dir: &str, (i, n): (usize, usize)) {
             let file = format!("{name}-{tag}{w}x{h}");
             if mine() {
                 let pics: Vec<_> = (0..3).map(|k| deep(picture(p, w, h, k), depth)).collect();
-                let enc = encoder(w, h, depth, None, speed, None, true).unwrap();
+                let enc = fixed(encoder(w, h, depth, None, speed, None, true).unwrap());
                 stream(format!("{dir}/{p}-{file}"), enc, &pics, (w, h), depth);
             }
             if w < 1920 && mine() {
                 let pics: Vec<_> = (0..INTER_PICTURES)
                     .map(|n| deep(quarters(p, w, h, n), depth))
                     .collect();
-                let enc = encoder(w, h, depth, None, speed, None, false).unwrap();
+                let enc = fixed(encoder(w, h, depth, None, speed, None, false).unwrap());
                 let base = format!("{dir}/{p}-inter-{file}");
                 stream(base, enc, &pics, (w, h), depth);
             }

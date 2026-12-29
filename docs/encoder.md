@@ -1,7 +1,8 @@
 # Encoder design and plan
 
 Status: E10 is in: intra pictures, and P and B pictures with skipped and intra CUs behind
-`EncodeOptions { intra_only: false, .. }` (the default is `true` until E14). This file is the design
+`EncodeOptions { intra_only: false, .. }` (the default is `true` until E14), and the bitrate cap of
+section 7 (E12). This file is the design
 note (sections 1 to 11) and the implementation plan (section 12) of an HEVC encoder in this crate;
 each plan task is one PR.
 
@@ -348,11 +349,6 @@ tables of FFmpeg (libavcodec/h265_profile_level.c) and x265 (source/encoder/leve
 2.1, at 60 fps 3; 1920x1080
 at 30 fps is 4, at 60 fps 4.1, at 120 fps 5; 2160x1080 at 30 fps is 5.
 
-**The bitrate cap is not implemented yet.** Until E12 the encoder never compares its bytes with the
-level, so a high-quality all-intra video track can exceed the limits of the level it signals
-(MaxBR, MaxCPB and the access-unit size), and `RateCap` is never returned. The rest of this section
-is the design of E12.
-
 The bitrate cap (E12) applies to every access unit, at the chosen level:
 
 - **CPB.** A leaky bucket (Annex C, VBR, largest initial removal delay): with `BitRate =
@@ -368,18 +364,37 @@ The bitrate cap (E12) applies to every access unit, at the chosen level:
 - **Bytes counted.** Whole access units (every NAL unit with its 4-byte length), which is
   conservative.
 - **Re-encode.** The check runs on the exact access-unit bytes after pass 2. If a picture breaks
-  either rule, pass 1, the filters and pass 2 run again at QP + 3, then + 6, up to QP 51. A
-  picture that still breaks a rule at QP 51 is `Error::RateCap`. A picture is never emitted
-  before it passes, and it is re-encoded before any later picture uses it as a reference.
+  either rule, pass 1, the filters and pass 2 run again at QP + 3, then + 6, and so on in steps
+  of 3 up to QP 51 (the last try). A picture that still breaks a rule at QP 51 is
+  `Error::RateCap`, and the push or flush that codes it changes nothing. A picture is never
+  emitted before it passes, and it is re-encoded before any later picture uses it as a reference.
+  Nothing reserves room in the CPB for later pictures. A unit of at most the bits that drain in
+  the gap before it always fits the CPB, so the CPB gives `RateCap` only for content whose QP 51
+  picture is larger than that (noise, or a high frame rate): the `MaxBR` of the level, which is
+  chosen from the size and the timing alone, cannot carry it.
+- **Quality under the cap.** The rules apply to single stills too: a detailed still can be coded
+  again at the default quality or above. The retry QPs are steps of 3 from the picture's own QP,
+  so two qualities end on different grids, and a higher quality can then give fewer bytes and more
+  error than a lower one.
+- **Frames that wait after `RateCap`.** Without `intra_only`, a `RateCap` of a call that codes a
+  mini-GOP leaves its frames waiting, and the same call fails the same way again. A `push` of
+  other content, or a `flush` (which codes the waiting frames as a shorter mini-GOP), can pass.
+  If the waiting frames break a rule by themselves, `flush` is `RateCap` too: no call drops
+  them, and only a new encoder goes on. The units that earlier calls queued are a valid stream.
 - **Pressure.** When the excess `E(n)` is above half of `CpbSize` after a picture (the decoder's
   CPB less than half full), the base QP of the next mini-GOP (the next picture with `intra_only`) rises by 1 (up to + 6); it falls
   back by 1 per mini-GOP (per picture with `intra_only`) while `E(n)` is below a quarter of `CpbSize`. This is the only rate
-  control: constant quality, with the cap as a ceiling.
+  control: constant quality, with the cap as a ceiling. A mini-GOP raises it once if any of its
+  pictures ends above half; an IDR picture outside a mini-GOP counts as one of its own. So a
+  stream that keeps both rules and never passes half of `CpbSize` has the bytes it would have
+  without the cap.
 - **Look-ahead.** `t(n)` needs the tag at decode position `n`, which is known once `n + 1`
   frames are pushed. The encoder holds at most one mini-GOP (4 frames), so every `t(n)` is known
   when its picture is checked.
 - **Levels from E4.** `choose_level`, `level_idc` and `LevelLimit` work from E4 (the size and
-  rate rules above); E12 adds the CPB and access-unit size checks and `RateCap`.
+  rate rules above); E12 added the CPB and access-unit size checks and `RateCap`.
+- **Fixed QP.** The test hook `hevc::fuzzing::set_qp` turns the cap off, so that measurements and
+  the decoder oracle code every picture at the QP they ask for.
 
 ## 8. Apple and container constraints (from the first output)
 
@@ -429,7 +444,7 @@ and by browsers. These hold from task E4 and are tested in this crate:
 - **Oracle job** (`enc-oracle`, `/ci` on pull requests, and dispatch): `examples/encx.rs` (feature
   `fuzzing`, through `encode_debug`) writes the Annex B stream and the encoder's own pictures of
   15 synthetic inputs (flat, gradient, noise, edges, mix at 64x64, 202x118 and 1920x1080; 3
-  pictures each, QP 19) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
+  pictures each, fixed at QP 19, so without the cap) at each of the three speeds, at 8 bit and expanded to 10 bit, 90 streams,
   and from E10 60 streams with P and B pictures: the five patterns, half still and half moving, at
   64x64 and 202x118, 17 pictures each (IDR pictures forced so that mini-GOPs of 4, 2, 3 and 1
   pictures occur).
@@ -442,9 +457,10 @@ and by browsers. These hold from task E4 and are tested in this crate:
   in samples; `hvcC` parsed back by `probe_hvcc` with its profile bytes equal to the SPS; no
   parameter set in any access unit; one IDR at each `force_idr`; every picture after an IDR in
   decode order has a POC above 0.
-- **Rate checks** (E12, in tests): an independent CPB and access-unit size run over the emitted
-  units, written separately from `rate.rs`, passes on every stream; a synthetic noise stream at
-  quality 100 must raise the QP or return `RateCap`, never break the cap.
+- **Rate checks** (in tests): an independent CPB and access-unit size run over the emitted
+  units (`tests/common/cap.rs`), written separately from `rate.rs`, passes on the streams of
+  `tests/encode.rs` (not on those at a fixed QP); a synthetic noise stream at quality 100 must
+  raise the QP or return `RateCap`, never break the cap.
 - **Limits and cancel.** Size limits before any allocation; the ledger peak against `max_alloc`
   at 1 thread (E4); cancel per CTU returns `Cancelled`.
 - **Fuzz.** The target `encode` encodes fuzz-derived images and options and decodes the result

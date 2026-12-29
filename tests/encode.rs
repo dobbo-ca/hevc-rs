@@ -19,6 +19,8 @@ use std::alloc::{GlobalAlloc, Layout as MemLayout, System};
 use std::cell::Cell;
 use std::sync::atomic::AtomicBool;
 
+#[path = "common/cap.rs"]
+mod cap;
 #[path = "common/synth.rs"]
 mod synth;
 
@@ -328,6 +330,15 @@ fn lim(edit: fn(&mut Limits)) -> Limits {
 
 type Out = Vec<(AccessUnit, Vec<Samples>)>;
 
+/// The stream `units` of pictures like `pic`, with the timescale of `timing`, keeps the cap of
+/// its level.
+fn keeps_cap<'a>(enc: &Encoder, units: impl IntoIterator<Item = &'a AccessUnit>, pic: &Pic) {
+    let size = ((pic.w + 7) & !7) * ((pic.h + 7) & !7);
+    let (level, ts) = (enc.level_idc(), timing().timescale);
+    let broken = cap::broken(units, level, pic.depth, size as u64, ts);
+    assert_eq!(broken, None, "{}x{} {} bit", pic.w, pic.h, pic.depth);
+}
+
 /// Encodes `pics` with the tags of `TAGS`, `first` as the SEI messages of the first frame.
 fn debug(enc: &mut Encoder, pics: &[Pic], first: &[Sei<'_>]) -> Out {
     let images: Vec<Image> = pics.iter().map(Pic::image).collect();
@@ -342,7 +353,9 @@ fn debug(enc: &mut Encoder, pics: &[Pic], first: &[Sei<'_>]) -> Out {
         });
     }
     let cancel = AtomicBool::new(false);
-    hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap()
+    let out = hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap();
+    keeps_cap(enc, out.iter().map(|(unit, _)| unit), &pics[0]);
+    out
 }
 
 /// The NAL units of an MP4 sample (4-byte lengths).
@@ -741,7 +754,8 @@ fn limits_checked_before_alloc() {
 
     // The same for an IDR picture and a whole mini-GOP: frames that wait, reference pictures and
     // units that are not pulled, without SEI messages and with many on every frame.
-    for messages in [0, 200] {
+    // 32 messages: 200 are over the access-unit size of level 1.
+    for messages in [0, 32] {
         let mut frames = Vec::new();
         for n in 0..5 {
             let pic = quarters("noise", 64, 64, 8, n);
@@ -931,14 +945,24 @@ fn stream_hash(depth: u8) -> u64 {
         let mut enc = with_speed(w as u32, h as u32, depth, speed);
         eat(enc.hvcc());
         let pics = [gradient(w, h, depth), noise(5, w, h, depth)];
-        for (pic, tag) in pics.into_iter().zip(TAGS) {
-            let input = Input::new(pic, tag);
-            input.push(&mut enc, &cancel).unwrap();
+        let mut units = Vec::new();
+        for (pic, tag) in pics.iter().zip(TAGS) {
+            let image = pic.image();
+            let frame = FrameIn {
+                image: &image,
+                tag,
+                force_idr: false,
+                sei: &[],
+                rpu: None,
+            };
+            enc.push(&frame, &cancel).unwrap();
             let unit = enc.pull().unwrap();
             eat(&unit.data);
             eat(&unit.tag.to_le_bytes());
             eat(&unit.decode_time.to_le_bytes());
+            units.push(unit);
         }
+        keeps_cap(&enc, &units, &pics[0]);
     }
     acc
 }
@@ -992,7 +1016,9 @@ fn debug_inter(enc: &mut Encoder, pics: &[Pic], forced: &[usize]) -> Out {
         });
     }
     let cancel = AtomicBool::new(false);
-    hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap()
+    let out = hevc::fuzzing::encode_debug(enc, &frames, &cancel).unwrap();
+    keeps_cap(enc, out.iter().map(|(unit, _)| unit), &pics[0]);
+    out
 }
 
 /// Both container forms of the stream `out` decode to the encoder's own pictures in presentation
@@ -1055,13 +1081,123 @@ fn round_trip_inter() {
             let pics: Vec<Pic> = (0..17).map(pic).collect();
             for speed in SPEEDS {
                 let what = format!("{w}x{h} {depth} bit {speed:?}");
-                let args = inter(w as u32, h as u32, depth, speed);
+                let mut args = inter(w as u32, h as u32, depth, speed);
+                // A level for 250 frames a second: its CPB holds the noise of this test.
+                args.timing.min_gap = Some(4);
                 let mut enc = args.build(&Limits::default()).unwrap();
                 let out = debug_inter(&mut enc, &pics, &FORCED);
                 assert_eq!(out.len(), 17, "{what}");
                 check_inter(&enc, &out, &what);
             }
         }
+    }
+}
+
+/// Issue 124: noise at quality 100 is above every limit of its level, so the encoder has to raise
+/// the QP; the stream still decodes to the encoder's own pictures. `debug_inter` checks the cap.
+#[test]
+fn noise_at_quality_100_keeps_the_cap() {
+    for (w, h, depth) in [(64, 64, 8), (202, 118, 10)] {
+        let pics: Vec<Pic> = (0..17).map(|n| noise(n, w, h, depth)).collect();
+        for intra_only in [true, false] {
+            let mut args = inter(w as u32, h as u32, depth, Speed::Fast);
+            (args.opts.quality, args.opts.intra_only) = (100, intra_only);
+            let mut enc = args.build(&Limits::default()).unwrap();
+            let out = debug_inter(&mut enc, &pics, &FORCED);
+            let (limits, opts) = (Limits::default(), Options::default());
+            let joined: Vec<u8> = out.iter().flat_map(|(u, _)| u.data.clone()).collect();
+            let cancel = AtomicBool::new(false);
+            let decoded = hevc::decode_hvcc(enc.hvcc(), &joined, &opts, &limits, &cancel);
+            let mut shown: Vec<_> = out.iter().collect();
+            shown.sort_by_key(|(unit, _)| unit.tag);
+            for (p, (unit, recon)) in decoded.unwrap().iter().zip(shown) {
+                let got: Vec<&Samples> = p.planes.iter().map(|pl| &pl.samples).collect();
+                let what = format!("{w}x{h} intra_only {intra_only} tag {}", unit.tag);
+                assert!(got == recon.iter().collect::<Vec<_>>(), "{what}");
+            }
+        }
+    }
+}
+
+/// The access-unit size is checked on the whole unit, SEI included: a unit that is too large at
+/// QP 51 is `RateCap`, and the push changes nothing.
+#[test]
+fn a_unit_over_the_cap_at_qp_51_is_rate_cap() {
+    let cancel = AtomicBool::new(false);
+    // Level 1, 64x64: 3072 bytes in the first unit, 43750 in the CPB.
+    let big = vec![1; 60_000];
+    for (intra_only, first, size) in [(true, 0, 4000), (false, 0, 4000), (false, 4, 60_000)] {
+        let args = |_| {
+            let mut a = inter(64, 64, 8, Speed::Fast);
+            a.opts.intra_only = intra_only;
+            a.build(&Limits::default()).unwrap()
+        };
+        let [mut enc, mut want] = [0, 1].map(args);
+        let frame = |n: u64| Input::new(noise(n, 64, 64, 8), 100 + 40 * n);
+        for enc in [&mut enc, &mut want] {
+            for n in 0..first {
+                frame(n).push(enc, &cancel).unwrap();
+                while enc.pull().is_some() {}
+            }
+        }
+        let image = noise(first, 64, 64, 8);
+        let sei = [sei_of(5, &big[..size])];
+        let over = FrameIn {
+            image: &image.image(),
+            tag: 100 + 40 * first,
+            force_idr: false,
+            sei: &sei,
+            rpu: None,
+        };
+        let what = format!("intra_only {intra_only} frame {first}");
+        assert_eq!(enc.push(&over, &cancel), Err(Error::RateCap), "{what}");
+        assert!(enc.pull().is_none(), "{what}");
+        for enc in [&mut enc, &mut want] {
+            frame(first).push(enc, &cancel).unwrap();
+            enc.flush(&cancel).unwrap();
+        }
+        loop {
+            let unit = enc.pull();
+            assert!(unit == want.pull(), "{what}");
+            if unit.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+/// The frames that wait stay after a `RateCap`: a `flush` codes them without the frame that was
+/// refused. One that breaks the cap by itself keeps `flush` and `push` at `RateCap`.
+#[test]
+fn waiting_frames_after_rate_cap() {
+    let cancel = AtomicBool::new(false);
+    // Level 1, 64x64: a unit 40 ticks after the one before it has at most 16588 bytes.
+    let big = vec![1; 20_000];
+    for (heavy, flushed) in [(4, Ok(())), (2, Err(Error::RateCap))] {
+        let mut enc = inter(64, 64, 8, Speed::Fast)
+            .build(&Limits::default())
+            .unwrap();
+        let mut push = |n: u64| {
+            let pic = noise(n, 64, 64, 8);
+            let sei = [sei_of(5, &big)];
+            let frame = FrameIn {
+                image: &pic.image(),
+                tag: 100 + 40 * n,
+                force_idr: false,
+                sei: if n == heavy { &sei } else { &[] },
+                rpu: None,
+            };
+            enc.push(&frame, &cancel)
+        };
+        for n in 0..4 {
+            assert_eq!(push(n), Ok(()), "heavy {heavy} frame {n}");
+        }
+        assert_eq!(push(4), Err(Error::RateCap), "heavy {heavy}");
+        assert_eq!(push(4), Err(Error::RateCap), "heavy {heavy}");
+        assert_eq!(enc.flush(&cancel), flushed, "heavy {heavy}");
+        // The IDR picture, then the three that waited if the flush coded them.
+        let units = std::iter::from_fn(|| enc.pull()).count();
+        assert_eq!(units, if heavy == 4 { 4 } else { 1 }, "heavy {heavy}");
     }
 }
 
@@ -1198,8 +1334,8 @@ fn inter_hash(depth: u8) -> u64 {
 
 /// The bytes of a stream with P and B pictures, on every architecture and SIMD tier, at 8 and at
 /// 10 bit.
-const INTER_HASH: u64 = 0xedf7_bc61_860e_0126;
-const INTER_HASH_10: u64 = 0x2991_d12c_2c5f_e201;
+const INTER_HASH: u64 = 0xaf19_a2e9_6bc5_0847;
+const INTER_HASH_10: u64 = 0x57a1_9505_3998_b61a;
 
 #[test]
 fn same_inter_bytes_on_every_architecture() {
