@@ -389,8 +389,9 @@ impl Encoder {
     /// Each access unit keeps the CPB and access-unit size limits of the level: a picture that
     /// breaks one is coded again at a higher QP, and one that breaks it at QP 51 is
     /// `Error::RateCap`. Without `intra_only` the frames that waited then still wait: a `flush`
-    /// codes them without this frame. If that is `RateCap` too, they cannot be dropped, and only
-    /// a new encoder goes on. The units that earlier calls queued stay valid.
+    /// codes them without this frame, and a `push` of other content can also pass. If the waiting
+    /// frames break a limit by themselves, no call drops them, and only a new encoder goes on.
+    /// The units that earlier calls queued stay valid.
     pub fn push(&mut self, frame: &FrameIn<'_>, cancel: &AtomicBool) -> Result<()> {
         self.push_with(frame, cancel, &mut |_, _| Ok(()))
     }
