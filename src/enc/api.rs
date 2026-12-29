@@ -93,6 +93,10 @@ pub struct EncodeOptions {
     /// picture QP, so more bytes and less error. QP is 51 at 0, 19 (the default) at 85 and 12
     /// at 100, linear between those points, the same at 8 and 10 bit. The default is set for a
     /// SSIMULACRA2 score of at least 80 on 95% of a photograph corpus (docs/encoder.md section 10).
+    ///
+    /// A picture that breaks a limit of its level, a single still too, is coded again at a QP 3, 6
+    /// and so on above this one. For such a picture a higher quality can give fewer bytes and more
+    /// error than a lower one.
     pub quality: u8,
     /// The search effort (default `Speed::Default`).
     pub speed: Speed,
@@ -384,7 +388,9 @@ impl Encoder {
     ///
     /// Each access unit keeps the CPB and access-unit size limits of the level: a picture that
     /// breaks one is coded again at a higher QP, and one that breaks it at QP 51 is
-    /// `Error::RateCap`.
+    /// `Error::RateCap`. Without `intra_only` the frames that waited then still wait: a `flush`
+    /// codes them without this frame. If that is `RateCap` too, they cannot be dropped, and only
+    /// a new encoder goes on. The units that earlier calls queued stay valid.
     pub fn push(&mut self, frame: &FrameIn<'_>, cancel: &AtomicBool) -> Result<()> {
         self.push_with(frame, cancel, &mut |_, _| Ok(()))
     }

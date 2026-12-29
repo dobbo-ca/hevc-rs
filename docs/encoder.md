@@ -372,6 +372,15 @@ The bitrate cap (E12) applies to every access unit, at the chosen level:
   the gap before it always fits the CPB, so the CPB gives `RateCap` only for content whose QP 51
   picture is larger than that (noise, or a high frame rate): the `MaxBR` of the level, which is
   chosen from the size and the timing alone, cannot carry it.
+- **Quality under the cap.** The rules apply to single stills too: a detailed still can be coded
+  again at the default quality or above. The retry QPs are steps of 3 from the picture's own QP,
+  so two qualities end on different grids, and a higher quality can then give fewer bytes and more
+  error than a lower one.
+- **Frames that wait after `RateCap`.** Without `intra_only`, a `RateCap` of a call that codes a
+  mini-GOP leaves its frames waiting, and the same call fails the same way again. A `push` of
+  other content, or a `flush` (which codes the waiting frames as a shorter mini-GOP), can pass.
+  If the waiting frames break a rule by themselves, `flush` is `RateCap` too: no call drops
+  them, and only a new encoder goes on. The units that earlier calls queued are a valid stream.
 - **Pressure.** When the excess `E(n)` is above half of `CpbSize` after a picture (the decoder's
   CPB less than half full), the base QP of the next mini-GOP (the next picture with `intra_only`) rises by 1 (up to + 6); it falls
   back by 1 per mini-GOP (per picture with `intra_only`) while `E(n)` is below a quarter of `CpbSize`. This is the only rate

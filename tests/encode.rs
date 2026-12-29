@@ -1166,6 +1166,41 @@ fn a_unit_over_the_cap_at_qp_51_is_rate_cap() {
     }
 }
 
+/// The frames that wait stay after a `RateCap`: a `flush` codes them without the frame that was
+/// refused. One that breaks the cap by itself keeps `flush` and `push` at `RateCap`.
+#[test]
+fn waiting_frames_after_rate_cap() {
+    let cancel = AtomicBool::new(false);
+    // Level 1, 64x64: a unit 40 ticks after the one before it has at most 16588 bytes.
+    let big = vec![1; 20_000];
+    for (heavy, flushed) in [(4, Ok(())), (2, Err(Error::RateCap))] {
+        let mut enc = inter(64, 64, 8, Speed::Fast)
+            .build(&Limits::default())
+            .unwrap();
+        let mut push = |n: u64| {
+            let pic = noise(n, 64, 64, 8);
+            let sei = [sei_of(5, &big)];
+            let frame = FrameIn {
+                image: &pic.image(),
+                tag: 100 + 40 * n,
+                force_idr: false,
+                sei: if n == heavy { &sei } else { &[] },
+                rpu: None,
+            };
+            enc.push(&frame, &cancel)
+        };
+        for n in 0..4 {
+            assert_eq!(push(n), Ok(()), "heavy {heavy} frame {n}");
+        }
+        assert_eq!(push(4), Err(Error::RateCap), "heavy {heavy}");
+        assert_eq!(push(4), Err(Error::RateCap), "heavy {heavy}");
+        assert_eq!(enc.flush(&cancel), flushed, "heavy {heavy}");
+        // The IDR picture, then the three that waited if the flush coded them.
+        let units = std::iter::from_fn(|| enc.pull()).count();
+        assert_eq!(units, if heavy == 4 { 4 } else { 1 }, "heavy {heavy}");
+    }
+}
+
 #[test]
 fn threads_same_bytes_inter() {
     // Large enough that the filters use every thread.
