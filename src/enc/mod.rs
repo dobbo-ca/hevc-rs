@@ -21,6 +21,7 @@ mod pic;
 pub(crate) mod pix;
 mod ps;
 pub(crate) mod quant;
+mod rate;
 pub(crate) mod rdo;
 mod rdoq;
 mod residual;

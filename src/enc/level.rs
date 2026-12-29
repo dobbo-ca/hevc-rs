@@ -5,25 +5,31 @@ use super::ps::{check_size, coded_size};
 use crate::error::{Error, Result};
 use crate::limits::Limits;
 
-/// general_level_idc, MaxLumaPs and MaxLumaSr of the H.265 levels 1 to 6.2 (tables A.8 and A.9),
-/// the same in the level tables of FFmpeg (libavcodec/h265_profile_level.c) and x265
-/// (source/encoder/level.cpp). The values do not depend on the tier. A picture above level 6.2
-/// is `LevelLimit`.
-const LEVELS: [(u8, u64, u64); 13] = [
-    (30, 36_864, 552_960),
-    (60, 122_880, 3_686_400),
-    (63, 245_760, 7_372_800),
-    (90, 552_960, 16_588_800),
-    (93, 983_040, 33_177_600),
-    (120, 2_228_224, 66_846_720),
-    (123, 2_228_224, 133_693_440),
-    (150, 8_912_896, 267_386_880),
-    (153, 8_912_896, 534_773_760),
-    (156, 8_912_896, 1_069_547_520),
-    (180, 35_651_584, 1_069_547_520),
-    (183, 35_651_584, 2_139_095_040),
-    (186, 35_651_584, 4_278_190_080),
+/// general_level_idc, MaxLumaPs, MaxLumaSr, MaxCPB, MaxBR (both Main tier, in units of 1000 bits)
+/// and MinCrBase of the H.265 levels 1 to 6.2 (tables A.8 and A.9), the same in the level tables of
+/// FFmpeg (libavcodec/h265_profile_level.c) and x265 (source/encoder/level.cpp). MaxLumaPs and
+/// MaxLumaSr do not depend on the tier. A picture above level 6.2 is `LevelLimit`.
+const LEVELS: [(u8, u64, u64, u64, u64, u64); 13] = [
+    (30, 36_864, 552_960, 350, 128, 2),
+    (60, 122_880, 3_686_400, 1_500, 1_500, 2),
+    (63, 245_760, 7_372_800, 3_000, 3_000, 2),
+    (90, 552_960, 16_588_800, 6_000, 6_000, 2),
+    (93, 983_040, 33_177_600, 10_000, 10_000, 2),
+    (120, 2_228_224, 66_846_720, 12_000, 12_000, 4),
+    (123, 2_228_224, 133_693_440, 20_000, 20_000, 4),
+    (150, 8_912_896, 267_386_880, 25_000, 25_000, 6),
+    (153, 8_912_896, 534_773_760, 40_000, 40_000, 8),
+    (156, 8_912_896, 1_069_547_520, 60_000, 60_000, 8),
+    (180, 35_651_584, 1_069_547_520, 60_000, 60_000, 8),
+    (183, 35_651_584, 2_139_095_040, 120_000, 120_000, 8),
+    (186, 35_651_584, 4_278_190_080, 240_000, 240_000, 6),
 ];
+
+/// MaxLumaSr, MaxCPB, MaxBR and MinCrBase of the level `level_idc`.
+pub(super) fn rate_limits(level_idc: u8) -> Option<(u64, u64, u64, u64)> {
+    let row = LEVELS.iter().find(|row| row.0 == level_idc)?;
+    Some((row.2, row.3, row.4, row.5))
+}
 
 /// The timing of the caller's frame tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +76,7 @@ pub fn choose_level(width: u32, height: u32, timing: &VideoTiming, limits: &Limi
     // The products of the size are at most 2^26 and with the timescale at most 2^58: they do not
     // saturate. A right side that saturates is above every left side, as the true value is.
     let ts = u64::from(timing.timescale);
-    for &(level, max_ps, max_sr) in &LEVELS {
+    for &(level, max_ps, max_sr, ..) in &LEVELS {
         let side = max_ps.saturating_mul(8);
         let size = ps <= max_ps && w.saturating_mul(w) <= side && h.saturating_mul(h) <= side;
         let rate = timing.min_gap.is_none_or(|g| {

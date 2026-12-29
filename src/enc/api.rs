@@ -7,7 +7,8 @@
 use super::gop::{self, Step};
 use super::level::{VideoTiming, choose_level};
 use super::pic::{PicCoder, PicIn, idr, trail};
-use super::ps::{PsConfig, hvcc_record};
+use super::ps::{INIT_QP, PsConfig, coded_size, hvcc_record};
+use super::rate::Rate;
 use super::sei::{self, Sei};
 #[cfg(feature = "fuzzing")]
 use crate::Samples;
@@ -177,8 +178,10 @@ pub struct Encoder {
     ready: VecDeque<AccessUnit>,
     /// The bytes booked for the capacity of `ready`.
     ready_booked: usize,
-    /// The QP of the IDR and P pictures coded next.
+    /// The QP of the IDR and P pictures of the quality knob, before the pressure of `rate`.
     qp: i32,
+    /// The bitrate cap of the level.
+    rate: Rate,
     intra_only: bool,
     /// The next frame starts a new coded video sequence.
     next_idr: bool,
@@ -332,6 +335,9 @@ impl Encoder {
             rps_sets: Vec::new(),
         };
         cfg.validate()?;
+        let (w, h) = coded_size(width, height);
+        let pic_size = u64::from(w) * u64::from(h);
+        let rate = Rate::new(level_idc, bit_depth, pic_size, timing.timescale)?;
         let ledger = Ledger::default();
         ledger.reset(limits.max_alloc, 0)?;
         // The first allocations come after every check.
@@ -351,6 +357,7 @@ impl Encoder {
             ready: VecDeque::new(),
             ready_booked: 0,
             qp: quality_qp(opts.quality),
+            rate,
             intra_only: opts.intra_only,
             next_idr: true,
             waiting: Vec::new(),
@@ -374,6 +381,10 @@ impl Encoder {
     /// (the first frame, `force_idr`) completes the frames that wait and itself; another frame is
     /// copied and waits, and the fourth completes all four. A push that fails changes nothing: no
     /// access unit is queued, the same frames wait and the same tag may be pushed again.
+    ///
+    /// Each access unit keeps the CPB and access-unit size limits of the level: a picture that
+    /// breaks one is coded again at a higher QP, and one that breaks it at QP 51 is
+    /// `Error::RateCap`.
     pub fn push(&mut self, frame: &FrameIn<'_>, cancel: &AtomicBool) -> Result<()> {
         self.push_with(frame, cancel, &mut |_, _| Ok(()))
     }
@@ -499,7 +510,9 @@ impl Encoder {
                 }
                 enc.code_gop(waiting, None, cancel, sink)?;
                 let time = enc.decode_time(frame.tag)?;
-                enc.code(frame, None, time, cancel, sink)
+                enc.code(frame, None, time, cancel, sink)?;
+                enc.rate.end_group();
+                Ok(())
             })?;
         }
         self.last_tag = Some(frame.tag);
@@ -522,6 +535,7 @@ impl Encoder {
     /// wait again, the reference pictures are those of before and no access unit stays queued.
     fn transact(&mut self, f: impl FnOnce(&mut Self, &[Waiting]) -> Result<()>) -> Result<()> {
         let (dpb, base, units) = (self.dpb.clone(), self.base, self.ready.len());
+        let rate = self.rate;
         let waiting = std::mem::take(&mut self.waiting);
         let done = f(self, &waiting);
         if done.is_ok() {
@@ -530,6 +544,7 @@ impl Encoder {
             self.ledger.release(n);
         } else {
             (self.dpb, self.base, self.waiting) = (dpb, base, waiting);
+            self.rate = rate;
             while self.ready.len() > units
                 && let Some(unit) = self.ready.pop_back()
             {
@@ -578,6 +593,7 @@ impl Encoder {
         self.base = self.base.saturating_add(k as i32);
         // No later picture refers to the reference B picture.
         self.dpb.retain(|e| e.poc % 4 == 0);
+        self.rate.end_group();
         Ok(())
     }
 
@@ -594,19 +610,20 @@ impl Encoder {
     ) -> Result<()> {
         self.grow_ready()?;
         let set;
-        let (mut header, mut poc, mut refs) = (idr(self.qp), 0, SliceRefs::default());
+        let qp = self.rate.qp(self.qp);
+        let (mut header, mut poc, mut refs) = (idr(qp), 0, SliceRefs::default());
         if let Some(s) = step {
             let at = self.base.checked_add(s.at);
             poc = at.ok_or(Error::InvalidInput("picture order count"))?;
             set = gop::rps(s, self.base);
             refs = gop::slice_refs(&set, poc, &mut self.dpb)?;
             let rps = gop::slice_rps(&self.coder.config().rps_sets, &set);
-            header = trail(s, poc, rps, refs.len, (self.qp + s.dqp).min(51));
+            header = trail(s, poc, rps, refs.len, (qp + s.dqp).min(51));
         } else {
             self.base = 0;
             self.dpb.clear();
         }
-        let input = PicIn {
+        let mut input = PicIn {
             src: frame.image,
             header,
             poc,
@@ -615,7 +632,21 @@ impl Encoder {
             sei: frame.sei,
             threads: self.limits.max_threads,
         };
-        let (data, pic) = self.coder.encode(&input, &self.ledger, cancel)?;
+        // A picture that breaks the cap is coded again at QP + 3, + 6 and so on up to 51, before
+        // its unit is queued and before a later picture can refer to it.
+        let (data, pic) = loop {
+            let (data, pic) = self.coder.encode(&input, &self.ledger, cancel)?;
+            if self.rate.admit(data.len(), decode_time) {
+                break (data, pic);
+            }
+            let booked = data.len() + pic.charged;
+            drop((data, pic));
+            self.ledger.release(booked);
+            if input.header.qp_delta >= 51 - INIT_QP {
+                return Err(Error::RateCap);
+            }
+            input.header.qp_delta = (input.header.qp_delta + 3).min(51 - INIT_QP);
+        };
         let referenced = step.is_none_or(|s| s.referenced);
         self.ready.push_back(AccessUnit {
             data,
@@ -713,13 +744,15 @@ pub fn encode_debug(
 
 /// Sets the QP of the pictures coded after this call (0 to 51; default: that of
 /// `EncodeOptions::quality`); other values are `Error::InvalidInput("qp")`. For measurement only
-/// (rate-distortion curves).
+/// (rate-distortion curves, decoder oracles): it also turns the bitrate cap off, so that every
+/// picture is coded at this QP, and the stream may break the limits of its level.
 #[cfg(feature = "fuzzing")]
 pub fn set_qp(enc: &mut Encoder, qp: i32) -> Result<()> {
     if !(0..=51).contains(&qp) {
         return Err(Error::InvalidInput("qp"));
     }
     enc.qp = qp;
+    (enc.rate.off, enc.rate.pressure) = (true, 0);
     Ok(())
 }
 
@@ -805,11 +838,12 @@ mod tests {
 
     /// What a call that fails must not change: the bytes left, the POCs of the DPB and of the last
     /// anchor, the frames that wait, the units that wait and what the next tag depends on.
-    fn state(enc: &Encoder) -> (usize, Vec<i32>, i32, [usize; 2], Option<u64>, bool) {
+    fn state(enc: &Encoder) -> (usize, Vec<i32>, i32, [usize; 2], Option<u64>, bool, Rate) {
         let pocs = enc.dpb.iter().map(|e| e.poc).collect();
         let queues = [enc.waiting.len(), enc.ready.len()];
         let left = enc.ledger.left();
-        (left, pocs, enc.base, queues, enc.last_tag, enc.next_idr)
+        let (base, next) = (enc.base, enc.next_idr);
+        (left, pocs, base, queues, enc.last_tag, next, enc.rate)
     }
 
     /// An encoder with two anchors, three frames that wait and no unit in the queue.
@@ -881,6 +915,27 @@ mod tests {
             assert_eq!(pull_all(&mut enc), want, "{force:?}");
             assert_eq!(state(&enc), state(&fresh), "{force:?}");
         }
+    }
+
+    /// A picture that fills more than half of the CPB raises the QP of the pictures after it.
+    #[test]
+    fn pressure_raises_the_base_qp() {
+        let mut enc = encoder(64, 64);
+        let mut n = 0;
+        while enc.rate.qp(enc.qp) == enc.qp {
+            assert!(n < 32, "no pressure");
+            push(&mut enc, "noise", n, true, &mut no_sink).unwrap();
+            pull_all(&mut enc);
+            n += 1;
+        }
+        let want = enc.rate.qp(enc.qp);
+        let mut got = 0;
+        push(&mut enc, "flat", n, true, &mut |_, pic| {
+            got = pic.slices[0].qp_y;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, want);
     }
 
     #[test]

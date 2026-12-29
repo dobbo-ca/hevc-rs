@@ -110,7 +110,12 @@ fuzz_target!(|data: &[u8]| {
     let mut enc = new(&limits()).unwrap();
     let mut coded = Vec::new();
     for part in frames.split_inclusive(|f| (flushes >> f.tag) & 1 == 1) {
-        coded.extend(hevc::fuzzing::encode_debug(&mut enc, part, &NO).unwrap());
+        match hevc::fuzzing::encode_debug(&mut enc, part, &NO) {
+            Ok(units) => coded.extend(units),
+            // Noise on a level whose MaxBR cannot carry it at QP 51.
+            Err(Error::RateCap) => return,
+            Err(e) => panic!("{e}"),
+        }
     }
     assert_eq!(coded.len(), count);
 

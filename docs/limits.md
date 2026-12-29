@@ -159,8 +159,8 @@ frame and returns `Error::InvalidInput("SEI bytes over max_metadata")` for a fra
 cancel flag is read at the start of `push`, per row of the sample check, before each CTU of both
 passes, in deblocking and SAO, and in `flush`.
 
-The bitrate cap is not implemented. The level comes from the picture size and the frame timing
-alone, no call checks the bytes of the access units against it, and `Error::RateCap` is never
-returned. A high-quality all-intra video track can exceed the bitrate, buffer (CPB) and
-access-unit size limits of the level it signals. A caller that needs a conforming stream must
-check the access units itself (the rules are in [encoder.md](encoder.md), section 7).
+Every access unit keeps the CPB and access-unit size limits of the level that the stream signals
+([encoder.md](encoder.md), section 7): a picture that breaks one is coded again at a higher QP,
+and one that still breaks it at QP 51 is `Error::RateCap`. The bytes counted include the SEI
+messages, so large SEI payloads on a small picture can be `RateCap` too. A picture that is coded
+again costs its whole coding time once per try, at most 14 in all (the quality knob starts at QP 12 or above), with the same peak memory.

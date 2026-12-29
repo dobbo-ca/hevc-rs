@@ -39,7 +39,7 @@ pub enum Error {
     InvalidInput(&'static str),
     /// No H.265 level up to `EncodeOptions::max_level_idc` fits the picture size and frame timing.
     LevelLimit,
-    /// A picture breaks the bitrate cap of its level at the highest QP. Not returned yet.
+    /// A picture breaks the CPB or access-unit size limit of its level at the highest QP.
     RateCap,
 }
 
