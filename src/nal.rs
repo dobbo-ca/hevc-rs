@@ -141,7 +141,8 @@ impl<'a> Iterator for LengthPrefixed<'a> {
 /// `out`, which is cleared first. The caller reserves `out` (and charges it to the ledger).
 pub(crate) fn unescape(payload: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    let mut zeros = 0u32;
+    // usize: a run is at most `payload.len()`.
+    let mut zeros = 0usize;
     for &b in payload {
         if zeros >= 2 && b == 3 {
             zeros = 0;
@@ -237,6 +238,17 @@ mod tests {
         assert_eq!(out, [0, 3, 0, 0, 1, 0, 0, 0]);
         unescape(&[], &mut out);
         assert!(out.is_empty());
+    }
+
+    /// A NAL unit may be this long when `Limits::max_alloc` is over 4 GiB.
+    #[test]
+    #[ignore = "needs 8 GiB of address space and 4 GiB of memory"]
+    #[cfg(target_pointer_width = "64")]
+    fn unescape_takes_a_run_of_2_pow_32_zeros() {
+        let payload = vec![0u8; (1 << 32) + 1];
+        let mut out = Vec::with_capacity(payload.len());
+        unescape(&payload, &mut out);
+        assert_eq!(out.len(), payload.len());
     }
 
     #[test]

@@ -370,7 +370,7 @@ pub(crate) struct Pcm {
 }
 
 /// A validated sequence parameter set.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(
     dead_code,
     reason = "inter-only and informative fields are parsed but never read"
@@ -674,7 +674,7 @@ pub(crate) fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
 // PPS
 
 /// A validated picture parameter set. Fields that depend on the SPS are checked in `activate`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[allow(dead_code, reason = "inter-only fields are parsed but never read")]
 pub(crate) struct Pps {
     pub pps_id: u32,

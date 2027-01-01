@@ -50,6 +50,8 @@ pub(crate) struct RefPic {
     pub width: [usize; 3],
     pub height: [usize; 3],
     pub stride: [usize; 3],
+    /// Luma and chroma bit depth; the decoder sets it, the encoder leaves 0 and does not read it.
+    pub depth: [u32; 2],
     /// Last: the bytes go back to the ledger after the planes are freed.
     _booked: RefBooked,
 }
@@ -71,6 +73,7 @@ impl RefPic {
             width,
             height,
             stride,
+            depth: [0; 2],
             _booked: RefBooked { ledger, n },
         })
     }

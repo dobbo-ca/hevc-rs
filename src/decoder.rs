@@ -306,6 +306,8 @@ struct Cur<'a> {
     /// PicOutputFlag.
     output: bool,
     pps_id: u32,
+    /// The stored PPS at the first slice segment (`act.pps` may be a modified copy).
+    stored_pps: Arc<Pps>,
     /// A slice of the picture is a P or B slice (the barrier of `submit` waits for it).
     inter: bool,
     /// The Curr sets of the picture's RPS (8.3.2), the source of the reference lists.
@@ -548,12 +550,18 @@ fn decode_slices(cur: &mut Cur<'_>, opts: &Options, cancel: &AtomicBool) -> Resu
 /// without a picture (its job failed or was dropped) is a missing reference picture.
 fn resolve_refs(dpb: &[DpbEntry], cur: &mut Cur<'_>) -> Result<()> {
     let n = usize::from(cur.nrefs);
+    let sps = &cur.act.sps;
+    let depth = [sps.bit_depth_luma, sps.bit_depth_chroma];
     for (slot, &t) in cur.refs.iter_mut().zip(&cur.ref_tickets).take(n) {
         let pic = dpb
             .iter()
             .find(|e| e.ticket == t)
             .and_then(|e| e.pic.clone())
             .ok_or(Error::InvalidData("missing reference picture"))?;
+        // A new SPS that a non-IRAP picture activates leaves the old pictures in the DPB.
+        if pic.width != cur.frame.width || pic.height != cur.frame.height || pic.depth != depth {
+            return Err(Error::InvalidData("reference picture format differs"));
+        }
         *slot = Some(pic);
     }
     Ok(())
@@ -644,7 +652,7 @@ fn make_ref(cur: &mut Cur<'_>, ledger: &Arc<Ledger>) -> Arc<RefPic> {
     });
     let n = n.saturating_add(col.len().saturating_mul(size_of::<ColMv>()));
     cur.booked.n = cur.booked.n.saturating_sub(n);
-    RefPic::new(
+    let mut pic = RefPic::new(
         planes,
         col,
         cur.frame.width,
@@ -652,7 +660,12 @@ fn make_ref(cur: &mut Cur<'_>, ledger: &Arc<Ledger>) -> Arc<RefPic> {
         cur.frame.stride,
         Arc::clone(ledger),
         n,
-    )
+    );
+    // Not shared yet, so `get_mut` gives it.
+    if let Some(p) = Arc::get_mut(&mut pic) {
+        p.depth = [cur.act.sps.bit_depth_luma, cur.act.sps.bit_depth_chroma];
+    }
+    pic
 }
 
 /// One finished picture (all its slice segments received) and its place in decode order.
@@ -1173,6 +1186,12 @@ impl<'a, 'p> Run<'a, 'p> {
             self.release(act.charged);
             return Err(e);
         }
+        let Some((_, stored_pps)) = self.st.store.lookup(sh.pps_id) else {
+            self.release(act.charged);
+            return Err(Error::InvalidData(
+                "slice refers to a missing parameter set",
+            ));
+        };
         let frame = match Frame::new(&act, ledger) {
             Ok(f) => f,
             Err(e) => {
@@ -1196,6 +1215,7 @@ impl<'a, 'p> Run<'a, 'p> {
             poc,
             output: sh.pic_output,
             pps_id: sh.pps_id,
+            stored_pps,
             slice_addr_rs: sh.segment_address,
             inter: false,
             curr,
@@ -1219,6 +1239,16 @@ impl<'a, 'p> Run<'a, 'p> {
         };
         if sh.pps_id != cur.pps_id {
             return Err(Error::InvalidData("pps id changes within a picture"));
+        }
+        // 7.4.2.4.2: the header was checked against the stored sets, the picture is decoded with
+        // those of its first slice segment.
+        let same = self
+            .st
+            .store
+            .lookup(sh.pps_id)
+            .is_some_and(|(sps, pps)| sps == cur.act.sps && pps == cur.stored_pps);
+        if !same {
+            return Err(Error::InvalidData("parameter set changes within a picture"));
         }
         if !sh.dependent {
             cur.slice_addr_rs = sh.segment_address;
