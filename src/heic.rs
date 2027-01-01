@@ -633,6 +633,8 @@ struct Ctx<'a> {
     iso: &'a isobmff::Limits,
     /// What the hevc side and the output may hold together.
     rest: usize,
+    /// Pictures of the coded items met so far in the call (the `max_pictures` count).
+    pictures: &'a AtomicUsize,
 }
 
 impl Ctx<'_> {
@@ -736,6 +738,8 @@ impl Ctx<'_> {
             .map_err(iso_err)?;
         let lim = Limits {
             max_alloc: self.rest.checked_sub(held).ok_or(Error::AllocLimit)?,
+            // One picture per item ([`Ctx::leaf`] counts the items against the caller's limit).
+            max_pictures: 1,
             ..*self.limits
         };
         // An item is its conformance window: the grid and the transforms place cropped tiles.
@@ -744,7 +748,12 @@ impl Ctx<'_> {
             ..*self.opts
         };
         let mut out = Vec::new();
-        decode_hvcc_into(config, &sample, &opts, &lim, self.cancel, &mut out)?;
+        decode_hvcc_into(config, &sample, &opts, &lim, self.cancel, &mut out).map_err(
+            |e| match e {
+                Error::PictureLimit => Error::InvalidData("item is not exactly one picture"),
+                e => e,
+            },
+        )?;
         match (out.pop(), out.is_empty()) {
             (Some(p), true) => Ok(p),
             _ => Err(Error::InvalidData("item is not exactly one picture")),
@@ -773,6 +782,16 @@ impl Ctx<'_> {
         luma_only: bool,
         what: &'static str,
     ) -> Result<Picture> {
+        // Counted here, not per tile decode: a tile over its memory share is decoded again, and
+        // the count must not depend on `max_threads`.
+        let n = match &img.kind {
+            ImageKind::Grid(g) => g.tiles.len(),
+            _ => 1,
+        };
+        let before = self.pictures.fetch_add(n, Ordering::Relaxed);
+        if before.saturating_add(n) > self.limits.max_pictures {
+            return Err(Error::PictureLimit);
+        }
         match &img.kind {
             ImageKind::Coded {
                 codec: Codec::Hevc,
@@ -951,7 +970,8 @@ impl Ctx<'_> {
 /// included; 1 spawns none) and is 1 for isobmff. The output and the error are the same for every
 /// thread count. `max_width`, `max_height` and `max_pixels` apply to every coded picture and to
 /// the output size of a grid or overlay. The cancel flag is read before each coded item, so
-/// between tiles, and inside the decoder.
+/// between tiles, and inside the decoder. `max_pictures` counts one picture for each coded item
+/// and grid tile decoded (an item used twice counts twice), the alpha image included.
 ///
 /// # Errors
 ///
@@ -967,7 +987,7 @@ impl Ctx<'_> {
 /// decode to another size than their `ispe`, and (with [`Options::apply_transforms`]) a `clap` or
 /// `irot` that `isobmff::apply_transforms` rejects (`"malformed"`); the errors of [`decode_hvcc_into`]
 /// (including [`Error::NoPicture`]); [`Error::WidthLimit`],
-/// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::AllocLimit`],
+/// [`Error::HeightLimit`], [`Error::PixelLimit`], [`Error::PictureLimit`], [`Error::AllocLimit`],
 /// [`Error::OutOfMemory`] and [`Error::Cancelled`].
 pub fn decode_heic(
     file: &[u8],
@@ -983,6 +1003,7 @@ pub fn decode_heic(
     };
     let heif = isobmff::parse(file, &iso, cancel).map_err(iso_err)?;
     let primary = heif.primary_image().map_err(iso_err)?;
+    let pictures = AtomicUsize::new(0);
     let cx = Ctx {
         heif: &heif,
         file,
@@ -991,6 +1012,7 @@ pub fn decode_heic(
         cancel,
         iso: &iso,
         rest: limits.max_alloc - limits.max_alloc / 4,
+        pictures: &pictures,
     };
     let mut image = cx.image(primary.id, 0, false, "primary image is not HEVC")?;
     let mut alpha = match primary.alpha {
@@ -1033,7 +1055,8 @@ pub fn decode_heic(
 /// memory share the rest (the buffers of the transforms get what is left of it after the decoded
 /// picture). `heif` itself is not charged: the caller holds it. `max_width`,
 /// `max_height` and `max_pixels` apply to every coded picture and to the output size of a grid or
-/// overlay. The cancel flag is read before each coded item and inside the decoder.
+/// overlay. `max_pictures` counts as in [`decode_heic`]. The cancel flag is read before each coded
+/// item and inside the decoder.
 ///
 /// # Errors
 ///
@@ -1054,6 +1077,7 @@ pub fn decode_heic_item(
         max_pixels: limits.max_pixels,
         ..isobmff::Limits::default()
     };
+    let pictures = AtomicUsize::new(0);
     let cx = Ctx {
         heif,
         file,
@@ -1062,6 +1086,7 @@ pub fn decode_heic_item(
         cancel,
         iso: &iso,
         rest: limits.max_alloc - limits.max_alloc / 8,
+        pictures: &pictures,
     };
     let pic = cx.image(id, 0, false, "image item is not HEVC")?;
     if !opts.apply_transforms {
@@ -1283,6 +1308,7 @@ mod tests {
             cancel: &cancel,
             iso: &iso,
             rest: 1 << 20,
+            pictures: &AtomicUsize::new(0),
         };
         let ok = big.transformed(p.clone(), &rot, 0).unwrap();
         assert_eq!((ok.info.width, ok.info.height), (2, 4));
